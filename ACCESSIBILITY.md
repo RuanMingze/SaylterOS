@@ -72,13 +72,7 @@ SaylterOS 希望尽可能让不同能力的用户都能完成基本操作。当�
 
 ### 方式一：一句话 Issue（最简单）
 
-打开下面这个专用表单：
-
-```text
-https://github.com/RuanMingze/SaylterOS/issues/new?template=accessibility_report.yml
-```
-
-只需要回答“哪一步卡住了”，例如：
+打开[无障碍反馈表单](https://github.com/RuanMingze/SaylterOS/issues/new?template=accessibility_report.yml)，只需要回答“哪一步卡住了”，例如：
 
 ```text
 无法用键盘关闭设置窗口。
