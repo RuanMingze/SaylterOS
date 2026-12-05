@@ -69,9 +69,9 @@ V3-rl2
 | ---------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **SaylterOS-Home**     | 当前主线，日常使用  | 完整桌面；**无** RAID-x、**无**高级远程控制、**无** WebDAV 搭建                                                                                                                   |
 | **SaylterOS-Dev**      | 程序员专用      | 内置 Slyz3c for SaylterOS（在 SaylterOS 里开发 SaylterOS 程序）；VSCormin 史诗级增强（语法检查 + 扩展插件系统）；VSCormiD 巨型 IDE；联网从服务器下载扩展（类似 Visual Studio 的工作负荷），覆盖 Node.js 开发、Slyz 原生开发等 |
-| **SaylterOS-Pro**      | 服务器 / 高级用户 | 包含 Dev 全部功能；RAID-x 磁盘系统（多盘组阵列）；WebDAV、原生网页 / 服务器 / FTP / NTP 搭建                                                                                                 |
+| **SaylterOS-Pro**      | 服务器 / 高级用户 | 包含 Dev 全部功能；RAID-x 磁盘系统（多盘组阵列）；WebDAV、远程控制（TLS 1.3 PSK）、原生网页 / 服务器 / FTP / NTP 搭建 |
 | \***SaylterOS-Server** | 无桌面服务器     | 包含 Dev 全部功能，但砍掉桌面环境，只剩 TTY；两个 IDE 仍可开启，开启时绘制窗口并出现鼠标，窗口全部关闭后鼠标重新消失                                                                                               |
-| \***SaylterOS-Mini**   | 嵌入式        | 保留 SlyzFS + Slyz 运行时 + musl 适配层；无完整桌面，窗口只能全屏（无标题栏）                                                                                                              |
+| \***SaylterOS-Mini**   | 嵌入式        | 保留 SlyzFS + Slyz 运行时 + musl 适配层；无完整桌面，窗口只能全屏（无标题栏）。**不是精简版日常桌面系统**，只保留 SlyzFRun / Terminal / Files 三个应用 |
 
 命名对应关系：`VSCormin` ≈ Visual Studio Code（轻量编辑器），
 `VSCormiD` ≈ Visual Studio（重型 IDE）。

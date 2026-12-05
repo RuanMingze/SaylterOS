@@ -1,0 +1,26 @@
+{
+  "format": 1,
+  "apps": [
+    {
+      "id": "vendor-demo",
+      "name": "Remote Vendor Demo",
+      "version": "1.0.0",
+      "size": 4367,
+      "url": "vendor-demo.slyz"
+    },
+    {
+      "id": "vendor-guiwin",
+      "name": "Window Skeleton",
+      "version": "1.0.0",
+      "size": 2939,
+      "url": "vendor-guiwin.slyz"
+    },
+    {
+      "id": "vendor-hello",
+      "name": "Hello SLYZ",
+      "version": "1.0.0",
+      "size": 2416,
+      "url": "vendor-hello.slyz"
+    }
+  ]
+}

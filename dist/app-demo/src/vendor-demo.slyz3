@@ -1,0 +1,93 @@
+# ============================================================
+# vendor-demo.slyz3 - 远程应用演示（SLYZ v3）
+# ------------------------------------------------------------
+# 用途：上传到厂商应用服务器，由设备端 SlyzFRun 下载并运行。
+# 画面会持续刷新计时与滑动色块，用来证明程序确实来自远端而不是
+# 镜像内置副本；按 Esc 或关闭窗口退出。
+#
+# 布局按 720x470 的窗口尺寸绘制，与 win.open 声明一致，
+# 在 Mini（宿主全屏、应用居中）和 Home（普通窗口）都不会被裁切。
+# ============================================================
+
+state ticks = 0
+state pos = 20
+
+state c_bg = 0x0A0F16
+state c_card = 0x121A24
+state c_head = 0x18232F
+state c_text = 0xE9EFF7
+state c_dim = 0x8EA0B4
+state c_border = 0x2B3949
+state c_accent = 0x3FA7FF
+
+fn load_theme() {
+    c_bg = ui.theme(0)
+    c_card = ui.theme(2)
+    c_head = ui.theme(3)
+    c_text = ui.theme(6)
+    c_dim = ui.theme(7)
+    c_border = ui.theme(5)
+    c_accent = ui.theme(8)
+}
+
+fn draw() {
+    gfx.clear(c_bg)
+
+    gfx.rect(0, 0, 720, 64, c_head)
+    gfx.text(24, 12, "Vendor Demo", c_text)
+    gfx.text(24, 46, "Fetched and launched by SlyzFRun", c_dim)
+
+    gfx.rect(16, 84, 688, 224, c_card)
+    gfx.frame(16, 84, 688, 224, c_border, 1)
+
+    gfx.text(40, 108, "source  : remote HTTPS index.json", c_text)
+    gfx.text(40, 144, "app id  : vendor-demo", c_text)
+    gfx.text(40, 180, "uptime  : " + str(ticks) + " ticks", c_dim)
+    gfx.text(40, 216, "Rendered by the downloaded app.", c_dim)
+    gfx.text(40, 252, "Press Esc to close.", c_dim)
+
+    gfx.rect(pos, 328, 120, 10, c_accent)
+
+    gfx.frame(16, 360, 688, 48, c_border, 1)
+    gfx.text(40, 368, "SlyzFRun - remote application demo", c_dim)
+
+    gfx.flush()
+}
+
+fn main() {
+    let handle = win.open("Vendor Demo", 720, 470)
+    if handle < 0 {
+        return
+    }
+
+    load_theme()
+
+    let running = 1
+    while running == 1 {
+        draw()
+        ticks = ticks + 1
+
+        pos = pos + 8
+        if pos > 576 {
+            pos = 20
+        }
+
+        let ev = event.wait(16)
+        if ev != nil {
+            let kind = ev.at(0)
+            if kind == 5 {
+                running = 0
+            }
+            if kind == 1 && ev.at(1) == 27 {
+                running = 0
+            }
+        }
+    }
+
+    win.close(0)
+    println("vendor-demo closed after " + str(ticks) + " ticks")
+}
+
+on start {
+    main()
+}
