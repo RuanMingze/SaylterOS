@@ -18,12 +18,19 @@
 
 param(
     [string]$Target = 'build\saylter-target.img',
-    [int]$MemoryMB = 64,
+    [int]$MemoryMB = 256,
     [int]$Smp = 3,
     [switch]$Persist,
     [switch]$NoReboot,
     [switch]$Headless
 )
+
+# SlyzFS 模块固定加载到 64MB、BSS 48MB：物理内存不足时模块校验会失败，
+# 文件系统不挂载、SlyerType 无字体（表现为文字乱码）。128MB 以下直接提高。
+if ($MemoryMB -lt 192) {
+    Write-Host ("Memory {0} MB is below the 192 MB SlyzFS requirement; using 256 MB." -f $MemoryMB) -ForegroundColor Yellow
+    $MemoryMB = 256
+}
 
 $qemu = $null
 $cmd = Get-Command 'qemu-system-x86_64' -ErrorAction SilentlyContinue

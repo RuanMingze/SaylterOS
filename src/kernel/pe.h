@@ -1,0 +1,47 @@
+/* ============================================================
+ * pe.h - Windows PE64 可执行文件加载器（EXE 兼容 Phase 1）
+ * ------------------------------------------------------------
+ * Phase 1 的目标：让 Windows 上编译的简易 C/C++ 程序（依赖
+ * printf / malloc / Sleep / GetTickCount 等）在 ring 3 里直接运行。
+ *
+ * 组成：
+ *   1. peruntime.c 编译成 PE DLL（固定 ImageBase），作为用户态
+ *      libc/kernel32 的 shim，内核把它映射到每个运行 exe 的进程。
+ *   2. 本文件负责解析 exe 的 PE 头、映射 section、应用 .reloc、
+ *      把导入表绑定到 shim 导出的函数地址。
+ *
+ * 地址布局（每个进程私有）：
+ *   USER_BASE            exe 镜像
+ *   USER_BASE + 8MB      用户栈（process_create 建立）
+ *   PE_SHIM_BASE         运行时 shim（16MB 处）
+ *   USER_HEAP_BASE       堆起点（32MB 处）
+ * ============================================================ */
+
+#ifndef PE_H
+#define PE_H
+
+#include <stdint.h>
+#include "process.h"
+
+#define PE_SHIM_BASE   (USER_BASE + 0x01000000ull)
+
+struct Process;
+
+/* 解析内嵌 shim 的导出表；只需成功一次。返回 1 = 就绪。 */
+int pe_runtime_init(void);
+
+/* 把 PE 镜像加载进进程地址空间，返回入口 VA（0 = 失败）。
+ * load_base = 0 时使用 USER_BASE。 */
+uint64_t pe_load_image(struct Process *p, const void *image, uint32_t len,
+                       uint64_t load_base);
+
+/* 运行内存中的 PE 镜像（自动创建/销毁进程）。返回退出码或负值。 */
+int pe_run_image(const char *name, const void *image, uint32_t len);
+
+/* 从 SlyzFS 读取 exe 并运行。返回 1 = 成功启动并结束。 */
+int pe_run_path(const char *path);
+
+/* 运行构建期内嵌的示例 exe（samples/pe/hello.exe）。 */
+int pe_run_demo(void);
+
+#endif /* PE_H */

@@ -43,6 +43,7 @@
 #define XHCI_CAPLENGTH     0x00u
 #define XHCI_HCSPARAMS1    0x04u
 #define XHCI_HCSPARAMS2    0x08u
+#define XHCI_HCCPARAMS1    0x10u
 #define XHCI_DBOFF         0x14u
 #define XHCI_RTSOFF        0x18u
 
@@ -74,6 +75,7 @@
 #define TRB_STATUS         4u
 #define TRB_LINK           6u
 #define TRB_ENABLE_SLOT    9u
+#define TRB_DISABLE_SLOT   10u
 #define TRB_ADDRESS_DEV    11u
 #define TRB_CONFIGURE_EP   12u
 #define TRB_EVT_TRANSFER   32u
@@ -110,7 +112,7 @@ static uint8_t  g_bout_mem[TRB_BYTES]   __attribute__((aligned(4096)));
 static uint8_t  g_dcbaa[4096]           __attribute__((aligned(4096)));
 static uint8_t  g_dev_ctx[4096]         __attribute__((aligned(4096)));
 static uint8_t  g_in_ctx[4096]          __attribute__((aligned(4096)));
-static uint8_t  g_xfer_buf[4096]        __attribute__((aligned(4096)));
+static uint8_t  g_xfer_buf[32768]      __attribute__((aligned(4096)));
 static uint8_t  g_desc[1024]            __attribute__((aligned(64)));
 static uint8_t  g_cbw[64]               __attribute__((aligned(64)));
 static uint8_t  g_csw[64]               __attribute__((aligned(64)));
@@ -134,11 +136,11 @@ static struct XhciRing g_ep0;
 static struct XhciRing g_bin;
 static struct XhciRing g_bout;
 
-static uint32_t g_mmio;
+static uint64_t g_mmio;    /* BAR 可能落在 4GB 以上（q35 的 64 位窗口） */
 static uint32_t g_caplen;
-static uint32_t g_op;
-static uint32_t g_db;
-static uint32_t g_rt;
+static uint64_t g_op;
+static uint64_t g_db;
+static uint64_t g_rt;
 static uint32_t g_max_slots;
 static uint32_t g_max_ports;
 
@@ -156,7 +158,31 @@ static uint32_t g_tag;
 static uint32_t g_read_sectors;
 static uint32_t g_write_sectors;
 static int      g_state;          /* 0 未试，1 可用，2 已失败 */
+static int      g_try_count;      /* 初始化尝试次数（上限 4） */
 static char     g_name[32];
+
+/* ---- 诊断状态（systeminfo 输出，真机排查用） ---- */
+static int      g_diag_phase;      /* 0=未探测 1=就绪 2=init失败 3=无存储 4=无控制器 */
+static int      g_diag_bus = -1;
+static int      g_diag_slot = -1;
+static int      g_diag_fn = -1;
+static uint64_t g_diag_bar;
+static int      g_diag_legacy;     /* 0=无能力 1=已接管/无需 2=BIOS未释放 */
+static uint32_t g_diag_conn;       /* bit p 置位表示端口 p 有设备 */
+static uint32_t g_diag_speed[64];  /* 端口 p 的速度码 */
+
+/* Supported Protocol 解析结果：bit p 置位表示端口 p 属于 USB3 协议。
+ * USB3 端口在 BIOS 移交后可能停在 Disabled/U3，需要 OS 写 PLS=RxDetect
+ * 才能检测 SuperSpeed 设备；USB2 端口不支持 RxDetect，绝不能误写。 */
+static uint32_t g_usb3_mask;
+
+/* HCRST 之前的端口快照。
+ * Legacy BIOS 从 U 盘启动时，U 盘端口在 BIOS 眼里一定是 CCS=1、
+ * PED=1；如果 OS 做 HCRST 之后该端口变成 CCS=0，就说明复位/接管
+ * 过程把 BIOS 的端口状态弄丢了，需要改策略（保留端口状态）。 */
+static uint32_t g_pre_conn;          /* HCRST 前 CCS=1 的端口位图 */
+static uint32_t g_pre_portsc[32];    /* HCRST 前每个端口的 PortSC */
+static uint8_t  g_bios_slot_port[65];/* BIOS DCBAA 里 slot -> 根端口映射 */
 
 /* ---- 控制器共享状态 ---- */
 static int      g_ctrl_ready;     /* xHCI 已初始化（MSC 或键盘） */
@@ -215,19 +241,19 @@ static void u_wr32(void *p, uint32_t v) {
     b[3] = (uint8_t)(v >> 24);
 }
 
-static uint32_t rd32(uint32_t addr) {
+static uint32_t rd32(uint64_t addr) {
     return *(volatile uint32_t *)(uintptr_t)addr;
 }
 
-static void wr32(uint32_t addr, uint32_t value) {
+static void wr32(uint64_t addr, uint32_t value) {
     *(volatile uint32_t *)(uintptr_t)addr = value;
 }
 
-static uint64_t rd64(uint32_t addr) {
+static uint64_t rd64(uint64_t addr) {
     return *(volatile uint64_t *)(uintptr_t)addr;
 }
 
-static void wr64(uint32_t addr, uint64_t value) {
+static void wr64(uint64_t addr, uint64_t value) {
     *(volatile uint64_t *)(uintptr_t)addr = value;
 }
 /* ============================================================
@@ -279,6 +305,57 @@ static void mark_mmio_uc(uint32_t phys, uint32_t bytes) {    uint32_t start = ph
         pd[pdi] = entry;
         __asm__ volatile ("invlpg (%0)" :: "r"((void *)(uintptr_t)p) : "memory");
     }
+}
+
+/* ============================================================
+ * 4GB 以上的 BAR 映射
+ * ------------------------------------------------------------
+ * 内核只建了 0..4GB 的恒等映射（PML4[0] -> PDPT -> 4 张 PD）。
+ * q35 会把 qemu-xhci 的 64 位 BAR 放到 0xC000000000 这类高端
+ * 地址，直接访问会缺页。这里按需补一层 PML4/PDPT/PD，把 BAR
+ * 所在的 2MB 页映射成 UC（PWT|PCD，PAT 索引 3）。
+ *
+ * 只支持一个高端区域（xHCI 用到的就一个 2MB 页）；vm.c 只处理
+ * PDPT 索引 0..3，新增的高端表项不会被它碰到。
+ * ============================================================ */
+
+static uint8_t g_hi_pdpt[4096] __attribute__((aligned(4096)));
+static uint8_t g_hi_pd[4096]   __attribute__((aligned(4096)));
+static int     g_hi_pml4_idx = -1;
+static int     g_hi_pdpt_idx = -1;
+
+static int map_high_mmio_uc(uint64_t phys) {
+    uint64_t base = phys & ~0x1FFFFFull;
+    uint32_t pml4_idx = (uint32_t)((base >> 39) & 0x1FFull);
+    uint32_t pdpt_idx = (uint32_t)((base >> 30) & 0x1FFull);
+    uint32_t pd_idx   = (uint32_t)((base >> 21) & 0x1FFull);
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)0x70000ull;
+    uint64_t *pdpt = (uint64_t *)(uintptr_t)0x71000ull;
+
+    if (pml4_idx != 0) {
+        if (g_hi_pml4_idx < 0) {
+            pml4[pml4_idx] = (uint64_t)(uintptr_t)g_hi_pdpt | 0x03ull;
+            g_hi_pml4_idx = (int)pml4_idx;
+        } else if (g_hi_pml4_idx != (int)pml4_idx) {
+            return 0;
+        }
+        pdpt = (uint64_t *)(uintptr_t)g_hi_pdpt;
+    }
+
+    if (g_hi_pdpt_idx < 0) {
+        pdpt[pdpt_idx] = (uint64_t)(uintptr_t)g_hi_pd | 0x03ull;
+        g_hi_pdpt_idx = (int)pdpt_idx;
+    } else if (g_hi_pdpt_idx != (int)pdpt_idx) {
+        return 0;
+    }
+
+    /* PS=1 的 2MB 页：P|RW|PWT|PCD */
+    ((uint64_t *)(uintptr_t)g_hi_pd)[pd_idx] =
+        base | (1ull << 7) | (1ull << 3) | (1ull << 4) | 0x03ull;
+
+    __asm__ volatile ("mfence" ::: "memory");
+    __asm__ volatile ("invlpg (%0)" :: "r"((void *)(uintptr_t)base) : "memory");
+    return 1;
 }
 
 /* ============================================================
@@ -446,7 +523,36 @@ static int event_poll_one(uint32_t *out_type, uint32_t *out_ep,
     return 1;
 }
 
-static int wait_bits_clear(uint32_t addr, uint32_t mask, uint64_t timeout) {    uint64_t start = u_rdtsc();
+/* 跳过 HCRST 时，BIOS 已经占用了若干 slot（QEMU/SeaBIOS 是 slot 1）。
+ * 不先释放，Enable Slot 拿到的新 slot 去 Address Device 会返回
+ * CC=5（TRB Error，端口已归属旧 slot）。这里把所有 slot 发一遍
+ * Disable Slot，然后一次性抽干完成事件。 */
+static void disable_existing_slots(void) {
+    uint32_t n = g_max_slots;
+    if (n > 64u) n = 64u;
+
+    for (uint32_t s = 1; s <= n; s++) {
+        ring_push(&g_cmd, 0, 0, 0,
+                  TRB_TYPE(TRB_DISABLE_SLOT) | (s << 24));
+    }
+    flush_ring(&g_cmd);
+    doorbell(0, 0);
+
+    uint32_t got = 0;
+    uint64_t t0 = u_rdtsc();
+    while (got < n && (u_rdtsc() - t0) < 500000000ull) {
+        uint32_t dw2 = 0, dw3 = 0;
+        if (!event_wait(TRB_EVT_CMD, 0xFFFFFFFFu, &dw2, &dw3,
+                        20000000ull)) {
+            break;
+        }
+        got++;
+    }
+    printk("[USB] disable slots: drained %u event(s)\n", got);
+}
+
+static int wait_bits_clear(uint64_t addr, uint32_t mask, uint64_t timeout) {
+    uint64_t start = u_rdtsc();
     while (rd32(addr) & mask) {
         if (u_rdtsc() - start > timeout) {
             return 0;
@@ -455,7 +561,7 @@ static int wait_bits_clear(uint32_t addr, uint32_t mask, uint64_t timeout) {    
     return 1;
 }
 
-static int wait_bits_set(uint32_t addr, uint32_t mask, uint64_t timeout) {
+static int wait_bits_set(uint64_t addr, uint32_t mask, uint64_t timeout) {
     uint64_t start = u_rdtsc();
     while ((rd32(addr) & mask) != mask) {
         if (u_rdtsc() - start > timeout) {
@@ -600,43 +706,189 @@ static int bot_command(const uint8_t *cb, uint32_t cb_len,
  * 控制器初始化
  * ============================================================ */
 
+/* ============================================================
+ * xHCI Legacy Support Hand-Off
+ * ------------------------------------------------------------
+ * Legacy BIOS 通过 xHCI 扩展能力中的 USB Legacy Support（ID 1）
+ * 保留控制器所有权。只要 BIOS-owned semaphore 还置位，BIOS 的
+ * SMM 就可能拦截 MMIO / 复位端口，OS 的任何复位和枚举都会失败。
+ *
+ * 流程与 EHCI 相同：置 OS-owned，等待 BIOS-owned 清零（规范建议
+ * 1 秒），然后关闭 USBLEGCTLSTS 低 16 位的 SMI 使能。BIOS 不释放
+ * （"xHCI Hand-off" 关闭）时与 Linux 一致：打印警告后强制继续，
+ * 由后续 HCRST 是否超时来决定能否真正使用控制器。
+ *
+ * xECP 指针在 HCCPARAMS1 的 bits 16..31，单位 dword；
+ * 每个扩展能力第一个 DWORD 的 bit 8..15 是下一个能力的 dword 偏移。
+ * ============================================================ */
+
+static int xhci_legacy_handoff(uint64_t base) {
+    uint32_t hcc1 = rd32(base + XHCI_HCCPARAMS1);
+    uint32_t xecp = (hcc1 >> 16) & 0xFFFFu;
+
+    if (xecp == 0u) {
+        printk("[USB] xHCI legacy: no xECP (hcc1=0x%x)\n", hcc1);
+        return 0;
+    }
+
+    uint64_t off = (uint64_t)xecp * 4ull;
+    for (int guard = 0; guard < 64; guard++) {
+        uint32_t cap = rd32(base + off);
+        uint32_t id = cap & 0xFFu;
+        uint32_t next = (cap >> 8) & 0xFFu;
+
+        if (id == 1u) {
+            uint32_t v = cap;
+            int bios_owned = (int)((v >> 16) & 1u);
+            int os_owned = (int)((v >> 24) & 1u);
+            int result = 1;
+
+            printk("[USB] xHCI legacy cap@0x%x bios=%d os=%d\n",
+                   (unsigned int)off, bios_owned, os_owned);
+
+            if (bios_owned) {
+                wr32(base + off, v | (1u << 24));
+                uint64_t start = u_rdtsc();
+                while ((rd32(base + off) & (1u << 16)) != 0u) {
+                    if (u_rdtsc() - start > USB_TIMEOUT_INIT) {
+                        printk("[USB] xHCI BIOS handoff timeout, forcing\n");
+                        result = 2;
+                        break;
+                    }
+                }
+                if ((rd32(base + off) & (1u << 16)) == 0u) {
+                    printk("[USB] xHCI BIOS handoff complete\n");
+                }
+            }
+
+            uint32_t ctl = rd32(base + off + 4u);
+            if ((ctl & 0x0000FFFFu) != 0u) {
+                wr32(base + off + 4u, ctl & ~0x0000FFFFu);
+                printk("[USB] xHCI SMI disabled (legctlsts=0x%x)\n", ctl);
+            }
+            return result;
+        }
+
+        if (next == 0u) {
+            break;
+        }
+        off = (uint64_t)next * 4ull;
+    }
+
+    printk("[USB] xHCI legacy: capability not found\n");
+    return 0;
+}
+
+/* ============================================================
+ * Supported Protocol 解析
+ * ------------------------------------------------------------
+ * xECP 里 Capability ID 2 描述一组端口的协议：
+ *   DWORD0 bits24..31 = 协议大版本（0x02=USB2，0x03=USB3）
+ *   DWORD2 bits0..7   = 起始端口号，bits8..15 = 端口数量
+ * USB3 端口在 BIOS 移交后可能停在 Disabled/U3，端口状态机不会
+ * 主动探测设备；必须由 OS 写 PLS=RxDetect 才能看到 SuperSpeed
+ * 设备（USB2 设备会落到同一物理口的 USB2 逻辑端口上）。
+ * ============================================================ */
+
+static void xhci_parse_protocols(void) {
+    uint32_t hcc1 = rd32(g_mmio + XHCI_HCCPARAMS1);
+    uint32_t xecp = (hcc1 >> 16) & 0xFFFFu;
+
+    g_usb3_mask = 0;
+
+    if (xecp == 0u) {
+        printk("[USB] proto: no xECP\n");
+        return;
+    }
+
+    uint64_t off = (uint64_t)xecp * 4ull;
+    for (int guard = 0; guard < 64; guard++) {
+        uint32_t cap = rd32(g_mmio + off);
+        uint32_t id = cap & 0xFFu;
+        uint32_t next = (cap >> 8) & 0xFFu;
+        uint32_t rev = (cap >> 24) & 0xFFu;
+
+        if (id == 2u) {
+            uint32_t d3 = rd32(g_mmio + off + 8u);
+            uint32_t first = d3 & 0xFFu;
+            uint32_t count = (d3 >> 8) & 0xFFu;
+
+            if (count > 0u) {
+                printk("[USB] proto rev=%u ports %u..%u\n",
+                       (unsigned int)rev, (unsigned int)first,
+                       (unsigned int)(first + count - 1u));
+            }
+            if (rev == 3u) {
+                for (uint32_t p = first;
+                     p < first + count && p < 32u; p++) {
+                    if (p >= 1u) {
+                        g_usb3_mask |= (1u << p);
+                    }
+                }
+            }
+        }
+
+        if (next == 0u) {
+            break;
+        }
+        off = (uint64_t)next * 4ull;
+    }
+}
+
 static int find_xhci(void) {
-    for (uint8_t bus = 0; bus < 4; bus++) {
+    for (uint32_t bus = 0; bus < 256u; bus++) {
         for (uint8_t slot = 0; slot < 32; slot++) {
-            uint32_t id = pci_read32(bus, slot, 0, 0x00);
+            uint32_t id = pci_read32((uint8_t)bus, slot, 0, 0x00);
             if (id == 0xFFFFFFFFu) {
                 continue;
             }
-            uint8_t header = pci_read8(bus, slot, 0, 0x0E);
+            uint8_t header = pci_read8((uint8_t)bus, slot, 0, 0x0E);
             uint8_t funcs = (header & 0x80u) ? 8u : 1u;
 
             for (uint8_t fn = 0; fn < funcs; fn++) {
-                uint32_t cfg = pci_read32(bus, slot, fn, 0x00);
+                uint32_t cfg = pci_read32((uint8_t)bus, slot, fn, 0x00);
                 if (cfg == 0xFFFFFFFFu) {
                     continue;
                 }
-                uint8_t prog = pci_read8(bus, slot, fn, 0x09);
-                uint8_t sub  = pci_read8(bus, slot, fn, 0x0A);
-                uint8_t cls  = pci_read8(bus, slot, fn, 0x0B);
+                uint8_t prog = pci_read8((uint8_t)bus, slot, fn, 0x09);
+                uint8_t sub  = pci_read8((uint8_t)bus, slot, fn, 0x0A);
+                uint8_t cls  = pci_read8((uint8_t)bus, slot, fn, 0x0B);
 
                 if (cls != 0x0Cu || sub != 0x03u || prog != 0x30u) {
                     continue;
                 }
 
-                uint64_t bar = pci_bar64(bus, slot, fn, 0x10);
-                if (bar == 0 || bar >= 0x100000000ull) {
-                    return 0;
+                uint64_t bar = pci_bar64((uint8_t)bus, slot, fn, 0x10);
+                if (bar == 0) {
+                    continue;   /* 该功能没有可用的 MMIO BAR */
                 }
 
-                uint16_t cmd = pci_read16(bus, slot, fn, 0x04);
-                pci_write16(bus, slot, fn, 0x04,
+                uint16_t cmd = pci_read16((uint8_t)bus, slot, fn, 0x04);
+                pci_write16((uint8_t)bus, slot, fn, 0x04,
                             (uint16_t)(cmd | 0x0006u));   /* MEM | MASTER */
 
-                g_mmio = (uint32_t)bar;
-                mark_mmio_uc(g_mmio, 64u * 1024u);
-                printk("[USB] xHCI bus=%u slot=%u fn=%u BAR0=0x%x\n",
+                if (bar >= 0x100000000ull) {
+                    if (!map_high_mmio_uc(bar)) {
+                        printk("[USB] xHCI BAR0 hi=0x%x lo=0x%x cannot map\n",
+                               (unsigned int)(bar >> 32), (unsigned int)bar);
+                        continue;
+                    }
+                } else {
+                    mark_mmio_uc((uint32_t)bar, 64u * 1024u);
+                }
+                g_mmio = bar;
+                printk("[USB] xHCI bus=%u slot=%u fn=%u BAR0 hi=0x%x lo=0x%x\n",
                        (unsigned int)bus, (unsigned int)slot,
-                       (unsigned int)fn, g_mmio);
+                       (unsigned int)fn,
+                       (unsigned int)(bar >> 32), (unsigned int)bar);
+
+                /* 必须在读取 CAPLENGTH 之后、任何 HCRST 之前完成接管。
+                 * 读取 MMIO 只依赖 BAR，不会触发 SMI 竞争。 */
+                g_diag_legacy = xhci_legacy_handoff(bar);
+                g_diag_bus = (int)bus;
+                g_diag_slot = (int)slot;
+                g_diag_fn = (int)fn;
+                g_diag_bar = bar;
                 return 1;
             }
         }
@@ -648,6 +900,9 @@ static int controller_init(void) {
     uint32_t cap = rd32(g_mmio + XHCI_CAPLENGTH);
     g_caplen = cap & 0xFFu;
     g_op = g_mmio + g_caplen;
+
+    /* 在端口状态机启动前解析协议，确定哪些端口是 USB3。 */
+    xhci_parse_protocols();
 
     uint32_t hcs1 = rd32(g_mmio + XHCI_HCSPARAMS1);
     g_max_slots = hcs1 & 0xFFu;
@@ -671,25 +926,87 @@ static int controller_init(void) {
     g_db = g_mmio + dboff;
     g_rt = g_mmio + rtsoff;
 
-    /* 先停控制器：HCH（USBSTS.bit0）置位才表示已停止。
-     * 固件可能已经停在 halted 状态，此时不需要再等。 */
-    if ((rd32(g_op + OP_USBSTS) & 1u) == 0) {
-        wr32(g_op + OP_USBCMD, rd32(g_op + OP_USBCMD) & ~1u);
-        if (!wait_bits_set(g_op + OP_USBSTS, 1u, USB_TIMEOUT_INIT)) {
-            printk("[USB] halt timeout sts=0x%x\n", rd32(g_op + OP_USBSTS));
-            return 0;
+    /* 在停控制器/复位之前抓一份 BIOS 留下的端口快照。
+     * 这是判断"U 盘端口是不是被 HCRST 弄丢"的唯一依据：BIOS 能从
+     * U 盘启动，说明那个端口此刻至少有 CCS=1（通常还有 PED=1）。 */
+    g_pre_conn = 0;
+    for (uint32_t p = 1; p <= g_max_ports && p < 32u; p++) {
+        uint32_t v = rd32(g_op + OP_PORTS + (p - 1u) * 0x10u);
+        g_pre_portsc[p] = v;
+        if (v & 1u) {
+            g_pre_conn |= (1u << p);
+        }
+    }
+    printk("[USB] pre-reset conn=0x%x\n", g_pre_conn);
+
+    /* 在覆盖 DCBAA 之前，读 BIOS 留下的设备上下文，建立
+     * slot -> 根端口 的精确映射。BIOS 的 DCBAA 指向它自己的
+     * 设备上下文数组；Slot Context.dword1[16:23] 就是根端口号。
+     * 有了这张表，接管时就能复用"正好属于该端口"的 slot，
+     * 不会把别的设备错绑到当前端口。 */
+    u_memset(g_bios_slot_port, 0, sizeof(g_bios_slot_port));
+    {
+        uint64_t old_dcbaap = rd64(g_op + OP_DCBAAP);
+        if (old_dcbaap != 0 && old_dcbaap < 0x100000000ull) {
+            uint64_t *old = (uint64_t *)(uintptr_t)old_dcbaap;
+            for (uint32_t s = 1; s <= g_max_slots && s < 65u; s++) {
+                uint64_t ctx = old[s];
+                if (ctx == 0 || ctx >= 0x100000000ull || (ctx & 0x3Fu)) {
+                    continue;
+                }
+                uint32_t d0 = *(volatile uint32_t *)(uintptr_t)ctx;
+                uint32_t d1 = *(volatile uint32_t *)(uintptr_t)(ctx + 4u);
+                uint32_t d3 = *(volatile uint32_t *)(uintptr_t)(ctx + 12u);
+                uint32_t port = (d1 >> 16) & 0xFFu;
+                uint32_t speed = (d0 >> 20) & 0xFu;
+                uint32_t state = (d3 >> 27) & 0x1Fu;
+                /* 只接受"看起来像真的设备上下文"的条目：
+                 * Slot State 1..3（Enabled/Addressed/Configured）、
+                 * Speed 1..4、端口号在范围内。内存被复用时这些
+                 * 字段通常是垃圾，直接丢弃比错绑设备安全。 */
+                if (state < 1u || state > 3u) {
+                    continue;
+                }
+                if (speed < 1u || speed > 4u) {
+                    continue;
+                }
+                if (port >= 1u && port <= g_max_ports) {
+                    g_bios_slot_port[s] = (uint8_t)port;
+                }
+            }
+            for (uint32_t s = 1; s <= g_max_slots && s < 65u; s++) {
+                if (g_bios_slot_port[s]) {
+                    printk("[USB] bios slot%u -> port%u\n",
+                           s, (unsigned int)g_bios_slot_port[s]);
+                }
+            }
         }
     }
 
-    /* HCRST */
-    wr32(g_op + OP_USBCMD, rd32(g_op + OP_USBCMD) | 2u);
-    if (!wait_bits_clear(g_op + OP_USBCMD, 2u, USB_TIMEOUT_INIT)) {
-        printk("[USB] HCRST timeout cmd=0x%x\n", rd32(g_op + OP_USBCMD));
-        return 0;
+    /* 先停控制器：HCH（USBSTS.bit0）置位才表示已停止。
+     * BIOS 从 U 盘启动后控制器可能仍有活动端口/未完成传输，
+     * halt 可能超过 1 秒。这里不能直接放弃：紧随其后的 HCRST
+     * 会强制复位整个控制器，能把它从 BIOS 留下的状态里救回来。
+     * Linux 的 xhci 驱动同样在 halt 超时后继续复位流程。 */
+    if ((rd32(g_op + OP_USBSTS) & 1u) == 0) {
+        wr32(g_op + OP_USBCMD, rd32(g_op + OP_USBCMD) & ~1u);
+        if (!wait_bits_set(g_op + OP_USBSTS, 1u, USB_TIMEOUT_INIT)) {
+            printk("[USB] halt timeout sts=0x%x, forcing reset\n",
+                   rd32(g_op + OP_USBSTS));
+        }
     }
-    if (!wait_bits_clear(g_op + OP_USBSTS, 1u << 11, USB_TIMEOUT_INIT)) {
-        printk("[USB] CNR timeout sts=0x%x\n", rd32(g_op + OP_USBSTS));
-        return 0;
+
+    /* 不再做 HCRST。
+     * 2026-11-29 真机证据（昭阳 K42-80，Insyde BIOS，legacy=none）：
+     *   pre-rst : p3=E03  -> CCS=1 PED=1 PLS=0 speed=3 (High Speed)
+     *   HCRST 后 : p3=206E1 -> CCS=1 PED=0 PLS=7 Polling speed=1
+     * 即 BIOS 已经把 U 盘端口置为 Enabled，HCRST 反而把它打回 Polling，
+     * 之后对任何端口发起 PR 都无法再进入 Enabled（p2/p5/p7 同样）。
+     * 因此保留 BIOS 的端口状态，只重建控制器内部环。 */
+    printk("[USB] skip HCRST, adopt BIOS port state\n");
+    if ((rd32(g_op + OP_USBSTS) & (1u << 11)) != 0u) {
+        /* CNR：控制器尚未 ready 时不能写 DCBAA/CRCR，等一小会。 */
+        (void)wait_bits_clear(g_op + OP_USBSTS, 1u << 11, USB_TIMEOUT_INIT);
     }
 
     /* 4KB 页 */
@@ -724,13 +1041,43 @@ static int controller_init(void) {
         return 0;
     }
 
-    /* 给所有根端口上电 */
+    /* 不在这里拆 slot：真机上 Disable Slot 可能把端口一起打掉。
+     * 枚举时先尝试沿用 BIOS 的 slot（非破坏性），失败再统一拆。 */
+
+    /* 给所有根端口上电；USB3 端口另外写 RxDetect 让 PHY 重新检测设备。
+     * BIOS 移交时可能把 USB3 端口留在 Disabled/U3，端口状态机不会
+     * 主动探测 SuperSpeed 设备，CCS 就一直为 0。 */
+    g_diag_conn = 0;
     for (uint32_t p = 1; p <= g_max_ports; p++) {
-        uint32_t addr = g_op + OP_PORTS + (p - 1u) * 0x10u;
+        uint64_t addr = g_op + OP_PORTS + (p - 1u) * 0x10u;
         uint32_t v = rd32(addr);
+
         v &= ~0x00FE0000u;   /* 清 RW1C，避免误清状态 */
         v |= (1u << 9);      /* PP */
+
+        /* 不在这里写 PLS/RxDetect：这台机器全是 USB2 黑口，
+         * 对 USB2 端口写 RxDetect 属于未定义行为，可能反而让端口
+         * 停在检测不到设备的状态。USB3 端口由硬件在 Run 后自动
+         * 进入 RxDetect。 */
         wr32(addr, v);
+    }
+
+    /* 控制器 Run 后端口状态机需要一点时间更新 CCS。 */
+    {
+        uint64_t t0 = u_rdtsc();
+        while (u_rdtsc() - t0 < 200000000ull) {
+            __asm__ volatile ("pause");
+        }
+    }
+
+    /* 上电/检测完成后再记录连接状态，diag 与枚举都以这份为准。 */
+    for (uint32_t p = 1; p <= g_max_ports; p++) {
+        uint64_t addr = g_op + OP_PORTS + (p - 1u) * 0x10u;
+        uint32_t v = rd32(addr);
+        if ((v & 1u) && p < 64u) {
+            g_diag_conn |= (1u << p);
+            g_diag_speed[p] = (v >> 10) & 0xFu;
+        }
     }
 
     printk("[USB] ring=0x%x dcbaap=0x%x erdp=0x%x\n",
@@ -742,29 +1089,44 @@ static int controller_init(void) {
 }
 
 static int port_reset(uint32_t port) {
-    uint32_t addr = g_op + OP_PORTS + (port - 1u) * 0x10u;
+    uint64_t addr = g_op + OP_PORTS + (port - 1u) * 0x10u;
     uint32_t v = rd32(addr);
     uint32_t before = v;
 
-    v &= ~0x00FE0000u;
-    v |= (1u << 3);          /* PR */
+    if ((v & 1u) == 0u) {
+        return 0;
+    }
+
+    /* xHCI PortSC 位定义（必须和规范一致）：
+     *   bit0 CCS, bit1 PED, bit3 OCA, bit4 PR,
+     *   bit5..8 PLS, bit9 PP, bit10..13 Speed,
+     *   bit16 LWS, bit17..23 RW1C( CSC/PEC/WRC/OCC/RC/PLC/CEC )。
+     *
+     * 旧代码把 PR 写成了 bit3（OCA，只读位），所以复位从未真正
+     * 发起：真机上 PortSC 前后完全一致，设备永远无法进入 Enabled。
+     * QEMU 之所以能过，是因为 SeaBIOS 已经提前把端口复位并使能，
+     * 我们的写操作是否生效被掩盖了。 */
+    v &= ~0x00FE0000u;      /* 清 RW1C 状态位 */
+    v &= ~(0xFu << 5);      /* PLS 写 0（U0）；未置 LWS 时被硬件忽略 */
+    v |= (1u << 9);         /* PP：确保端口上电 */
+    v |= (1u << 4);         /* PR：发起端口复位 */
     wr32(addr, v);
 
     uint64_t start = u_rdtsc();
     for (;;) {
         v = rd32(addr);
-        if (v & (1u << 21)) {    /* PRC */
-            v &= ~0x00FE0000u;
-            v |= (1u << 21);     /* 写 1 清除 */
-            wr32(addr, v);
+        if (v & (1u << 21)) {    /* RC：复位完成 */
+            wr32(addr, (v & ~0x00FE0000u) | (1u << 21));  /* W1C 清除 */
             break;
         }
-        if (((v & (1u << 3)) == 0) && (v & 2u)) {   /* PR 已清且 PED */
+        if (((v & (1u << 4)) == 0u) && (v & 2u)) {   /* PR 自清且 PED */
             break;
         }
         if (u_rdtsc() - start > USB_TIMEOUT_INIT) {
-            printk("[USB] port%u reset timeout before=0x%x now=0x%x\n",
-                   port, before, v);
+            printk("[USB] port%u reset timeout before=0x%x now=0x%x "
+                   "pls=%u pp=%u\n",
+                   port, before, v, (unsigned int)((v >> 5) & 0xFu),
+                   (unsigned int)((v >> 9) & 1u));
             return 0;
         }
     }
@@ -774,11 +1136,13 @@ static int port_reset(uint32_t port) {
     for (;;) {
         v = rd32(addr);
         if ((v & 1u) && (v & 2u)) {   /* CCS + PED */
-            printk("[USB] port%u reset ok portsc=0x%x\n", port, v);
+            printk("[USB] port%u reset ok portsc=0x%x speed=%u\n",
+                   port, v, (unsigned int)((v >> 10) & 0xFu));
             return 1;
         }
         if (u_rdtsc() - start > USB_TIMEOUT_INIT) {
-            printk("[USB] port%u not enabled portsc=0x%x\n", port, v);
+            printk("[USB] port%u not enabled portsc=0x%x pls=%u\n",
+                   port, v, (unsigned int)((v >> 5) & 0xFu));
             return 0;
         }
     }
@@ -851,9 +1215,16 @@ static int address_device(uint32_t slot, uint32_t port, uint32_t speed) {
 
     uint32_t dw2 = 0, dw3 = 0;
     if (!event_wait(TRB_EVT_CMD, 0xFFFFFFFFu, &dw2, &dw3, USB_TIMEOUT_INIT)) {
+        printk("[USB] address dev: no event\n");
         return 0;
     }
-    return ((dw2 >> 24) & 0xFFu) == 1u;
+    uint32_t cc = (dw2 >> 24) & 0xFFu;
+    if (cc != 1u) {
+        printk("[USB] address dev cc=%u slot=%u dw3=0x%x\n",
+               cc, slot, dw3);
+        return 0;
+    }
+    return 1;
 }
 
 static int configure_endpoints(uint32_t slot, uint32_t port, uint32_t speed) {
@@ -1064,42 +1435,58 @@ static int scsi_probe(void) {
  * 对外初始化
  * ============================================================ */
 
-static int usb_enumerate(void) {
-    uint32_t port = 0;
-    for (uint32_t p = 1; p <= g_max_ports; p++) {
-        uint32_t v;
-        if (p == g_kbd_port) continue;      /* 已被 USB 键盘占用 */
-        v = rd32(g_op + OP_PORTS + (p - 1u) * 0x10u);
-        if (v & 1u) {
-            port = p;
-            break;
-        }
-    }
-    if (port == 0) {
-        printk("[USB] no device connected\n");
-        return 0;
-    }
-
-    if (!port_reset(port)) {
-        printk("[USB] port %u reset failed\n", port);
-        return 0;
-    }
-
+/* 尝试一个根端口：复位、寻址、读描述符、确认 BOT/SCSI 后再配置。 */
+static int enumerate_port(uint32_t port) {
     uint32_t portsc = rd32(g_op + OP_PORTS + (port - 1u) * 0x10u);
     uint32_t speed = (portsc >> 10) & 0xFu;
+
+    if ((portsc & 2u) == 0u) {
+        /* 端口未被 BIOS 使能，才需要自己复位。 */
+        if (!port_reset(port)) {
+            printk("[USB] port %u reset failed\n", port);
+            return 0;
+        }
+        portsc = rd32(g_op + OP_PORTS + (port - 1u) * 0x10u);
+        speed = (portsc >> 10) & 0xFu;
+    } else {
+        /* 端口已被 BIOS 使能（PED=1）：直接接管，不再复位。
+         * 真机上对已使能的 USB2 端口做 PR 反而会把它打回 Polling。 */
+        printk("[USB] port%u adopt enabled portsc=0x%x speed=%u\n",
+               port, portsc, speed);
+    }
     printk("[USB] device on port %u speed=%u\n", port, speed);
 
     uint32_t slot = 0;
-    if (!enable_slot(&slot)) {
-        printk("[USB] enable slot failed\n");
-        return 0;
+    int addressed = 0;
+
+    /* 阶段 1（非破坏性）：复用 BIOS DCBAA 里正好属于该端口的 slot。
+     * 不用盲目扫 slot，避免把别的设备（摄像头/蓝牙）错绑到这个端口。 */
+    for (uint32_t s = 1; s <= g_max_slots && s < 65u && !addressed; s++) {
+        if (g_bios_slot_port[s] != port) {
+            continue;
+        }
+        if (address_device(s, port, speed)) {
+            slot = s;
+            addressed = 1;
+            printk("[USB] addressed port%u via bios slot %u\n", port, s);
+        } else {
+            printk("[USB] bios slot%u (port%u) address failed\n", s, port);
+        }
+    }
+
+    /* 阶段 2（破坏性兜底）：全部 Disable Slot 后重新 Enable。 */
+    if (!addressed) {
+        disable_existing_slots();
+        if (!enable_slot(&slot)) {
+            printk("[USB] enable slot failed\n");
+            return 0;
+        }
+        if (!address_device(slot, port, speed)) {
+            printk("[USB] address device failed\n");
+            return 0;
+        }
     }
     g_slot = slot;
-
-    if (!address_device(slot, port, speed)) {
-        printk("[USB] address device failed\n");
-        return 0;
-    }
 
     /* GET_DESCRIPTOR(DEVICE) */
     if (!control_transfer(0x80, 6, (DESC_DEVICE << 8), 0,
@@ -1115,6 +1502,15 @@ static int usb_enumerate(void) {
            (unsigned int)(g_desc[8] | ((uint32_t)g_desc[9] << 8)),
            (unsigned int)(g_desc[10] | ((uint32_t)g_desc[11] << 8)));
 
+    /* 先读配置描述符确认是 BOT/SCSI，再 SET_CONFIGURATION。
+     * 真机根端口上同时插着键盘/鼠标/Hub，无条件配置会破坏它们，
+     * 也会让后面的 USB 键盘初始化多绕一圈。 */
+    uint32_t mps_in = 0, mps_out = 0, dci_in = 0, dci_out = 0;
+    if (!parse_config(&mps_in, &mps_out, &dci_in, &dci_out)) {
+        printk("[USB] port%u not BOT/SCSI, skipped\n", port);
+        return 0;
+    }
+
     /* SET_CONFIGURATION(1) */
     if (!control_transfer(0x00, 9, 1, 0, 0, 0, 0)) {
         printk("[USB] set configuration failed\n");
@@ -1123,12 +1519,6 @@ static int usb_enumerate(void) {
 
     /* SET_INTERFACE(0, alt 0)：部分设备要求显式选择备用设置 */
     control_transfer(0x01, 11, 0, 0, 0, 0, 0);
-
-    uint32_t mps_in = 0, mps_out = 0, dci_in = 0, dci_out = 0;
-    if (!parse_config(&mps_in, &mps_out, &dci_in, &dci_out)) {
-        printk("[USB] no BOT/SCSI interface\n");
-        return 0;
-    }
 
     g_mps_in = mps_in;
     g_mps_out = mps_out;
@@ -1188,6 +1578,34 @@ static int usb_enumerate(void) {
 
     g_msc_port = port;
     return 1;
+}
+
+static int usb_enumerate(void) {
+    /* 遍历所有根端口：真机上键盘、鼠标、U 盘可能同时在线，
+     * 第一个连接的设备不一定就是存储设备，必须逐个尝试。 */
+    for (uint32_t p = 1; p <= g_max_ports; p++) {
+        uint32_t v;
+
+        if (p == g_kbd_port) {
+            continue;      /* 已被 USB 键盘占用 */
+        }
+
+        v = rd32(g_op + OP_PORTS + (p - 1u) * 0x10u);
+        if ((v & 1u) == 0u) {
+            continue;
+        }
+
+        printk("[USB] root port%u connected portsc=0x%x speed=%u\n",
+               p, v, (unsigned int)((v >> 10) & 0xFu));
+
+        if (enumerate_port(p)) {
+            return 1;
+        }
+        printk("[USB] port%u skipped\n", p);
+    }
+
+    printk("[USB] no mass-storage device on any root port\n");
+    return 0;
 }
 
 /* ============================================================
@@ -1435,18 +1853,21 @@ int usb_kbd_init(void) {
 
     if (g_kbd_ready) return 1;
 
-    if (!g_ctrl_ready) {
-        if (!find_xhci()) return 0;
-        if (!controller_init()) return 0;
-        g_ctrl_ready = 1;
-    }
-
+    /* 限流必须放在控制器初始化之前：控制器不可用时（BIOS 未释放、
+     * halt 超时）每次重试都会完整走一遍 1 秒级超时，如果只按
+     * 5 秒节流，键盘轮询会把系统拖到几乎无法使用。 */
     if (g_kbd_tried &&
         (u_rdtsc() - g_kbd_last_try) < 5000000000ull) {
         return 0;
     }
     g_kbd_tried = 1;
     g_kbd_last_try = u_rdtsc();
+
+    if (!g_ctrl_ready) {
+        if (!find_xhci()) return 0;
+        if (!controller_init()) return 0;
+        g_ctrl_ready = 1;
+    }
 
     for (p = 1; p <= g_max_ports; p++) {
         uint32_t v;
@@ -1506,28 +1927,45 @@ int usb_msc_init(void) {
     if (g_state == 1) {
         return 1;
     }
-    if (g_state == 2) {
+
+    /* 允许调试阶段失败后、正常启动阶段再试（BIOS 可能还没释放
+     * 控制器）。调试阶段会由裸写日志、Crazy 帧和 disk 命令各探测
+     * 一次，上限 4 保证正常启动的 blk_init 仍有真正的最后一次机会；
+     * 达到上限后直接返回，避免不可用时每次 1 秒级超时拖慢 shell。 */
+    if (g_try_count >= 4) {
         return 0;
     }
-    g_state = 2;
+    g_try_count++;
+
+    /* 失败不能永久锁死：调试模式会在 dbg 控制台阶段先探测一次
+     * （裸写日志需要启动盘），那一轮可能因为 BIOS 仍持有 xHCI
+     * 而失败。进入正常启动后必须允许重新探测。 */
+    g_diag_phase = 2;
 
     if (!g_ctrl_ready) {
         if (!find_xhci()) {
+            g_diag_phase = 4;
             printk("[USB] no xHCI controller\n");
+            g_state = 2;
             return 0;
         }
         if (!controller_init()) {
+            g_diag_phase = 2;
             printk("[USB] xHCI init failed\n");
+            g_state = 2;
             return 0;
         }
         g_ctrl_ready = 1;
     }
     if (!usb_enumerate()) {
+        g_diag_phase = 3;
         printk("[USB] no usable mass-storage device\n");
+        g_state = 2;
         return 0;
     }
 
     g_state = 1;
+    g_diag_phase = 1;
     printk("[USB] %s, %u sectors (%u MB)\n",
            g_name, g_total_sectors,
            (unsigned int)(g_total_sectors / 2048u));
@@ -1538,50 +1976,107 @@ int usb_msc_present(void) {
     return g_state == 1;
 }
 
-int usb_msc_read(uint32_t lba, uint8_t *buf) {
-    if (g_state != 1) {
+/* ============================================================
+ * 重新扫描根端口（dbg 控制台 usbrescan 使用）
+ * ------------------------------------------------------------
+ * 不重新 HCRST，只重新读取端口状态并尝试枚举。用户可以在不重启
+ * 的情况下拔插 U 盘、观察哪个端口 CCS 变化，从而确认 U 盘到底
+ * 挂在哪个端口上。
+ * ============================================================ */
+int usb_msc_rescan(void) {
+    if (!g_ctrl_ready) {
+        g_state = 0;
+        g_try_count = 0;
+        return usb_msc_init();
+    }
+
+    g_state = 0;
+    g_diag_conn = 0;
+    for (uint32_t p = 1; p <= g_max_ports; p++) {
+        uint64_t addr = g_op + OP_PORTS + (p - 1u) * 0x10u;
+        uint32_t v = rd32(addr);
+        if ((v & 1u) && p < 64u) {
+            g_diag_conn |= (1u << p);
+            g_diag_speed[p] = (v >> 10) & 0xFu;
+        }
+    }
+
+    if (!usb_enumerate()) {
+        g_state = 2;
+        g_diag_phase = 3;
         return 0;
     }
 
-    uint8_t cb[10];
-    u_memset(cb, 0, sizeof(cb));
-    cb[0] = 0x28;
-    cb[2] = (uint8_t)(lba >> 24);
-    cb[3] = (uint8_t)(lba >> 16);
-    cb[4] = (uint8_t)(lba >> 8);
-    cb[5] = (uint8_t)lba;
-    cb[7] = 0;
-    cb[8] = 1;
-
-    if (!bot_command(cb, 10, g_xfer_buf, 512, 1)) {
-        return 0;
-    }
-    u_memcpy(buf, g_xfer_buf, 512);
-    g_read_sectors++;
+    g_state = 1;
+    g_diag_phase = 1;
     return 1;
 }
 
+int usb_msc_read(uint32_t lba, uint8_t *buf) {
+    return usb_msc_read_multi(lba, 1, buf);
+}
+
 int usb_msc_write(uint32_t lba, const uint8_t *buf) {
-    if (g_state != 1) {
-        return 0;
+    return usb_msc_write_multi(lba, 1, buf);
+}
+
+/* 批量读：一条 READ(10) 最多搬 64 个扇区（32KB，正好是 g_xfer_buf
+ * 的大小）。安装器复制 128MB 时命令数从 26 万降到 4 千，USB 往返
+ * 开销不再主导总耗时。 */
+int usb_msc_read_multi(uint32_t lba, uint32_t count, uint8_t *buf) {
+    if (g_state != 1) return 0;
+
+    while (count > 0) {
+        uint32_t n = (count > 64u) ? 64u : count;
+        uint32_t bytes = n * 512u;
+
+        uint8_t cb[10];
+        u_memset(cb, 0, sizeof(cb));
+        cb[0] = 0x28;
+        cb[2] = (uint8_t)(lba >> 24);
+        cb[3] = (uint8_t)(lba >> 16);
+        cb[4] = (uint8_t)(lba >> 8);
+        cb[5] = (uint8_t)lba;
+        cb[7] = (uint8_t)(n >> 8);
+        cb[8] = (uint8_t)n;
+
+        if (!bot_command(cb, 10, g_xfer_buf, bytes, 1)) return 0;
+        u_memcpy(buf, g_xfer_buf, bytes);
+        g_read_sectors += n;
+
+        lba += n;
+        buf += bytes;
+        count -= n;
     }
+    return 1;
+}
 
-    u_memcpy(g_xfer_buf, buf, 512);
+int usb_msc_write_multi(uint32_t lba, uint32_t count, const uint8_t *buf) {
+    if (g_state != 1) return 0;
 
-    uint8_t cb[10];
-    u_memset(cb, 0, sizeof(cb));
-    cb[0] = 0x2A;
-    cb[2] = (uint8_t)(lba >> 24);
-    cb[3] = (uint8_t)(lba >> 16);
-    cb[4] = (uint8_t)(lba >> 8);
-    cb[5] = (uint8_t)lba;
-    cb[7] = 0;
-    cb[8] = 1;
+    while (count > 0) {
+        uint32_t n = (count > 64u) ? 64u : count;
+        uint32_t bytes = n * 512u;
 
-    if (!bot_command(cb, 10, g_xfer_buf, 512, 0)) {
-        return 0;
+        u_memcpy(g_xfer_buf, buf, bytes);
+
+        uint8_t cb[10];
+        u_memset(cb, 0, sizeof(cb));
+        cb[0] = 0x2A;
+        cb[2] = (uint8_t)(lba >> 24);
+        cb[3] = (uint8_t)(lba >> 16);
+        cb[4] = (uint8_t)(lba >> 8);
+        cb[5] = (uint8_t)lba;
+        cb[7] = (uint8_t)(n >> 8);
+        cb[8] = (uint8_t)n;
+
+        if (!bot_command(cb, 10, g_xfer_buf, bytes, 0)) return 0;
+        g_write_sectors += n;
+
+        lba += n;
+        buf += bytes;
+        count -= n;
     }
-    g_write_sectors++;
     return 1;
 }
 
@@ -1606,4 +2101,97 @@ void usb_msc_stats(uint32_t *reads, uint32_t *writes) {
 
 const char *usb_msc_name(void) {
     return g_name;
+}
+
+/* ============================================================
+ * 诊断输出（systeminfo）
+ * ------------------------------------------------------------
+ * 真机没有串口时，用户只能通过系统信息判断 USB 探测停在哪一步：
+ *   - 没找到 xHCI 控制器；
+ *   - 找到控制器但初始化失败（BIOS 未释放 / HCRST 超时）；
+ *   - 根端口上只有非存储设备，或设备不是 BOT/SCSI。
+ * ============================================================ */
+void usb_msc_diag(int verbose) {
+    if (g_diag_phase == 0) {
+        printk("  xHCI       : not probed\n");
+        return;
+    }
+    if (g_diag_phase == 4) {
+        printk("  xHCI       : no controller\n");
+        return;
+    }
+
+    printk("  xHCI       : %02x:%02x.%x bar=0x%x ports=%u slots=%u "
+           "legacy=%s usb3=0x%x\n",
+           (unsigned int)g_diag_bus, (unsigned int)g_diag_slot,
+           (unsigned int)g_diag_fn, (unsigned int)g_diag_bar,
+           (unsigned int)g_max_ports, (unsigned int)g_max_slots,
+           g_diag_legacy == 1 ? "owned" :
+           (g_diag_legacy == 2 ? "BIOS-timeout" : "none"),
+           g_usb3_mask);
+
+    /* HCRST 之前的端口快照：BIOS 从 U 盘启动，U 盘端口在这里
+     * 一定是 CCS=1。对比它和下面的实时 portsc，就能判断端口
+     * 是在复位前就看不见，还是被 HCRST 弄丢了。 */
+    if (g_pre_conn != 0u) {
+        printk("    pre-rst  :");
+        for (uint32_t p = 1; p < 32u; p++) {
+            if ((g_pre_conn & (1u << p)) == 0u) {
+                continue;
+            }
+            printk(" p%u=%x", (unsigned int)p,
+                   (unsigned int)g_pre_portsc[p]);
+        }
+        printk("\n");
+    }
+
+    /* 实时控制器状态：判断是否已 Run、是否仍在 halt/CNR。 */
+    if (verbose && g_ctrl_ready) {
+        printk("    hc       : cmd=0x%x sts=0x%x caplen=0x%x\n",
+               rd32(g_op + OP_USBCMD), rd32(g_op + OP_USBSTS), g_caplen);
+    }
+
+    if (verbose) {
+        /* systeminfo：只列连接端口，带上完整解码。 */
+        for (uint32_t p = 1; p < 32u; p++) {
+            if ((g_diag_conn & (1u << p)) == 0u) {
+                continue;
+            }
+            uint32_t cur = g_ctrl_ready
+                               ? rd32(g_op + OP_PORTS + (p - 1u) * 0x10u)
+                               : 0u;
+            printk("    port%-2u   : portsc=0x%x pls=%u ccs=%u ped=%u "
+                   "pp=%u speed=%u\n",
+                   (unsigned int)p, cur,
+                   (unsigned int)((cur >> 5) & 0xFu),
+                   (unsigned int)(cur & 1u),
+                   (unsigned int)((cur >> 1) & 1u),
+                   (unsigned int)((cur >> 9) & 1u),
+                   (unsigned int)((cur >> 10) & 0xFu));
+        }
+    } else if (g_ctrl_ready) {
+        /* dbg 控制台：把全部端口的 PortSC 紧凑打印出来。
+         * U 盘所在端口可能 CCS=0（停在 Disabled/U3 或未上电），
+         * 只列 CCS=1 的端口会把真正的问题端口藏掉。 */
+        uint32_t shown = 0;
+        printk("    portsc   :");
+        for (uint32_t p = 1; p <= g_max_ports && p < 32u; p++) {
+            uint32_t cur = rd32(g_op + OP_PORTS + (p - 1u) * 0x10u);
+            printk(" %x", cur);
+            shown++;
+            if ((shown % 8u) == 0u && p != g_max_ports) {
+                printk("\n               ");
+            }
+        }
+        printk("\n");
+    }
+
+    if (g_diag_phase == 1) {
+        printk("    state    : ready, %u sectors\n",
+               (unsigned int)g_total_sectors);
+    } else if (g_diag_phase == 2) {
+        printk("    state    : controller init failed\n");
+    } else {
+        printk("    state    : no BOT/SCSI device\n");
+    }
 }

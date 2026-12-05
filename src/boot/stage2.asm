@@ -53,28 +53,8 @@ start:
     mov al, 0x0F
     out dx, al
 
-    ; --- Banner (blue ASCII art) ---
-    mov si, banner
-    call print_banner
-
-    ; --- Memory Info ---
-    call print_mem_info
-
-    ; --- Drive Info ---
-    call print_drive_info
-
-    ; --- VGA Info ---
-    call print_vga_info
-
-    ; --- CPU Info ---
-    call print_cpu_info
-
-    ; --- 准备好 ---
-    mov si, ready_msg
-    call print_string
-
-    ; --- 跳转到 Stage 3: 保护模式切换 ---
-    ; pm.asm 已由 boot.asm 读到 0x8600
+    ; --- 启动画面阶段不再向 VGA 输出任何文字 ---
+    ; 早期诊断信息全部走 COM1；屏幕留给内核的图形启动画面。
     jmp 0x8600
 
     ; --- fallback: 如果跳不过去，停在这里 ---

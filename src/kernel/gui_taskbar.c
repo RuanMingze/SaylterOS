@@ -35,6 +35,7 @@ void gui_taskbar_drag_end(void);
  * 否则松开时按普通点击启动应用。 */
 static int g_drag_slot = -1;
 static int g_drag_sy = 0;
+static int g_drag_sx = 0;
 static int g_drag_active = 0;
 
 /* 右键菜单目标 */
@@ -74,12 +75,54 @@ const struct GuiAppDef g_apps[GUI_APP_COUNT] = {
 static int g_pin[TB_MAX_PIN];
 static int g_pin_count;
 static int g_pin_loaded;
+static int g_tb_pos = GUI_TB_BOTTOM;
+
+int gui_tb_pos(void) { return g_tb_pos; }
+
+int gui_taskbar_bar_y(void) {
+    if (g_tb_pos == GUI_TB_TOP) return 0;
+    if (g_tb_pos == GUI_TB_BOTTOM) return gH - GUI_TASKBAR_H;
+    return 0;
+}
+
+int gui_work_left(void) {
+    return (g_tb_pos == GUI_TB_LEFT) ? GUI_TASKBAR_W : 0;
+}
+
+int gui_work_top(void) {
+    return (g_tb_pos == GUI_TB_TOP) ? GUI_TASKBAR_H : 0;
+}
+
+int gui_work_right(void) {
+    return gW;
+}
+
+int gui_work_bottom(void) {
+    return (g_tb_pos == GUI_TB_BOTTOM) ? (gH - GUI_TASKBAR_H) : gH;
+}
+
+int gui_in_taskbar(int x, int y) {
+    if (g_tb_pos == GUI_TB_LEFT) return x < GUI_TASKBAR_W;
+    if (g_tb_pos == GUI_TB_TOP) return y < GUI_TASKBAR_H;
+    return y >= gH - GUI_TASKBAR_H;
+}
+
+static int tb_horizontal(void) {
+    return g_tb_pos != GUI_TB_LEFT;
+}
 
 /* SlyzFS 桥接层导出的接口（与 gui.c 使用同一套） */
 extern void *slyzfs_open(const char *path, const char *mode);
 extern int   slyzfs_read(void *fh, uint8_t *buf, int n);
 extern int   slyzfs_write(void *fh, const uint8_t *buf, int n);
 extern void  slyzfs_close(void *fh);
+
+static int tb_prefix(const char *s, const char *p) {
+    while (*p) {
+        if (*s++ != *p++) return 0;
+    }
+    return 1;
+}
 
 static int tb_app_index(int win) {
     for (int i = 0; i < GUI_APP_COUNT; i++) {
@@ -112,31 +155,50 @@ void gui_taskbar_prefs_load(void) {
 
     if (n > 0) {
         buf[n] = '\0';
-        char *p = buf;
-        while (*p && *p != '=') p++;
-        if (*p == '=') p++;
-        while (*p && g_pin_count < TB_MAX_PIN) {
-            while (*p == ' ' || *p == '\t') p++;
-            char *start = p;
-            while (*p && *p != ',' && *p != '\n' && *p != '\r') p++;
-            int len = (int)(p - start);
-            if (len > 0) {
-                for (int i = 0; i < GUI_APP_COUNT; i++) {
-                    if (g_apps[i].hidden) continue;
-                    const char *nm = g_apps[i].name;
-                    int k = 0;
-                    while (k < len && nm[k] &&
-                           g_lower((uint8_t)nm[k]) == g_lower((uint8_t)start[k])) {
-                        k++;
+        char *line = buf;
+        while (*line) {
+            char *end = line;
+            while (*end && *end != '\n' && *end != '\r') end++;
+            char saved = *end;
+            *end = '\0';
+
+            if (tb_prefix(line, "taskbar=bottom")) {
+                g_tb_pos = GUI_TB_BOTTOM;
+            } else if (tb_prefix(line, "taskbar=top")) {
+                g_tb_pos = GUI_TB_TOP;
+            } else if (tb_prefix(line, "taskbar=left")) {
+                g_tb_pos = GUI_TB_LEFT;
+            } else if (tb_prefix(line, "pin=")) {
+                char *p = line + 4;
+                while (*p && g_pin_count < TB_MAX_PIN) {
+                    while (*p == ' ' || *p == '\t') p++;
+                    char *start = p;
+                    while (*p && *p != ',') p++;
+                    int len = (int)(p - start);
+                    if (len > 0) {
+                        for (int i = 0; i < GUI_APP_COUNT; i++) {
+                            if (g_apps[i].hidden) continue;
+                            const char *nm = g_apps[i].name;
+                            int k = 0;
+                            while (k < len && nm[k] &&
+                                   g_lower((uint8_t)nm[k]) ==
+                                       g_lower((uint8_t)start[k])) {
+                                k++;
+                            }
+                            if (k == len && nm[k] == '\0') {
+                                g_pin[g_pin_count++] = g_apps[i].win;
+                                break;
+                            }
+                        }
                     }
-                    if (k == len && nm[k] == '\0') {
-                        g_pin[g_pin_count++] = g_apps[i].win;
-                        break;
-                    }
+                    if (*p == ',') p++;
+                    else break;
                 }
             }
-            if (*p == ',') p++;
-            else break;
+
+            *end = saved;
+            line = saved ? end + 1 : end;
+            while (*line == '\r' || *line == '\n') line++;
         }
     }
 
@@ -149,10 +211,14 @@ void gui_taskbar_prefs_load(void) {
 }
 
 static void tb_pin_save(void) {
-    char out[256];
+    char out[288];
     int p = 0;
+    const char *tb = (g_tb_pos == GUI_TB_TOP) ? "taskbar=top\n" :
+                     (g_tb_pos == GUI_TB_LEFT) ? "taskbar=left\n" :
+                                                 "taskbar=bottom\n";
+    while (*tb && p < 60) out[p++] = *tb++;
     const char *head = "pin=";
-    while (*head && p < 220) out[p++] = *head++;
+    while (*head && p < 250) out[p++] = *head++;
     for (int i = 0; i < g_pin_count && p < 220; i++) {
         int ai = tb_app_index(g_pin[i]);
         if (ai < 0) continue;
@@ -166,6 +232,16 @@ static void tb_pin_save(void) {
     if (!fh) return;
     slyzfs_write(fh, (const uint8_t *)out, p);
     slyzfs_close(fh);
+}
+
+void gui_taskbar_set_pos(int pos) {
+    if (pos < GUI_TB_BOTTOM || pos > GUI_TB_LEFT) return;
+    if (pos == g_tb_pos) return;
+    g_tb_pos = pos;
+    tb_pin_save();
+    /* 新位置立即生效：所有窗口/菜单按新工作区重绘。 */
+    dirty_all();
+    gui_anim_touch();
 }
 
 int gui_taskbar_is_pinned(int win) {
@@ -198,7 +274,18 @@ int gui_visible_app_count(void) {
     return g_pin_count;
 }
 
+static int tb_h_group_x0(int count) {
+    int total = count > 0 ? count : 1;
+    int group_w = total * 48 - 8;
+    int x0 = (gW - group_w) / 2;
+    if (x0 < 300) x0 = 300;
+    if (x0 + group_w > gW - 260) x0 = gW - 260 - group_w;
+    if (x0 < 260) x0 = 260;
+    return x0;
+}
+
 int tb_pin_slots(void) {
+    if (tb_horizontal()) return TB_MAX_PIN;
     int bottom = tb_net_rect().y - 56;      /* 溢出按钮占一格 */
     int n = (bottom - TB_PIN_Y0) / TB_PIN_STEP;
     if (n < 1) n = 1;
@@ -207,10 +294,18 @@ int tb_pin_slots(void) {
 }
 
 ui_rect tb_pin_rect(int slot) {
+    if (tb_horizontal()) {
+        int x0 = tb_h_group_x0(g_pin_count);
+        return (ui_rect){ x0 + slot * 48, gui_taskbar_bar_y() + 8, 40, 40 };
+    }
     return (ui_rect){ 16, TB_PIN_Y0 + slot * TB_PIN_STEP, 56, TB_PIN_H };
 }
 
 ui_rect tb_more_rect(void) {
+    if (tb_horizontal()) {
+        int x0 = tb_h_group_x0(g_pin_count);
+        return (ui_rect){ x0 + g_pin_count * 48, gui_taskbar_bar_y() + 8, 40, 40 };
+    }
     return (ui_rect){ 16, tb_net_rect().y - 56, 56, 48 };
 }
 
@@ -257,29 +352,79 @@ static int tb_win_base(void) {
  * 多出的应用进入溢出侧拉菜单。 */
 
 static ui_rect tb_avatar_rect(void) {
+    if (tb_horizontal()) {
+        return (ui_rect){ 16, gui_taskbar_bar_y() + 8, 40, 40 };
+    }
     return (ui_rect){ 16, 20, 56, 56 };
 }
 
 static ui_rect tb_search_rect(void) {
+    if (tb_horizontal()) {
+        return (ui_rect){ 64, gui_taskbar_bar_y() + 8, 220, 40 };
+    }
     return (ui_rect){ 16, 88, 56, 56 };
 }
 
 /* 参数是运行中窗口列表里的槽位序号（0..n-1），不是窗口 id。 */
 static ui_rect tb_win_rect(int slot) {
+    if (tb_horizontal()) {
+        int shown = g_pin_count < TB_MAX_PIN ? g_pin_count : TB_MAX_PIN;
+        int x0 = tb_h_group_x0(g_pin_count) + shown * 48 + 8;
+        return (ui_rect){ x0 + slot * 48, gui_taskbar_bar_y() + 8, 40, 40 };
+    }
     return (ui_rect){ 12 + (slot % 2) * 34, tb_win_base() + (slot / 2) * 30,
                       30, 26 };
 }
 
 ui_rect tb_net_rect(void) {
+    if (tb_horizontal()) {
+        return (ui_rect){ gW - 224, gui_taskbar_bar_y() + 8, 40, 40 };
+    }
     return (ui_rect){ 16, gH - 200, 56, 48 };
 }
 
+/* 任务栏日期文本：MM-DD，固定 5 字符，和 "HH:MM" 等宽对齐。 */
+static void tb_date_text(char out[6]) {
+    int year, month, day, wd;
+    if (!rtc_get_date(&year, &month, &day, &wd)) {
+        out[0] = '-'; out[1] = '-'; out[2] = '-';
+        out[3] = '-'; out[4] = '-'; out[5] = '\0';
+        return;
+    }
+    out[0] = (month >= 10) ? (char)('0' + month / 10) : '0';
+    out[1] = (char)('0' + month % 10);
+    out[2] = '-';
+    out[3] = (day >= 10) ? (char)('0' + day / 10) : '0';
+    out[4] = (char)('0' + day % 10);
+    out[5] = '\0';
+}
+
 ui_rect tb_clock_rect(void) {
-    return (ui_rect){ 16, gH - 140, 56, 64 };
+    if (tb_horizontal()) {
+        return (ui_rect){ gW - 124, gui_taskbar_bar_y() + 8, 104, 40 };
+    }
+    /* 单行 "HH:MM" 需要 80px（16px/字符），竖排任务栏宽度 88。
+     * 留出左右各 2px 内边距，避免最后一个字符被圆角面板裁掉。 */
+    return (ui_rect){ 2, gH - 156, 84, 88 };
 }
 
 static ui_rect tb_power_rect(void) {
+    if (tb_horizontal()) {
+        return (ui_rect){ gW - 172, gui_taskbar_bar_y() + 8, 40, 40 };
+    }
     return (ui_rect){ 16, gH - 64, 56, 48 };
+}
+
+static int tb_menu_y(int h) {
+    if (g_tb_pos == GUI_TB_TOP) {
+        int y = GUI_TASKBAR_H + 8;
+        if (y + h > gH - 8) y = gH - 8 - h;
+        if (y < 8) y = 8;
+        return y;
+    }
+    int y = gui_taskbar_bar_y() - h - 8;
+    if (y < 8) y = 8;
+    return y;
 }
 
 ui_rect search_panel_rect(void) {
@@ -288,18 +433,30 @@ ui_rect search_panel_rect(void) {
     int h = 120 + GUI_APP_COUNT * 72 + 16;
     if (96 + h > gH - 16) h = gH - 16 - 96;
     if (h < 240) h = 240;
+    if (tb_horizontal()) {
+        return (ui_rect){ (gW - 440) / 2, tb_menu_y(h), 440, h };
+    }
     return (ui_rect){ GUI_TASKBAR_W + 10, 96, 440, h };
 }
 
 ui_rect user_menu_rect(void) {
+    if (tb_horizontal()) {
+        return (ui_rect){ 16, tb_menu_y(176), 300, 176 };
+    }
     return (ui_rect){ GUI_TASKBAR_W + 8, 20, 300, 176 };
 }
 
 ui_rect power_menu_rect(void) {
+    if (tb_horizontal()) {
+        return (ui_rect){ gW - 316, tb_menu_y(230), 300, 230 };
+    }
     return (ui_rect){ GUI_TASKBAR_W + 8, gH - 250, 300, 230 };
 }
 
 ui_rect net_menu_rect(void) {
+    if (tb_horizontal()) {
+        return (ui_rect){ gW - 536, tb_menu_y(520), 520, 520 };
+    }
     return (ui_rect){ GUI_TASKBAR_W + 8, gH - 560, 520, 520 };
 }
 
@@ -541,7 +698,110 @@ static void tb_draw_app_icon(int win, int x, int y, int s, uint32_t color) {
     }
 }
 
+/* Windows 11 风格横向任务栏：头像/搜索在左，应用居中，托盘在右。 */
+static void gui_taskbar_render_h(void) {
+    int bar_y = gui_taskbar_bar_y();
+    ui_rect bar = { 0, bar_y, gW, GUI_TASKBAR_H };
+    ui_gradient_v(bar, C_BAR_TOP, C_BAR_BOT);
+    ui_hline(0, (g_tb_pos == GUI_TB_TOP) ? bar_y + GUI_TASKBAR_H - 1 : bar_y,
+             gW, C_BORDER);
+
+    const struct AuthUser *u = auth_current();
+    const char *uname = u ? u->name : "?";
+
+    ui_rect av = tb_avatar_rect();
+    hunt_add(av);
+    gui_avatar(av.x + av.w / 2, av.y + av.h / 2, 16, uname,
+               C_AVATAR_A, C_AVATAR_B);
+
+    ui_rect sr = tb_search_rect();
+    int sr_hover = g_point_in(&sr, g_mx, g_my);
+    hunt_add(sr);
+    ui_round_panel(sr, 8, sr_hover ? C_ACCENT : C_BORDER,
+                   g_search_open ? C_SEL : C_PANEL2);
+    icon_search(sr.x + 16, sr.y + 20, 10, sr_hover ? C_ACCENT3 : C_DIM);
+    ui_text_transparent(sr.x + 36, sr.y + 4, "Search", C_DIM);
+
+    int shown = g_pin_count < tb_pin_slots() ? g_pin_count : tb_pin_slots();
+    for (int s = 0; s < shown; s++) {
+        int win = g_pin[s];
+        ui_rect r = tb_pin_rect(s);
+        int hover = g_point_in(&r, g_mx, g_my);
+        int open = (win >= 0 && win < GUI_WIN_MAX && g_wins[win].open);
+        hunt_add(r);
+        ui_round_panel(r, 8, hover ? C_ACCENT : (open ? C_ACCENT2 : C_BORDER),
+                       hover ? C_HOVER : C_PANEL2);
+        tb_draw_app_icon(win, r.x + 10, r.y + 10, 20,
+                         open ? C_ACCENT3 : C_DIM);
+        if (open) {
+            vbe_fill_rect((uint16_t)(r.x + 12), (uint16_t)(r.y + r.h - 3),
+                          16, 3, C_ACCENT);
+        }
+    }
+
+    if (g_pin_count > shown) {
+        ui_rect mr = tb_more_rect();
+        int hover = g_point_in(&mr, g_mx, g_my);
+        hunt_add(mr);
+        ui_round_panel(mr, 8, hover ? C_ACCENT : C_BORDER,
+                       g_tb_overflow ? C_SEL : C_PANEL2);
+        vbe_fill_rect((uint16_t)(mr.x + 12), (uint16_t)(mr.y + 17), 16, 3,
+                      hover ? C_ACCENT3 : C_DIM);
+        vbe_fill_rect((uint16_t)(mr.x + 12), (uint16_t)(mr.y + 23), 10, 3,
+                      hover ? C_ACCENT3 : C_DIM);
+    }
+
+    int list[GUI_WIN_MAX];
+    int nwin = tb_running_list(list, GUI_WIN_MAX);
+    for (int s = 0; s < nwin; s++) {
+        int i = list[s];
+        ui_rect r = tb_win_rect(s);
+        int hover = g_point_in(&r, g_mx, g_my);
+        int active = (g_focus == i);
+        int minimized = g_wins[i].minimized;
+        hunt_add(r);
+        ui_round_panel(r, 8, active ? C_ACCENT : (hover ? C_ACCENT2 : C_BORDER),
+                       minimized ? C_PANEL : (active ? C_SEL : C_PANEL2));
+        tb_draw_app_icon(i, r.x + 10, r.y + 10, 20,
+                         minimized ? C_DIM : (active ? C_TEXT : C_DIM));
+        if (active) {
+            vbe_fill_rect((uint16_t)(r.x + 12), (uint16_t)(r.y + r.h - 3),
+                          16, 3, C_ACCENT);
+        }
+    }
+
+    ui_rect nr = tb_net_rect();
+    int nr_hover = g_point_in(&nr, g_mx, g_my);
+    hunt_add(nr);
+    ui_round_panel(nr, 8, nr_hover ? C_ACCENT : C_BORDER,
+                   nr_hover ? C_HOVER : C_PANEL2);
+    icon_net(nr.x + 10, nr.y + 12, 20, nr_hover ? C_ACCENT3 : C_DIM);
+    ui_round_fill((ui_rect){ nr.x + 26, nr.y + 28, 7, 7 }, 3,
+                  net_ready() ? C_OK : C_ERR);
+
+    ui_rect pr = tb_power_rect();
+    int pr_hover = g_point_in(&pr, g_mx, g_my);
+    hunt_add(pr);
+    ui_round_panel(pr, 8, pr_hover ? C_ERR : C_BORDER,
+                   pr_hover ? C_HOVER : C_PANEL2);
+    icon_power(pr.x + 20, pr.y + 20, 9, pr_hover ? C_ERR : C_DIM);
+
+    char clock[6];
+    gui_clock_text(clock);
+    ui_rect clock_box = tb_clock_rect();
+    int ck_hover = g_point_in(&clock_box, g_mx, g_my);
+    hunt_add(clock_box);
+    ui_round_panel(clock_box, 8,
+                   (g_time_menu || ck_hover) ? C_ACCENT : C_BORDER,
+                   (g_time_menu || ck_hover) ? C_HOVER : C_PANEL2);
+    ui_text_transparent(clock_box.x + 12, clock_box.y + 4, clock, C_TEXT);
+}
+
 void gui_taskbar_render(void) {
+    if (tb_horizontal()) {
+        gui_taskbar_render_h();
+        return;
+    }
     ui_rect bar = { 0, 0, GUI_TASKBAR_W, gH };
     ui_gradient_v(bar, C_BAR_TOP, C_BAR_BOT);
     ui_vline(GUI_TASKBAR_W - 1, 0, gH, C_BORDER);
@@ -641,23 +901,20 @@ void gui_taskbar_render(void) {
                    pr_hover ? C_HOVER : C_PANEL2);
     icon_power(pr.x + 28, pr.y + 24, 10, pr_hover ? C_ERR : C_DIM);
 
-    /* 任务栏时钟：两行显示，56px 宽刚好容纳两个数字，
-     * 不会像单行 "HH:MM"（80px）那样超出任务栏宽度。 */
+    /* 任务栏时钟：上时间、下日期。竖排任务栏只有 88px 宽，
+     * "HH:MM" 80px 正好占满，日期用 MM-DD 保持对齐。 */
     char clock[6];
     gui_clock_text(clock);
+    char date[6];
+    tb_date_text(date);
     ui_rect clock_box = tb_clock_rect();
     int ck_hover = g_point_in(&clock_box, g_mx, g_my);
     hunt_add(clock_box);
     ui_round_panel(clock_box, 12,
                    (g_time_menu || ck_hover) ? C_ACCENT : C_BORDER,
                    (g_time_menu || ck_hover) ? C_HOVER : C_PANEL2);
-
-    char hh[3];
-    char mm[3];
-    hh[0] = clock[0]; hh[1] = clock[1]; hh[2] = '\0';
-    mm[0] = clock[3]; mm[1] = clock[4]; mm[2] = '\0';
-    ui_text_transparent(clock_box.x + 12, clock_box.y + 1, hh, C_TEXT);
-    ui_text_transparent(clock_box.x + 12, clock_box.y + 33, mm, C_DIM);
+    ui_text_transparent(clock_box.x + 2, clock_box.y + 4, clock, C_TEXT);
+    ui_text_transparent(clock_box.x + 2, clock_box.y + 48, date, C_DIM);
 }
 
 /* ---------- 窗口渲染 ---------- */
@@ -910,15 +1167,75 @@ void gui_net_menu_render(void) {
                      "Network stack has not been initialized yet.", C_DIM, 2);
     }
 }
-void gui_clock_badge(void) {
-    ui_rect badge = { gW - 116, 16, 100, 44 };
-    ui_round_panel(badge, 12, C_BORDER, C_MENU_BG);
-    char clock[6];
-    gui_clock_text(clock);
-    gui_text_center(clock, badge.x + badge.w / 2, badge.y + 6, C_TEXT);
+static void gui_taskbar_click_h(int x, int y) {
+    if (!gui_in_taskbar(x, y)) return;
+
+    ui_rect av = tb_avatar_rect();
+    ui_rect sr = tb_search_rect();
+    ui_rect nr = tb_net_rect();
+    ui_rect pr = tb_power_rect();
+    ui_rect ck = tb_clock_rect();
+
+    if (g_point_in(&av, x, y)) {
+        g_user_menu = !g_user_menu;
+        g_power_menu = 0; g_net_menu = 0; g_time_menu = 0; g_search_open = 0;
+        return;
+    }
+    if (g_point_in(&sr, x, y)) {
+        g_search_open = !g_search_open;
+        if (g_search_open) { g_search_len = 0; g_search[0] = '\0'; g_search_sel = 0; }
+        g_user_menu = 0; g_power_menu = 0; g_net_menu = 0; g_time_menu = 0;
+        return;
+    }
+    if (g_point_in(&nr, x, y)) {
+        g_net_menu = !g_net_menu;
+        g_user_menu = 0; g_power_menu = 0; g_time_menu = 0; g_search_open = 0;
+        return;
+    }
+    if (g_point_in(&pr, x, y)) {
+        g_power_menu = !g_power_menu;
+        g_user_menu = 0; g_net_menu = 0; g_time_menu = 0; g_search_open = 0;
+        return;
+    }
+    if (g_point_in(&ck, x, y)) {
+        g_time_menu = !g_time_menu;
+        g_user_menu = 0; g_power_menu = 0; g_net_menu = 0; g_search_open = 0;
+        return;
+    }
+
+    int shown = g_pin_count < tb_pin_slots() ? g_pin_count : tb_pin_slots();
+    for (int s = 0; s < shown; s++) {
+        ui_rect r = tb_pin_rect(s);
+        if (g_point_in(&r, x, y)) {
+            int win = g_pin[s];
+            if (win >= 0 && win < GUI_WIN_MAX && g_wins[win].open) {
+                if (g_wins[win].minimized) win_restore_from_min(win);
+                win_focus(win);
+            } else {
+                launch_app(win);
+            }
+            return;
+        }
+    }
+
+    int list[GUI_WIN_MAX];
+    int nwin = tb_running_list(list, GUI_WIN_MAX);
+    for (int s = 0; s < nwin; s++) {
+        int i = list[s];
+        ui_rect r = tb_win_rect(s);
+        if (g_point_in(&r, x, y)) {
+            if (g_wins[i].minimized) win_restore_from_min(i);
+            win_focus(i);
+            return;
+        }
+    }
 }
 
 void gui_taskbar_click(int x, int y) {
+    if (tb_horizontal()) {
+        gui_taskbar_click_h(x, y);
+        return;
+    }
     ui_rect av = tb_avatar_rect();
     ui_rect sr = tb_search_rect();
     ui_rect pr = tb_power_rect();
@@ -1092,6 +1409,10 @@ void gui_search_click(int x, int y) {
 #define TIME_MENU_H 400
 
 ui_rect time_menu_rect(void) {
+    if (tb_horizontal()) {
+        return (ui_rect){ gW - 436, tb_menu_y(TIME_MENU_H),
+                          TIME_MENU_W, TIME_MENU_H };
+    }
     int y = gH - TIME_MENU_H - 24;
     if (y < 16) y = 16;
     return (ui_rect){ GUI_TASKBAR_W + 8, y, TIME_MENU_W, TIME_MENU_H };
@@ -1413,6 +1734,7 @@ void gui_tb_menu_close(void) {
 }
 
 void gui_taskbar_rclick(int x, int y) {
+    if (tb_horizontal()) return;   /* 横向任务栏暂不提供右键菜单 */
     if (x >= GUI_TASKBAR_W) return;
     if (g_time_menu || g_tb_overflow) {
         g_time_menu = 0;
@@ -1460,6 +1782,7 @@ void gui_taskbar_drag_begin(int x, int y) {
         if (g_point_in(&r, x, y)) {
             g_drag_slot = s;
             g_drag_sy = y;
+            g_drag_sx = x;
             g_drag_active = 0;
             return;
         }
@@ -1467,20 +1790,33 @@ void gui_taskbar_drag_begin(int x, int y) {
 }
 
 void gui_taskbar_drag_update(int x, int y) {
-    (void)x;
     if (g_drag_slot < 0) return;
 
-    if (!g_drag_active) {
-        int dy = y - g_drag_sy;
-        if (dy > 8 || dy < -8) g_drag_active = 1;
+    int target;
+    if (tb_horizontal()) {
+        if (!g_drag_active) {
+            int dx = x - g_drag_sx;
+            if (dx > 8 || dx < -8) g_drag_active = 1;
+        }
+        if (!g_drag_active) return;
+        int shown = g_pin_count < tb_pin_slots() ? g_pin_count : tb_pin_slots();
+        int x0 = tb_pin_rect(0).x;
+        target = (x - x0 + 24) / 48;
+        if (target < 0) target = 0;
+        if (target >= shown) target = shown - 1;
+        if (target >= g_pin_count) target = g_pin_count - 1;
+    } else {
+        if (!g_drag_active) {
+            int dy = y - g_drag_sy;
+            if (dy > 8 || dy < -8) g_drag_active = 1;
+        }
+        if (!g_drag_active) return;
+        int shown = g_pin_count < tb_pin_slots() ? g_pin_count : tb_pin_slots();
+        target = (y - TB_PIN_Y0) / TB_PIN_STEP;
+        if (target < 0) target = 0;
+        if (target >= shown) target = shown - 1;
+        if (target >= g_pin_count) target = g_pin_count - 1;
     }
-    if (!g_drag_active) return;
-
-    int shown = g_pin_count < tb_pin_slots() ? g_pin_count : tb_pin_slots();
-    int target = (y - TB_PIN_Y0) / TB_PIN_STEP;
-    if (target < 0) target = 0;
-    if (target >= shown) target = shown - 1;
-    if (target >= g_pin_count) target = g_pin_count - 1;
     if (target == g_drag_slot) return;
 
     int win = g_pin[g_drag_slot];

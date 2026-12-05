@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include "tty.h"
 #include "keyboard.h"
+#include "shell.h"
 #include "io.h"
 #include "reboot.h"
 #include "editor.h"
@@ -28,15 +29,27 @@
 #include "net.h"
 #include "smp.h"
 #include "vm.h"
+#include "cpu.h"
+#include "process.h"
+#include "pe.h"
 #include "ime.h"
 #include "ime_pinyin.h"
 #include "unicode.h"
 #include "faultlab.h"
 #include "gpu.h"
+#include "vbe.h"
 #include "blk.h"
+#include "usb_msc.h"
+#include "ehci_msc.h"
 #include "slyertype.h"
 #include "debug.h"
 #include "slys.h"
+#include "install_marker.h"
+#include "install_core.h"
+#include "gui_install.h"
+#include "boot_screen.h"
+#include "sfc.h"
+#include "saylter_version.h"
 
 /* ---- SlyzFS 目录项镜像结构 ----
  * 必须与 slyzfs.h 的 DirEntry 以及 bridge 层的 SlyzDirEntry 逐字节一致：
@@ -580,7 +593,68 @@ int ata_write_sector(uint32_t lba, const uint8_t *buf) {
      * 事务落盘时机由文件系统在日志提交点调用 blk_flush() 决定。 */
     g_ata_write_sectors++;
     return 1;
-}/* 显式刷盘：FLUSH CACHE。必须在日志提交、目录元数据更新、
+}
+
+/* 多扇区 PIO 写：一条 WRITE SECTORS 命令连续写 count 个扇区。
+ * 安装器整盘复制要写 20 多万个扇区，逐扇区 ata_write_sector 每次都
+ * 重发命令并等待 BSY/DRQ，握手开销会占掉大部分时间；批量后命令数
+ * 降到 1/count，PD 上仍然是同样的 PIO 数据搬运。 */
+int ata_write_multi(uint32_t lba, uint32_t count, const uint8_t *buf) {
+    if (count == 0) return 1;
+    if (count > 256u) {
+        uint32_t done = 0;
+        while (done < count) {
+            uint32_t n = count - done;
+            if (n > 256u) n = 256u;
+            if (!ata_write_multi(lba + done, n, buf + done * 512u)) return 0;
+            done += n;
+        }
+        return 1;
+    }
+    if (!ata_disk_present()) return 0;
+    ata_identify_capacity();
+
+    int use48 = g_ata_lba48 && (lba > 0x0FFFFFFFu);
+    /* LBA28 一次命令不能跨越 128GB 边界，越界时退回单扇区写。 */
+    if (!use48 && (lba + count - 1u) > 0x0FFFFFFFu) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (!ata_write_sector(lba + i, buf + i * 512u)) return 0;
+        }
+        return 1;
+    }
+
+    if (!ata_wait_busy_clear(20000)) return 0;
+
+    if (use48) {
+        outb(ATA_DRIVE_PORT, 0x40);
+        outb(ATA_ERR_PORT, 0x00);
+        outb(ATA_SECCNT_PORT, (uint8_t)(count >> 8));
+        outb(ATA_LBA_LOW_PORT, (uint8_t)(lba >> 24));
+        outb(ATA_LBA_MID_PORT, (uint8_t)(lba >> 32));
+        outb(ATA_LBA_HIGH_PORT, (uint8_t)(lba >> 40));
+        outb(ATA_SECCNT_PORT, (uint8_t)(count == 256u ? 0u : count));
+        outb(ATA_LBA_LOW_PORT, (uint8_t)lba);
+        outb(ATA_LBA_MID_PORT, (uint8_t)(lba >> 8));
+        outb(ATA_LBA_HIGH_PORT, (uint8_t)(lba >> 16));
+    } else {
+        outb(ATA_DRIVE_PORT, 0xE0 | ((lba >> 24) & 0x0F));
+        outb(ATA_ERR_PORT, 0x00);
+        outb(ATA_SECCNT_PORT, (uint8_t)(count == 256u ? 0u : count));
+        outb(ATA_LBA_LOW_PORT, (uint8_t)lba);
+        outb(ATA_LBA_MID_PORT, (uint8_t)(lba >> 8));
+        outb(ATA_LBA_HIGH_PORT, (uint8_t)(lba >> 16));
+    }
+
+    outb(ATA_CMD_PORT, use48 ? 0x34 : 0x30);
+    for (uint32_t s = 0; s < count; s++) {
+        if (!ata_wait_drq(200000)) return 0;
+        ata_write_words((const uint16_t *)(const void *)(buf + s * 512u), 256);
+    }
+    g_ata_write_sectors += count;
+    return 1;
+}
+
+/* 显式刷盘：FLUSH CACHE。必须在日志提交、目录元数据更新、
  * 文件 close 与卸载后调用，机械盘掉电时才不会丢已提交事务。 */
 int ata_flush(void) {
     if (!ata_disk_present()) return 0;
@@ -651,7 +725,7 @@ static void split_first_arg(char *args, char **first, char **rest) {
     *rest = p;
 }
 
-/* Banner */
+/* Banner（经典 ASCII 启动页，保留） */
 static const char banner[] =
     "  _____              _ _          _____ _____ ______ \n"
     " / ____|            | | |        / ____| ____|  ____|\n"
@@ -660,7 +734,7 @@ static const char banner[] =
     " ____) | (_| |  __/ | | || (_) | ____) | |___| |     \n"
     "|_____/ \\__,_|\\___| |_|\\__\\___/ |_____/|_____|_|     \n"
     "\n"
-    "  [ SAYLTER OPERATING SYSTEM ] v0.3 Beta2 - TTY Shell\n"
+    "  [ SAYLTER OPERATING SYSTEM ] v" SAYLTER_VERSION " - TTY Shell\n"
     "\n";
 
 static const char *help_text[] = {
@@ -688,6 +762,7 @@ static const char *help_text[] = {
     "  gui                             Enter the graphical desktop session",
     "  version                         Show OS version",
     "  uname                           Show kernel info",
+    "  systeminfo                      Show firmware (BIOS/UEFI), display, memory and disk",
     "  cjk                             Run the UTF-8 / Chinese font self-test",
     "  whoami                          Show current user",
     "  date                            Show fake system date",
@@ -703,6 +778,7 @@ static const char *help_text[] = {
     "  powercfg /lastwake              Show last wake source",
     "  powercfg /devices               Show power button / SCI wiring",
     "  bootmode [gui|tty|status]       Show or set the startup mode (etc\\system.cfg)",
+    "  mouse [on|off]                  TTY pointer: wheel scrolls back through history",
     "  useradd <name>                  Create a user (root only)",
     "  passwd [name]                   Change password (self or root)",
     "  su [name]                       Switch user (default root)",
@@ -714,6 +790,20 @@ static const char *help_text[] = {
     "  vm limit <pages>                Set resident page quota (16..4096)",
     "  swap                            Alias of 'vm swap'",
     "  pfa                             Run the demand paging + swap self-test",
+    "  proc                            List processes and their address spaces",
+    "  procselftest                    Verify per-process address isolation",
+    "  usertest                        Run the ring3 demo (print + fault, no BSOD)",
+    "  schedtest                       Preemptive multiprocess test (spin/talk/crash)",
+    "  smpusertest                     Run user processes on all CPU cores (Phase 10)",
+    "  guibench [n]                    Measure VBE present latency (full frame + rect)",
+    "  ttybench [n]                    Measure text output cost (n lines)",
+    "  winbench [n]                    Redraw an open window n times (timed)",
+    "  dragbench [n]                   Simulate window drag n steps (timed)",
+    "  ttyfont [smooth|bitmap]         Switch terminal glyph path",
+    "  serial [on|off]                 Toggle COM1 mirroring of screen output",
+    "  runexe [path]                   Run a Windows PE64 program (no path = embedded demo)",
+    "  sfc status                      Show system version and repair source",
+    "  sfc repair --full [url]         Restore system files from the full release image",
     "  protect <path>                  Show the protected-file flag",
     "  protect on <path>               Mark a file protected (root only)",
     "  protect off <path> --force      Remove protection (root + explicit override)",
@@ -755,9 +845,14 @@ static char shell_prompt[SHELL_PATH_MAX + 32] = "saylter@os:~$";
  * 任何"等用户敲 y/N"或"独占全屏"的命令都必须改写行为，
  * 否则会卡死整个图形循环。 */
 static int shell_noninteractive_flag = 0;
+static ShellConfirmFn shell_confirm_fn = 0;
 
 void shell_set_noninteractive(int on) {
     shell_noninteractive_flag = on ? 1 : 0;
+}
+
+void shell_set_confirm_prompt(ShellConfirmFn fn) {
+    shell_confirm_fn = fn;
 }
 
 int shell_noninteractive(void) {
@@ -1278,9 +1373,10 @@ static int levenshtein(const char *a, const char *b) {
 
 static const char *builtin_cmds[] = {
     "help","min","clear","cls","echo","dir","ls","pwd","cd","run","ask","dd","remove",
-    "mkdir","rmdir","rm","del","df","nano","edit","vizcormin","app","cat","run","bg","kill","gui","ime","version","uname","whoami","date","mem","linktest",
-    "reboot","poweroff","shutdown","halt","acpi","powercfg","bootmode","ps","smp","cpu",
+    "mkdir","rmdir","rm","del","df","nano","edit","vizcormin","app","cat","run","bg","kill","gui","ime","version","uname","systeminfo","whoami","date","mem","linktest",
+    "reboot","poweroff","shutdown","halt","acpi","powercfg","bootmode","mouse","ps","smp","cpu",
     "useradd","passwd","su","logout","chmod","chown",
+    "proc","procselftest","usertest","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","serial","runexe","sfc",
     "ip","ifconfig","curl","ping","nslookup", 0
 };
 
@@ -1684,11 +1780,6 @@ static int rm_remove_target(const char *target, int force) {
     }
 
     if (!force) {
-        if (shell_noninteractive()) {
-            /* GUI 终端里没法回应 y/N 提示，要求显式 -f，避免误删 */
-            printk("rm: '%s' skipped (use 'rm -f' in the GUI terminal)\n", path);
-            return 0;
-        }
         printk("rm: remove file '%s'? [y/N] ", path);
         if (!read_yes_no()) {
             printk("rm: '%s' not removed\n", path);
@@ -2048,6 +2139,15 @@ static void cmd_ask(const char *args) {
     }
 
     printk("%s [Y/N] ", p);
+
+    /* GUI 终端：没有可阻塞的 TTY 键盘，走图形确认框 */
+    if (shell_confirm_fn) {
+        int yes = shell_confirm_fn(p);
+        printk(yes ? "y\n" : "n\n");
+        slyz_last_answer = yes ? 1 : 0;
+        return;
+    }
+
     while (1) {
         char c = kb_read_char();
         if (c == 0) {
@@ -2924,6 +3024,36 @@ static int try_run_slyz_by_name(const char *name) {
 static void cmd_help(void)  { for (int i = 0; help_text[i]; i++) printk("%s\n", help_text[i]); }
 static void cmd_min(void)  { printk("help clear echo dir ls pwd cd dd mkdir rmdir rm del df nano vizcormin cat run bg kill gui ps smp version uname whoami date mem gpu vm swap pfa protect reboot poweroff acpi powercfg bootmode useradd passwd su logout chmod chown ip curl ping nslookup\n"); }
 static void cmd_clear(void){ tty_clear(); }
+
+/* TTY 鼠标：启用后出现箭头光标，滚轮向上翻阅回滚历史（最多 256 行），
+ * 向下回到实时画面。文本模式没有图形指针，直接提示不可用。 */
+static void cmd_mouse(char *args) {
+    while (*args == ' ' || *args == '\t') args++;
+
+    if (!tty_mouse_supported()) {
+        printk("mouse: graphical terminal is not available\n");
+        return;
+    }
+    if (*args == '\0') {
+        printk("mouse: %s (usage: mouse on|off)\n",
+               tty_mouse_enabled() ? "on" : "off");
+        return;
+    }
+    if (cmd_strcmp(args, "on") == 0) {
+        if (tty_mouse_set_enabled(1)) {
+            printk("mouse: on - wheel scrolls back through history\n");
+        } else {
+            printk("mouse: no PS/2 pointer found\n");
+        }
+        return;
+    }
+    if (cmd_strcmp(args, "off") == 0) {
+        (void)tty_mouse_set_enabled(0);
+        printk("mouse: off\n");
+        return;
+    }
+    printk("mouse: usage: mouse on|off\n");
+}
 static void cmd_echo(const char *args)  { printk("%s\n", args); }
 
 /* ============================================================
@@ -3272,6 +3402,10 @@ static void shell_enter_gui(void) {
         return;
     }
 
+    /* TTY 鼠标和 GUI 光标不能同时存在 */
+    (void)tty_mouse_set_enabled(0);
+
+    gui_set_boot_start(0);
     gui_main();
 
     /* 返回 TTY：图形像素不能残留在终端区域，重新初始化后清屏 */
@@ -3280,7 +3414,7 @@ static void shell_enter_gui(void) {
     printk("[GUI] returned to shell\n");
 }
 #endif
-static void cmd_version(void) { printk("SaylterOS v0.3 Beta2 (TTY shell)\n"); }
+static void cmd_version(void) { printk("SaylterOS v" SAYLTER_VERSION " (TTY shell)\n"); }
 static void cmd_uname(void)   { printk("SaylterOS x86_64 64-bit long mode\n"); }
 
 /* 中文与输入法自检：一次跑完 UTF-8 输出、字库覆盖与候选数据三个环节，
@@ -3349,6 +3483,46 @@ static void cmd_mem(void) {
            (unsigned int)allocs, (unsigned int)frees, (unsigned int)failed);
     printk("  tasks  : %u alive, %u bytes accounted\n",
            (unsigned int)task_count_alive(), (unsigned int)task_total_used());
+}
+
+/* ---- 系统信息 ----
+ * 真机 UEFI 兼容性排查入口：区分 BIOS/UEFI 引导、显示模式与磁盘后端。
+ * 0x7DBC 由 bootx64 在跳到内核前写入 1；BIOS 路径保持 0。 */
+static void cmd_systeminfo(void) {
+    uint32_t uefi = *(volatile uint32_t *)(uintptr_t)0x7DBC;
+    uint32_t total = 0, used = 0, peak = 0, allocs = 0, frees = 0, failed = 0;
+
+    printk("SaylterOS system information\n");
+    printk("  OS         : SaylterOS v" SAYLTER_VERSION " (x86_64 long mode)\n");
+    printk("  Firmware   : %s\n",
+           uefi ? "UEFI (GOP framebuffer)" : "Legacy BIOS (VBE)");
+
+    if (vbe_is_enabled()) {
+        printk("  Display    : %ux%u %ubpp pitch=%u\n",
+               (unsigned int)vbe_current.width, (unsigned int)vbe_current.height,
+               (unsigned int)vbe_current.bpp, (unsigned int)vbe_current.pitch);
+        printk("  Framebuffer: 0x%x\n", (unsigned int)vbe_current.framebuffer);
+        printk("  Terminal   : %ux%u chars\n",
+               (unsigned int)tty_get_cols(), (unsigned int)tty_get_rows());
+    } else {
+        printk("  Display    : VGA text 80x25 (VBE unavailable)\n");
+    }
+
+    mem_stats(&total, &used, &peak, &allocs, &frees, &failed);
+    printk("  Memory     : heap %u KB used / %u KB total\n",
+           (unsigned int)(used / 1024u), (unsigned int)(total / 1024u));
+
+    uint32_t sectors = blk_total_sectors();
+    printk("  Disk       : %s, %u MB (%u sectors)\n",
+           blk_backend(), (unsigned int)(sectors / 2048u), (unsigned int)sectors);
+
+    /* USB 启动排查：真机上没有串口，只能靠这里确认控制器、
+     * legacy hand-off 和根端口状态。 */
+    usb_msc_diag(1);
+    ehci_msc_diag();
+
+    printk("  Boot mode  : %s\n", system_cfg_boot_gui() ? "GUI" : "TTY");
+    printk("  Secure Boot: unsigned BOOTX64.EFI requires Secure Boot disabled\n");
 }
 
 /* ---- GPU 状态 ----
@@ -3438,6 +3612,262 @@ static void cmd_pfa(const char *args) {
     } else {
         printk("pfa: self-test FAILED\n");
     }
+}
+
+/* ---- 进程与地址空间 ----
+ * proc            列出进程表
+ * procselftest    验证两个进程地址空间互相隔离、销毁后无帧泄漏
+ * usertest        运行内嵌 ring3 演示：打印后故意野指针，验证不蓝屏 */
+static void cmd_proc(const char *args) {
+    (void)args;
+    if (!process_ready()) {
+        printk("proc: process subsystem not initialized\n");
+        return;
+    }
+    process_dump();
+}
+
+static void cmd_procselftest(const char *args) {
+    (void)args;
+    process_selftest();
+}
+
+static void cmd_usertest(const char *args) {
+    (void)args;
+    process_run_usertest();
+}
+
+static void cmd_schedtest(const char *args) {
+    (void)args;
+    process_schedtest();
+}
+
+static void cmd_smpusertest(const char *args) {
+    (void)args;
+    process_smp_selftest();
+}
+
+/* guibench [次数]：直接测 VBE 呈现路径（backbuffer -> LFB）的延迟。
+ * GUI 未运行时也能跑，用来判断"卡"是渲染还是上屏。 */
+static void cmd_guibench(const char *args) {
+    if (!vbe_is_enabled()) {
+        printk("guibench: VBE is not enabled\n");
+        return;
+    }
+    int n = 200;
+    if (args && *args) {
+        int v = 0;
+        const char *p = args;
+        while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0');
+        if (v > 0) n = v;
+    }
+    if (n < 20) n = 20;
+    if (n > 2000) n = 2000;
+
+    uint32_t min = 0xFFFFFFFFu, max = 0, sum = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t t0 = net_now_us();
+        vbe_swap();
+        uint32_t d = net_now_us() - t0;
+        sum += d;
+        if (d < min) min = d;
+        if (d > max) max = d;
+    }
+    uint32_t avg = sum / (uint32_t)n;
+    uint32_t full_avg = avg;
+    uint32_t fps = avg ? (1000000u / avg) : 0;
+    printk("guibench: full %ux%u  avg=%uus min=%uus max=%uus  max_fps=%u\n",
+           (unsigned)vbe_current.width, (unsigned)vbe_current.height,
+           (unsigned)avg, (unsigned)min, (unsigned)max, (unsigned)fps);
+
+    int rw = 400, rh = 300;
+    min = 0xFFFFFFFFu; max = 0; sum = 0;
+    int rn = n * 4;
+    for (int i = 0; i < rn; i++) {
+        uint32_t t0 = net_now_us();
+        vbe_swap_rect(100, 100, (uint16_t)rw, (uint16_t)rh);
+        uint32_t d = net_now_us() - t0;
+        sum += d;
+        if (d < min) min = d;
+        if (d > max) max = d;
+    }
+    avg = sum / (uint32_t)rn;
+    printk("guibench: rect %dx%d avg=%uus min=%uus max=%uus\n",
+           rw, rh, (unsigned)avg, (unsigned)min, (unsigned)max);
+
+    /* 精确校验上屏路径：TTY 会直接写 LFB（单缓冲），所以不能整屏比对。
+     * 这里只在 backbuffer 里写一块已知图案、单独上屏这块，逐像素比较
+     * 后恢复原内容，避免误报。 */
+    {
+        const uint16_t vx = 8, vy = 8, vw = 64, vh = 64;
+        static uint32_t saved[64 * 64];
+        vbe_save_rect(vx, vy, vw, vh, saved);
+        vbe_fill_rect(vx, vy, vw, vh, 0x00123456u);
+        vbe_swap_rect(vx, vy, vw, vh);
+
+        const volatile uint32_t *lfb =
+            (const volatile uint32_t *)(uintptr_t)vbe_current.framebuffer;
+        uint32_t lfb_stride = vbe_current.pitch / 4u;
+        uint32_t bad = 0;
+        for (uint16_t ry = 0; ry < vh; ry++) {
+            for (uint16_t rx = 0; rx < vw; rx++) {
+                uint32_t want = vbe_get_pixel((uint16_t)(vx + rx), (uint16_t)(vy + ry));
+                uint32_t got = lfb[(uint32_t)(vy + ry) * lfb_stride + vx + rx];
+                if (want != got) bad++;
+            }
+        }
+
+        vbe_restore_rect(vx, vy, vw, vh, saved);
+        vbe_swap_rect(vx, vy, vw, vh);
+        printk("guibench: verify %u/%u mismatch\n",
+               (unsigned)bad, (unsigned)(vw * vh));
+    }
+
+    kserial_puts("[BENCH] full_avg=");
+    kserial_dec32(full_avg);
+    kserial_puts("us rect_avg=");
+    kserial_dec32(avg);
+    kserial_puts("us\r\n");
+}
+
+/* serial [on|off]：控制 printk 是否把每个字符同步镜像到 COM1。
+ * 关闭后 tty 输出只写屏幕，打字与整屏刷新不再为串口等待付出延迟。 */
+static void cmd_serial(const char *args) {
+    if (args && *args) {
+        if (cmd_strcmp(args, "on") == 0) {
+            tty_set_serial_mirror(1);
+        } else if (cmd_strcmp(args, "off") == 0) {
+            tty_set_serial_mirror(0);
+        } else {
+            printk("usage: serial [on|off]\n");
+            return;
+        }
+    }
+    printk("serial mirror: %s\n", tty_serial_mirror() ? "on" : "off");
+}
+
+/* winbench [n]：把一个已打开窗口重绘 n 次并计时。
+ * 拖动窗口每步走同一条路径，用来对比平滑/点阵字形的重绘成本。 */
+static void cmd_winbench(const char *args) {
+    int n = 10;
+    if (args && *args) {
+        int v = 0;
+        const char *p = args;
+        while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0');
+        if (v > 0) n = v;
+    }
+    if (n < 1) n = 1;
+    if (n > 200) n = 200;
+    extern void gui_bench_win_redraw(int n);
+    gui_bench_win_redraw(n);
+}
+
+/* dragbench [n]：模拟窗口连续拖动 n 步，每步走真实拖动快速路径。 */
+static void cmd_dragbench(const char *args) {
+    int n = 20;
+    if (args && *args) {
+        int v = 0;
+        const char *p = args;
+        while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0');
+        if (v > 0) n = v;
+    }
+    if (n < 1) n = 1;
+    if (n > 500) n = 500;
+    extern void gui_bench_drag(int n);
+    gui_bench_drag(n);
+}
+
+/* textbench [n]：测量单字符渲染成本（写 backbuffer 的同一条路径）。
+ * GUI 窗口内容重绘、TTY 直写都用同一套字形代码，用它判断
+ * "窗口重绘慢"到底是渲染本身慢还是别的原因。 */
+static void cmd_textbench(const char *args) {
+    int n = 1000;
+    if (args && *args) {
+        int v = 0;
+        const char *p = args;
+        while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0');
+        if (v > 0) n = v;
+    }
+    if (n < 100) n = 100;
+    if (n > 20000) n = 20000;
+
+    uint32_t t0 = net_now_us();
+    for (int i = 0; i < n; i++) {
+        uint16_t cx = (uint16_t)(i % 90);
+        uint16_t cy = (uint16_t)(10 + (i / 90) % 20);
+        vbe_draw_char(cx, cy, (char)('A' + (i % 26)),
+                      0x00FFFFFFu, 0x00000000u);
+    }
+    uint32_t dt = net_now_us() - t0;
+    printk("textbench: %d chars in %uus (%uus/char), smooth=%d\n",
+           n, (unsigned)dt, (unsigned)(dt / (uint32_t)n), vbe_smooth_text());
+}
+
+/* ttyfont [smooth|bitmap]：切换终端字形路径。
+ * 平滑字形观感更好但每字符要逐像素混合；点阵是查表顺序写，快得多。 */
+static void cmd_ttyfont(const char *args) {
+    if (args && *args) {
+        if (cmd_strcmp(args, "smooth") == 0) {
+            vbe_set_smooth_text(1);
+        } else if (cmd_strcmp(args, "bitmap") == 0) {
+            vbe_set_smooth_text(0);
+        } else {
+            printk("usage: ttyfont [smooth|bitmap]\n");
+            return;
+        }
+        tty_repaint();
+    }
+    printk("tty font: %s\n", vbe_smooth_text() ? "smooth" : "bitmap");
+}
+
+/* ttybench [n]：连续打印 n 行文本，测量每行输出耗时。
+ * 用来区分"文本渲染慢"还是"串口镜像慢"：分别在 serial on/off 下跑。 */
+static void cmd_ttybench(const char *args) {
+    int n = 200;
+    if (args && *args) {
+        int v = 0;
+        const char *p = args;
+        while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0');
+        if (v > 0) n = v;
+    }
+    if (n < 10) n = 10;
+    if (n > 1000) n = 1000;
+
+    int mirror = tty_serial_mirror();
+    uint32_t t0 = net_now_us();
+    uint32_t min = 0xFFFFFFFFu, max = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t l0 = net_now_us();
+        printk("ttybench %04d: The quick brown fox jumps over the lazy dog 0123456789\r\n",
+               i);
+        uint32_t d = net_now_us() - l0;
+        if (d < min) min = d;
+        if (d > max) max = d;
+    }
+    uint32_t dt = net_now_us() - t0;
+
+    /* 结果行必须进串口：先临时打开镜像，打印后再恢复。 */
+    tty_set_serial_mirror(1);
+    printk("ttybench: %d lines total=%uus avg=%uus min=%uus max=%uus serial_mirror=%s\n",
+           n, (unsigned)dt, (unsigned)(dt / (uint32_t)n),
+           (unsigned)min, (unsigned)max, mirror ? "on" : "off");
+    tty_set_serial_mirror(mirror);
+}
+
+/* runexe [path]：加载 Windows PE64 程序到 ring3 进程运行。
+ * 不带参数时运行构建期内嵌的示例（samples/pe/hello.exe）。 */
+static void cmd_runexe(const char *args) {
+    if (!args || !*args) {
+        pe_run_demo();
+        return;
+    }
+    char path[SHELL_PATH_MAX];
+    shell_resolve_path(path, shell_cwd, args);
+    if (path[0] == '\0') {
+        printk("runexe: invalid path\n");
+        return;
+    }
+    pe_run_path(path);
 }
 
 /* ---- 受保护文件 ----
@@ -3868,7 +4298,7 @@ static void cmd_logout(void) {
     }
 
     tty_clear();
-    printk("SaylterOS v0.3 Beta2 - type 'help' for commands\n\n");
+    printk("SaylterOS v" SAYLTER_VERSION " - type 'help' for commands\n\n");
     shell_refresh_prompt();
 }
 
@@ -4066,18 +4496,12 @@ static void cmd_bootmode(const char *args) {
 
 /* 执行命令，返回 1 表示执行了，0 表示未找到 */
 static int exec_cmd(const char *cmd, char *args) {
-    /* GUI 终端：这些命令要么需要重新登录、要么需要密码输入，
-     * 在非交互环境下会永久阻塞，直接拒绝并指路。 */
-    if (shell_noninteractive()) {
-        if (cmd_strcmp(cmd, "logout") == 0 ||
-            cmd_strcmp(cmd, "useradd") == 0 ||
-            cmd_strcmp(cmd, "adduser") == 0 ||
-            cmd_strcmp(cmd, "passwd") == 0 ||
-            cmd_strcmp(cmd, "ask") == 0) {
-            printk("%s: needs an interactive TTY session\n", cmd);
-            printk("Use Power menu -> Exit to Terminal.\n");
-            return 1;
-        }
+    /* GUI 终端：passwd / su / ask 通过图形模态框取输入（见 gui.c），
+     * 不再要求用户回到 TTY。logout 是会话级操作，只允许在 GUI 终端
+     * 窗口本身或 TTY 执行，避免 SLYZ 应用的 shell: 动作把登录态注销。 */
+    if (shell_noninteractive() && cmd_strcmp(cmd, "logout") == 0) {
+        printk("logout: press Ctrl+L on the desktop, or type it in the terminal window\n");
+        return 1;
     }
 
     if (cmd_strcmp(cmd, "help") == 0)      cmd_help();
@@ -4111,6 +4535,7 @@ static int exec_cmd(const char *cmd, char *args) {
 #endif
     else if (cmd_strcmp(cmd, "version") == 0) cmd_version();
     else if (cmd_strcmp(cmd, "uname") == 0) cmd_uname();
+    else if (cmd_strcmp(cmd, "systeminfo") == 0) cmd_systeminfo();
     else if (cmd_strcmp(cmd, "cjk") == 0)   cmd_cjk();
     else if (cmd_strcmp(cmd, "ime") == 0)   cmd_ime(args);
     else if (cmd_strcmp(cmd, "whoami") == 0) cmd_whoami();
@@ -4132,6 +4557,7 @@ static int exec_cmd(const char *cmd, char *args) {
     else if (cmd_strcmp(cmd, "acpi") == 0) cmd_acpi();
     else if (cmd_strcmp(cmd, "powercfg") == 0) cmd_powercfg(args);
     else if (cmd_strcmp(cmd, "bootmode") == 0) cmd_bootmode(args);
+    else if (cmd_strcmp(cmd, "mouse") == 0) cmd_mouse(args);
     else if (cmd_strcmp(cmd, "audiotest") == 0) cmd_audiotest(args);
     else if (cmd_strcmp(cmd, "cryptotest") == 0) cmd_cryptotest(args);
     else if (cmd_strcmp(cmd, "useradd") == 0 || cmd_strcmp(cmd, "adduser") == 0) cmd_useradd(args);
@@ -4143,6 +4569,20 @@ static int exec_cmd(const char *cmd, char *args) {
     else if (cmd_strcmp(cmd, "vm") == 0)     cmd_vm(args);
     else if (cmd_strcmp(cmd, "swap") == 0)   cmd_swap();
     else if (cmd_strcmp(cmd, "pfa") == 0)    cmd_pfa(args);
+    else if (cmd_strcmp(cmd, "proc") == 0)   cmd_proc(args);
+    else if (cmd_strcmp(cmd, "procselftest") == 0) cmd_procselftest(args);
+    else if (cmd_strcmp(cmd, "usertest") == 0) cmd_usertest(args);
+    else if (cmd_strcmp(cmd, "schedtest") == 0) cmd_schedtest(args);
+    else if (cmd_strcmp(cmd, "smpusertest") == 0) cmd_smpusertest(args);
+    else if (cmd_strcmp(cmd, "guibench") == 0) cmd_guibench(args);
+    else if (cmd_strcmp(cmd, "ttybench") == 0) cmd_ttybench(args);
+    else if (cmd_strcmp(cmd, "textbench") == 0) cmd_textbench(args);
+    else if (cmd_strcmp(cmd, "winbench") == 0)  cmd_winbench(args);
+    else if (cmd_strcmp(cmd, "dragbench") == 0) cmd_dragbench(args);
+    else if (cmd_strcmp(cmd, "ttyfont") == 0)  cmd_ttyfont(args);
+    else if (cmd_strcmp(cmd, "serial") == 0)   cmd_serial(args);
+    else if (cmd_strcmp(cmd, "runexe") == 0)   cmd_runexe(args);
+    else if (cmd_strcmp(cmd, "sfc") == 0)      sfc_command(args);
     else if (cmd_strcmp(cmd, "protect") == 0) cmd_protect(args);
     else if (cmd_strcmp(cmd, "ps") == 0)    cmd_ps();
     else if (cmd_strcmp(cmd, "smp") == 0 || cmd_strcmp(cmd, "cpu") == 0) smp_dump();
@@ -4156,8 +4596,14 @@ static int exec_cmd(const char *cmd, char *args) {
 
 /* ---------- 是/否确认 ---------- */
 /* 读取单个字符，y 返回 1，其他返回 0。
- * GUI 终端里没有可阻塞的键盘来源，直接按"否"处理，绝不进入轮询。 */
+ * GUI 终端里没有可阻塞的键盘来源：有确认回调时走图形模态框，
+ * 否则按"否"处理，绝不进入轮询。 */
 static int read_yes_no(void) {
+    if (shell_confirm_fn) {
+        int yes = shell_confirm_fn("Confirm");
+        printk(yes ? "y\n" : "n\n");
+        return yes;
+    }
     if (shell_noninteractive()) return 0;
 
     while (1) {
@@ -4222,16 +4668,37 @@ void shell_main(void) {
      * 脚本执行都可能申请内存或依赖任务上下文。 */
     mem_init();
     task_init();
+    /* CPU 特性必须尽早检测：SSE 使能与用户进程的 FXSAVE 依赖它。 */
+    cpu_init();
     ime_init();
+
+    /* 安装介质检测必须在 SlyzFS 挂载之前：安装模式下即使文件系统
+     * 不可用也绝不能格式化 U 盘安装介质。 */
+    struct InstallMarker install_media;
+    int install_mode = install_marker_media_present(&install_media);
+    if (install_mode) {
+        kserial_puts("[INSTALL] media marker detected\r\n");
+    }
 
     /* 启动页静默挂载 SlyzFS：
      * 先把 bridge 的画面日志关掉，挂载/格式化完成后再打印 banner，
      * 启动画面因此不会被 [SlyzFS] 探测信息占满，进入 shell 时文件系统已就绪。 */
     slyzfs_set_quiet(1);
+    boot_screen_stage("Mounting system volume", 65);
+    uint32_t mount_t0 = net_now_ms();
+    if (install_mode) kserial_puts("[INSTALL] mounting media filesystem\r\n");
     int mount_ok = slyzfs_try_mount();
     int fresh_volume = 0;
+    if (install_mode) {
+        kserial_puts(mount_ok ? "[INSTALL] media fs ok " : "[INSTALL] media fs unavailable ");
+        kserial_dec32(net_now_ms() - mount_t0);
+        kserial_puts("ms\r\n");
+    }
     if (!mount_ok) {
-        if (!debug_auto_format_allowed()) {
+        if (install_mode) {
+            /* 安装介质不格式化：只记录，GUI 仍可用内嵌字体与点阵中文。 */
+            printk("[INSTALL] media filesystem unavailable, format skipped\n");
+        } else if (!debug_auto_format_allowed()) {
             /* 调试模式的安全闸：挂载失败只报告，不碰磁盘。
              * 工业 U 盘测试时避免把主硬盘上的旧分区格式化。 */
             printk("[SlyzFS] mount failed, auto-format disabled (debug safe mode)\n");
@@ -4242,9 +4709,11 @@ void shell_main(void) {
         }
     }
     slyzfs_set_quiet(0);
+    boot_screen_stage("Loading system files", 78);
 
-    /* SlyzFS 就绪：调试串口日志开始写入当前启动盘。 */
-    if (mount_ok || fresh_volume) {
+    /* SlyzFS 就绪：调试串口日志开始写入当前启动盘。
+     * 安装介质不做任何 FS 写入。 */
+    if (!install_mode && (mount_ok || fresh_volume)) {
         debug_serial_fs_ready();
     }
 
@@ -4253,17 +4722,35 @@ void shell_main(void) {
      * 未启用 VBE（80x25 文本模式）时 slyertype_init 直接返回 0，
      * 不分配内存，终端继续保持点阵与两个 '?' 的回退行为。 */
     uint32_t st_t0 = net_now_ms();
+    if (install_mode) kserial_puts("[INSTALL] loading fonts\r\n");
     slyertype_init();
+    if (install_mode) kserial_puts("[INSTALL] fonts ready\r\n");
     printk("[SlyerType] %s\n", slyertype_status());
     kserial_puts("[PERF] tty_fonts +");
     kserial_dec32(net_now_ms() - st_t0);
     kserial_puts("ms\r\n");
+    boot_screen_stage("Loading fonts", 88);
+
+    /* ---- GUI 安装模式 ----
+     * 安装介质已带 SLYINST2 标记：跳过 vm/配置/登录/桌面，
+     * 直接进入全屏安装向导。正常情况下 gui_install_main 不返回。 */
+    if (install_mode) {
+        kserial_puts("[INSTALL] entering GUI setup\r\n");
+        boot_screen_stage("Starting setup", 100);
+        slyzfs_set_quiet(1);
+        gui_install_main(&install_media);
+        reboot();
+    }
 
     /* ---- 分页 / 虚拟内存 / swap ----
      * 必须在 SlyzFS 挂载之后：pagefile.os 是文件系统里的普通文件。
      * 必须在登录之前：此时 uid 还是 0，pagefile 的创建与保护位设置
      * 都以 root 身份完成，后续普通用户既不能删除也不能改写保护位。 */
     vm_init();
+    /* 进程子系统：建立用户段/TSS/系统调用门，必须在 vm_init 之后
+     * （页表帧池已就绪），且在任何用户程序启动之前。 */
+    process_init();
+    boot_screen_stage("Preparing memory", 94);
 
     /* ---- 启动模式分流 ----
      * etc\system.cfg 的 boot.mode=gui 时，TTY banner 与 TTY 登录全部跳过，
@@ -4276,16 +4763,20 @@ void shell_main(void) {
      * 并在串口落盘开启时创建 system\logs\serial.log。 */
     faultlab_init();
     slyzfs_set_quiet(0);
+    boot_screen_stage("Starting system", 100);
 
     if (system_cfg_boot_gui() && vbe_is_enabled()) {
+        /* GUI 模式：屏幕上保留内核启动画面，gui_main 内部无缝切到
+         * 带真实 Logo 的开机动画，然后进入图形登录。 */
         tty_clear();
+        gui_set_boot_start(1);
         gui_main();
         tty_clear();
     }
 
-    /* 内核启动画面到此结束：先清屏，再从头输出 shell banner 与登录提示。
-     * 不能反过来先输出再清屏，否则 banner 会被一起抹掉。 */
+    /* TTY 模式：恢复经典启动页（banner + 挂载结果），再进入登录。 */
     tty_clear();
+    tty_set_screen_output(1);
 
     printk(banner);
     printk("SaylterOS TTY Shell - type 'help' for commands\n");
@@ -4312,6 +4803,7 @@ void shell_main(void) {
      * 账户库的底层文件操作日志静默掉，避免把刚输出的 banner 顶走。 */
     slyzfs_set_quiet(1);
     auth_init();
+    install_apply_first_boot();
     slyzfs_set_quiet(0);
     if (!auth_login()) {
         printk("[!] login unavailable - continuing as root without a session\n");
@@ -4329,7 +4821,7 @@ void shell_main(void) {
         shell_cwd[0] = '\0';
     }
 
-    printk("SaylterOS v0.3 Beta2 - type 'help' for commands\n");
+    printk("SaylterOS v" SAYLTER_VERSION " - type 'help' for commands\n");
     printk("User: %s (uid %u)   Home: %s\n\n",
            session ? session->name : "root",
            (unsigned int)(session ? session->uid : 0),

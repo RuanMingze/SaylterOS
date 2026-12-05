@@ -27,6 +27,12 @@ void apic_eoi(void);
  * 返回值：1 = 已发出，0 = ICR 一直忙（目标不存在或总线异常）。 */
 int apic_send_init(uint8_t dest_apic_id);
 int apic_send_sipi(uint8_t dest_apic_id, uint8_t vector);
+/* 诊断：广播 INIT/SIPI（all excluding self），用于判断某个 APIC ID 是否特例。 */
+int apic_send_broadcast_init(void);
+int apic_send_broadcast_sipi(uint8_t vector);
+/* AP 侧屏蔽 LINT0：8259 的 IRQ0 必须只由 BSP 接收，否则 AP 会用
+ * 旧的引导 IDT 抢走定时器 tick，导致抢占调度不再前进。 */
+void apic_mask_lint0(void);
 int apic_send_ipi(uint8_t dest_apic_id, uint8_t vector);
 
 #endif /* APIC_H */

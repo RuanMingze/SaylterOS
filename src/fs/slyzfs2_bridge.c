@@ -20,6 +20,7 @@
 #include "../include/slys.h"
 #include "../include/slysfs.h"
 #include "../include/slyzfs_part.h"
+#include "../include/saylter_version.h"
 #include "../kernel/blk.h"
 
 extern int  printk(const char *fmt, ...);
@@ -764,7 +765,7 @@ int slyzfs_mklazy(void) {
 
     void *fh = slyzfs_open("README.txt", "w");
     if (fh) {
-        const char *msg = "Welcome to SaylterOS v0.4\r\nSlyzFS v2 (MFT + journal) is ready.\r\n";
+        const char *msg = "Welcome to SaylterOS v" SAYLTER_VERSION "\r\nSlyzFS v2 (MFT + journal) is ready.\r\n";
         int n = 0;
         while (msg[n]) n++;
         slyzfs_write(fh, (const uint8_t *)msg, n);
@@ -786,19 +787,91 @@ int slyzfs_mklazy(void) {
  * ============================================================ */
 
 static void *g_swap_fh;
+/* 页文件当前长度（字节）。惰性分配用它判断是否需要先把中间的
+ * 空洞补零，避免 seek 越过 EOF（v2 模块对该行为没有强保证）。 */
+static uint32_t g_swap_len;
 
 int slyzfs_swap_attach(void) {
     if (!g_loaded) return 0;
     if (g_swap_fh) return 1;
-    g_swap_fh = slyzfs_open("etc\\pagefile.os", "w");
-    if (!g_swap_fh) return 0;
+
+    /* 首次启动时 etc 可能还不存在（system_cfg_init 在 vm_init 之后才
+     * 创建它），这里必须自己保证目录存在，否则 pagefile 永远打不开。 */
+    struct SlysDirEntry ent;
+    if (!slyzfs_stat("etc", &ent)) {
+        slyzfs_mkdir("etc");
+    }
+
+    /* 每次启动重建 pagefile：
+     *   - swap 内容跨启动没有意义；
+     *   - 上次未正常 close 时簇链可能残留，重建会归还旧簇；
+     *   - 受保护文件必须先由 root 显式解除保护才能删除。 */
+    if (slyzfs_stat("etc\\pagefile.os", &ent)) {
+        if (slyzfs_is_protected("etc\\pagefile.os")) {
+            slyzfs_set_protected("etc\\pagefile.os", 0);
+        }
+        slyzfs_remove("etc\\pagefile.os");
+    }
+
+    if (!slyzfs_create("etc\\pagefile.os")) {
+        return 0;
+    }
+
+    /* 以追加模式打开：seek 由 swap_write/swap_read 负责。 */
+    g_swap_fh = slyzfs_open("etc\\pagefile.os", "a");
+    if (!g_swap_fh) {
+        return 0;
+    }
+
+    /* 惰性分配：启动时不再预写 16MB 零。
+     *
+     * 之前的实现每次启动都把 16MB 顺序写一遍，而 ATA 写是 PIO：
+     * 每 512B 要执行 256 次 rep outsw，在 QEMU 下每次端口访问都是
+     * 一次陷入，整段预分配会把启动拖到一到两分钟。swap 在内存
+     * 充足时根本用不到，所以改成"用到哪个槽就扩展到哪个槽"：
+     * 由 slyzfs_swap_write 负责把中间的空洞补零后再写数据。
+     *
+     * 代价：第一次换出到较大槽号时需要补零（一次性），只有真正
+     * 发生内存压力时才会触发。 */
+    g_swap_len = 0;
+
+    if (!slyzfs_set_protected("etc\\pagefile.os", 1)) {
+        /* 保护位失败不阻塞 swap，但要在串口留下记录。 */
+        extern void kserial_puts(const char *s);
+        kserial_puts("[SlyzFS] pagefile protect failed\r\n");
+    }
+    return 1;
+}
+
+/* 把页文件从当前长度顺序补零到 target（不含）。用 64KB 块写，
+ * 减少 SlyzFS 的日志事务次数。 */
+static int swap_extend_to(uint32_t target) {
+    static const uint8_t zeros[65536];
+
+    while (g_swap_len < target) {
+        uint32_t n = target - g_swap_len;
+        if (n > sizeof(zeros)) n = (uint32_t)sizeof(zeros);
+        int wrote = slyzfs_write(g_swap_fh, zeros, (int)n);
+        if (wrote != (int)n) return 0;
+        g_swap_len += n;
+    }
     return 1;
 }
 
 int slyzfs_swap_write(uint32_t offset, const uint8_t *buf, int n) {
     if (!g_swap_fh || !buf || n <= 0) return 0;
+
+    /* 惰性扩展：目标偏移超过当前文件长度时，先把中间补零。
+     * 这样 seek 永远落在 EOF 以内，不依赖模块对越界 seek 的行为。 */
+    if (offset > g_swap_len) {
+        if (!swap_extend_to(offset)) return 0;
+    }
+
     if (!slyzfs_seek(g_swap_fh, offset)) return 0;
-    return slyzfs_write(g_swap_fh, buf, n);
+    int wrote = slyzfs_write(g_swap_fh, buf, n);
+    if (wrote != n) return wrote;
+    if (offset + (uint32_t)n > g_swap_len) g_swap_len = offset + (uint32_t)n;
+    return wrote;
 }
 
 int slyzfs_swap_read(uint32_t offset, uint8_t *buf, int n) {

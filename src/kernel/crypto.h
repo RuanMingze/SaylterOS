@@ -33,9 +33,22 @@ void sha256_update(struct Sha256Ctx *ctx, const void *data, uint32_t len);
 void sha256_final(struct Sha256Ctx *ctx, uint8_t out[32]);
 void sha256_buf(const void *data, uint32_t len, uint8_t out[32]);
 
+struct Sha1Ctx {
+    uint32_t h[5];
+    uint64_t bits;
+    uint8_t  buf[64];
+    uint32_t fill;
+};
+
+void sha1_init(struct Sha1Ctx *ctx);
+void sha1_update(struct Sha1Ctx *ctx, const void *data, uint32_t len);
+void sha1_final(struct Sha1Ctx *ctx, uint8_t out[20]);
 void sha1_buf(const void *data, uint32_t len, uint8_t out[20]);
 void sha384_buf(const void *data, uint32_t len, uint8_t out[48]);
 void sha512_buf(const void *data, uint32_t len, uint8_t out[64]);
+
+/* MD5：TLS 1.0/1.1 的 PRF 需要它。 */
+void md5_buf(const void *data, uint32_t len, uint8_t out[16]);
 
 /* ============================================================
  * HMAC / HKDF（TLS 1.3）
@@ -44,6 +57,24 @@ void sha512_buf(const void *data, uint32_t len, uint8_t out[64]);
 void hmac_sha256(const uint8_t *key, uint32_t key_len,
                  const uint8_t *data, uint32_t data_len,
                  uint8_t out[32]);
+
+void hmac_sha1(const uint8_t *key, uint32_t key_len,
+               const uint8_t *data, uint32_t data_len,
+               uint8_t out[20]);
+
+/* ============================================================
+ * TLS 1.2 / TLS 1.0-1.1 PRF
+ * ============================================================ */
+
+/* PRF(secret, label, seed) —— TLS 1.2 使用 P_SHA256。成功返回 1。 */
+int tls12_prf(const uint8_t *secret, uint32_t secret_len, const char *label,
+              const uint8_t *seed, uint32_t seed_len,
+              uint8_t *out, uint32_t out_len);
+
+/* TLS 1.0/1.1 的 PRF：P_MD5(S1) XOR P_SHA1(S2)。成功返回 1。 */
+int tls10_prf(const uint8_t *secret, uint32_t secret_len, const char *label,
+              const uint8_t *seed, uint32_t seed_len,
+              uint8_t *out, uint32_t out_len);
 
 /* HKDF-Extract(salt, ikm) -> prk */
 void hkdf_extract(const uint8_t *salt, uint32_t salt_len,
@@ -89,6 +120,15 @@ struct Aes128 {
 void aes128_init(struct Aes128 *ctx, const uint8_t key[16]);
 void aes128_encrypt_block(const struct Aes128 *ctx,
                           const uint8_t in[16], uint8_t out[16]);
+void aes128_decrypt_block(const struct Aes128 *ctx,
+                          const uint8_t in[16], uint8_t out[16]);
+
+/* CBC 模式（不做填充，长度必须是 16 的倍数）。
+ * in 与 out 可以相同。成功返回 1。 */
+int aes128_cbc_encrypt(const uint8_t key[16], const uint8_t iv[16],
+                       const uint8_t *in, uint32_t len, uint8_t *out);
+int aes128_cbc_decrypt(const uint8_t key[16], const uint8_t iv[16],
+                       const uint8_t *in, uint32_t len, uint8_t *out);
 
 /* 加密：ct 与 pt 可以相同。返回 1。 */
 int aes128_gcm_encrypt(const uint8_t key[16], const uint8_t *iv, uint32_t iv_len,
@@ -112,6 +152,19 @@ void x25519_public(uint8_t out[32], const uint8_t scalar[32]);
 /* 计算共享密钥。失败（结果为全零）返回 0。 */
 int x25519_shared(uint8_t out[32], const uint8_t scalar[32],
                   const uint8_t peer[32]);
+
+/* ============================================================
+ * NIST P-256 ECDH（TLS 1.2 的 ECDHE 密钥交换）
+ * ============================================================ */
+
+/* 由 32 字节私钥生成公钥（大端 X/Y）。成功返回 1。 */
+int p256_public_key(const uint8_t scalar[32],
+                    uint8_t out_x[32], uint8_t out_y[32]);
+
+/* 计算共享点，取 X 坐标作为共享密钥。失败返回 0。 */
+int p256_shared_secret(const uint8_t scalar[32],
+                       const uint8_t peer_x[32], const uint8_t peer_y[32],
+                       uint8_t out_x[32]);
 
 /* ============================================================
  * RSA 验证
@@ -138,6 +191,13 @@ int rsa_verify_pss_sha256(const uint8_t *n, uint32_t n_len,
                           const uint8_t *e, uint32_t e_len,
                           const uint8_t *sig, uint32_t sig_len,
                           const uint8_t digest[32]);
+
+/* PKCS#1 v1.5 公钥加密（TLS RSA 密钥交换）。
+ * out 长度为 n_len，调用方保证足够。成功返回 1。 */
+int rsa_encrypt_pkcs1(const uint8_t *n, uint32_t n_len,
+                      const uint8_t *e, uint32_t e_len,
+                      const uint8_t *message, uint32_t message_len,
+                      uint8_t *out);
 
 /* ============================================================
  * ECDSA P-256（prime256v1）验证

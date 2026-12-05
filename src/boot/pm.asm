@@ -1131,10 +1131,16 @@ isr_spurious:
     iretq
 
 ; LAPIC fixed IPI（向量 0xF0）：唤醒 AP 去取并行工作。
-; fixed IPI 不需要 EOI。这里绝不能像 isr_default 那样写 8259 的
-; EOI —— AP 与 BSP 共享 8259，误清 EOI 会让 BSP 丢失正在处理的
-; 键盘/定时器中断。
+; fixed-delivery IPI 也必须在处理完后写 LAPIC EOI（0xFEE000B0），
+; 否则 ISR 对应位一直挂起，后续同优先级 IPI 全部被阻塞：
+; 表现为 AP 只响应第一次唤醒，之后再发 0xF0 都无效。
+; 只能写 LAPIC EOI，绝不能写 8259 的 EOI（AP 与 BSP 共享 8259，
+; 误清会让 BSP 丢失正在处理的键盘/定时器中断）。
 isr_ipi:
+    push rax
+    mov eax, 0xFEE000B0
+    mov dword [rax], 0
+    pop rax
     iretq
 
 ; PIT 定时器：只发 EOI，不写显存

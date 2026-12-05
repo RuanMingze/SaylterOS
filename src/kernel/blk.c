@@ -103,10 +103,12 @@ int blk_read_multi(uint32_t lba, uint32_t count, uint8_t *buf) {
     }
     if (count == 0) return 1;
 
-    /* ATA 后端支持总线主控 DMA；其它后端逐扇区回退，
-     * 语义与 blk_read 完全一致（AHCI/NVMe 本身已是 DMA）。 */
-    if (g_backend == BLK_ATA && count > 1) {
-        if (ata_read_multi(lba, count, buf)) return 1;
+    /* 各后端都提供批量接口：ATA 走总线主控 DMA，USB 走多扇区
+     * READ(10)/WRITE(10)。批量失败或不支持时再逐扇区回退。 */
+    if (count > 1) {
+        if (g_backend == BLK_ATA && ata_read_multi(lba, count, buf)) return 1;
+        if (g_backend == BLK_XHCI && usb_msc_read_multi(lba, count, buf)) return 1;
+        if (g_backend == BLK_EHCI && ehci_msc_read_multi(lba, count, buf)) return 1;
     }
 
     for (uint32_t i = 0; i < count; i++) {
@@ -132,6 +134,24 @@ int blk_write(uint32_t lba, const uint8_t *buf) {
         return nvme_write(lba, buf);
     }
     return ata_write_sector(lba, buf);
+}
+
+int blk_write_multi(uint32_t lba, uint32_t count, const uint8_t *buf) {
+    if (!g_initialized) {
+        blk_init();
+    }
+    if (count == 0) return 1;
+
+    if (count > 1) {
+        if (g_backend == BLK_ATA && ata_write_multi(lba, count, buf)) return 1;
+        if (g_backend == BLK_XHCI && usb_msc_write_multi(lba, count, buf)) return 1;
+        if (g_backend == BLK_EHCI && ehci_msc_write_multi(lba, count, buf)) return 1;
+    }
+
+    for (uint32_t i = 0; i < count; i++) {
+        if (!blk_write(lba + i, buf + i * 512u)) return 0;
+    }
+    return 1;
 }
 
 int blk_flush(void) {

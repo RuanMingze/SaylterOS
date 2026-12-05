@@ -7,13 +7,14 @@
 
 #include "vbe.h"
 #include "gpu.h"
+#include <emmintrin.h>
 #include "font_cjk.h"
 #include "unicode.h"
 #include "slyertype.h"
 #include <stddef.h>
 
 /* GPU 搬运的最小面积：小矩形（光标、单行文本）走 GPU 的提交/等待
- * 开销大于 CPU 直接 rep movsq，保持在 CPU 路径。128x128 以上才
+ * 开销大于 CPU 直接拷贝，保持在 CPU 路径。128x128 以上才
  * 交给 BCS。 */
 #define VBE_GPU_MIN_PIXELS (128u * 128u)
 
@@ -30,54 +31,147 @@ vbe_info_t vbe_current;
 static uint32_t *back = NULL;
 static uint32_t back_pitch_bytes = 0;   /* 每行 stride (字节) */
 
+/* 平滑字形开关。SlyerType 走逐像素掩码混合，每字符要写 512 次
+ * 像素；点阵路径是 16 个 dword/行的查表顺序写，没有混合运算。
+ * 桌面/终端重绘时每个字符都要走一次，平滑字体的代价直接体现在
+ * 拖窗口与整屏刷新上，因此默认关闭，可用 `ttyfont smooth` 打开。 */
+static int g_smooth_text = 0;
+
+void vbe_set_smooth_text(int on) {
+    g_smooth_text = on ? 1 : 0;
+}
+
+int vbe_smooth_text(void) {
+    return g_smooth_text;
+}
+
 static inline uint32_t *back_ptr(uint16_t x, uint16_t y) {
     return (uint32_t *)((uint8_t *)back + (uint32_t)y * back_pitch_bytes + (uint32_t)x * 4);
 }
 
-/* ---- 快速内存搬运与填充 ----
- * 逐像素 C 循环在 QEMU TCG 下无法向量化，1600x900 全屏 blit 要执行
- * 144 万次 load/store，是旧版卡顿的主因。rep movsq / rep stosq 由
- * CPU 内部按 8 字节推进，同样的数据量指令数降到 1/2，而且不需要
- * 编译器展开循环。dst 是 volatile 的 LFB，必须用内联汇编绕开
- * volatile 访问模型，并用 memory clobber 防止编译器重排。 */
+/* ---- 快速内存搬运与填充（128 位 SSE2） ----
+ * 这段是上屏与整屏填充的热路径。CPU 至少 SSE3，用 movdqu/movdqa
+ * 一次搬 16 字节，同样的数据量下访存指令数是逐 dword 的 1/4；
+ * 在 QEMU/TCG 下每次访存的固定开销远大于数据量本身，减少指令数
+ * 直接换算成上屏延迟。
+ *
+ * 源/目标都不保证 16 字节对齐（脏矩形起点可能是 4 像素对齐），
+ * 因此统一用 loadu/storeu；x86 非对齐 SSE 访存没有额外代价。 */
 static void fast_copy_dwords(volatile uint32_t *dst, const uint32_t *src,
                              uint32_t dwords) {
     if (dwords == 0) return;
 
-    uint32_t *d = (uint32_t *)(uintptr_t)dst;
-    const uint32_t *s = src;
-    uint32_t qwords = dwords >> 1;
+    uint8_t *d = (uint8_t *)(uintptr_t)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    uint32_t bytes = dwords * 4u;
+    uint32_t i = 0;
 
-    if (qwords != 0) {
-        __asm__ volatile ("cld\n\trep movsq"
-                          : "+D"(d), "+S"(s), "+c"(qwords)
-                          :
-                          : "memory");
+    for (; i + 16u <= bytes; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(s + i));
+        _mm_storeu_si128((__m128i *)(void *)(d + i), v);
     }
-    /* 奇数尾部：rep movsq 已经推进了寄存器，必须用原始指针。 */
-    if (dwords & 1u) {
-        ((uint32_t *)(uintptr_t)dst)[dwords - 1] = src[dwords - 1];
+    if (i + 8u <= bytes) {
+        *(uint64_t *)(void *)(d + i) = *(const uint64_t *)(const void *)(s + i);
+        i += 8u;
+    }
+    if (i + 4u <= bytes) {
+        *(uint32_t *)(void *)(d + i) = *(const uint32_t *)(const void *)(s + i);
+    }
+}
+
+/* 反向（从尾部往头部）拷贝同一块内存，用于 backbuffer 内向右/向下
+ * 搬移时的重叠区域：正向拷会覆盖尚未读取的源像素。 */
+static void fast_copy_dwords_rev(uint32_t *dst, const uint32_t *src,
+                                 uint32_t dwords) {
+    uint32_t bytes = dwords * 4u;
+    uint8_t *d = (uint8_t *)(void *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+
+    while (bytes >= 16u) {
+        bytes -= 16u;
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(s + bytes));
+        _mm_storeu_si128((__m128i *)(void *)(d + bytes), v);
+    }
+    if (bytes >= 8u) {
+        bytes -= 8u;
+        *(uint64_t *)(void *)(d + bytes) =
+            *(const uint64_t *)(const void *)(s + bytes);
+    }
+    if (bytes >= 4u) {
+        bytes -= 4u;
+        *(uint32_t *)(void *)(d + bytes) =
+            *(const uint32_t *)(const void *)(s + bytes);
     }
 }
 
 static void fast_fill_dwords(uint32_t *dst, uint32_t dwords, uint32_t color) {
     if (dwords == 0) return;
 
-    uint64_t pattern = ((uint64_t)color << 32) | (uint64_t)color;
-    uint64_t *d = (uint64_t *)(void *)dst;
-    uint64_t qwords = dwords >> 1;
+    uint8_t *d = (uint8_t *)(void *)dst;
+    uint32_t bytes = dwords * 4u;
+    uint32_t i = 0;
+    __m128i v = _mm_set1_epi32((int)color);
 
-    if (qwords != 0) {
-        __asm__ volatile ("cld\n\trep stosq"
-                          : "+D"(d), "+c"(qwords)
-                          : "a"(pattern)
-                          : "memory");
+    for (; i + 16u <= bytes; i += 16u) {
+        _mm_storeu_si128((__m128i *)(void *)(d + i), v);
     }
-    if (dwords & 1u) {
-        dst[dwords - 1] = color;
+    if (i + 8u <= bytes) {
+        *(uint64_t *)(void *)(d + i) = ((uint64_t)color << 32) | (uint64_t)color;
+        i += 8u;
+    }
+    if (i + 4u <= bytes) {
+        *(uint32_t *)(void *)(d + i) = color;
     }
 }
 
+
+/* ---- backbuffer 内矩形搬移（窗口拖动快速路径） ----
+ * 拖动窗口时窗口内容并没有变化，上一帧已经完整画在 backbuffer 上。
+ * 直接从旧位置搬到位移后的新位置（含半透明阴影），只需重绘旧位置
+ * 露出来的背景，不必把整窗的标题栏/文本/阴影重新画一遍。
+ * dx/dy 为位移；源与目标都会裁到屏幕内，保持像素一一对应。 */
+void vbe_back_blit_move(int x, int y, int w, int h, int dx, int dy) {
+    if (!vbe_is_enabled()) return;
+    if (w <= 0 || h <= 0) return;
+    if (dx == 0 && dy == 0) return;
+
+    int sw = (int)vbe_current.width;
+    int sh = (int)vbe_current.height;
+    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > sw) x1 = sw;
+    if (y1 > sh) y1 = sh;
+
+    /* 目标矩形与源同步收缩，保证 (src + d) 始终落在屏幕内 */
+    int tx0 = x0 + dx, ty0 = y0 + dy, tx1 = x1 + dx, ty1 = y1 + dy;
+    if (tx0 < 0) { x0 -= tx0; tx0 = 0; }
+    if (ty0 < 0) { y0 -= ty0; ty0 = 0; }
+    if (tx1 > sw) { x1 -= (tx1 - sw); tx1 = sw; }
+    if (ty1 > sh) { y1 -= (ty1 - sh); ty1 = sh; }
+    if (x1 <= x0 || y1 <= y0) return;
+
+    uint32_t stride = back_pitch_bytes / 4;
+    uint32_t cols = (uint32_t)(x1 - x0);
+
+    /* 重叠搬移必须按方向决定遍历顺序：向右/向下先从后往前，
+     * 否则目标会覆盖尚待读取的源像素。 */
+    int start_y = (dy > 0) ? (y1 - 1) : y0;
+    int end_y = (dy > 0) ? (y0 - 1) : y1;
+    int step_y = (dy > 0) ? -1 : 1;
+
+    for (int sy = start_y; sy != end_y; sy += step_y) {
+        uint32_t *s = back + (uint32_t)sy * stride + (uint32_t)x0;
+        uint32_t *d = back + (uint32_t)(sy + dy) * stride +
+                      (uint32_t)(x0 + dx);
+        if (dx > 0) {
+            fast_copy_dwords_rev(d, s, cols);
+        } else {
+            fast_copy_dwords(d, s, cols);
+        }
+    }
+}
 
 /* ---- 全局裁剪矩形 ----
  * GUI 的局部重绘依赖它：渲染整棵场景树，但只有落在裁剪矩形内的像素
@@ -219,12 +313,12 @@ uint32_t vbe_backbuffer_bytes(void) {
 
 /* ---- 核心：把 backbuffer 全量 blit 到 LFB ----
  * backbuffer 的 stride 与 LFB 的 pitch 完全一致，整帧是一段连续内存，
- * 因此可以一次 rep movsq 完成，不再按行逐像素拷贝。 */
+ * 因此可以一次连续搬完成，不再按行逐像素拷贝。 */
 void vbe_swap(void) {
     if (!vbe_is_enabled()) return;
 
     /* 整屏搬运优先交给 GPU；任何失败（未启用/超时）都落回下面的
-     * rep movsq 路径，行为与没有 GPU 时完全一致。 */
+     * CPU 拷贝路径，行为与没有 GPU 时完全一致。 */
     if (gpu_copy_all() == 0) return;
 
     volatile uint32_t *fb32 = (volatile uint32_t *)(uintptr_t)vbe_current.framebuffer;
@@ -260,7 +354,7 @@ void vbe_swap_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     uint32_t back_stride = back_pitch_bytes / 4;
 
     /* 整行宽度且两张缓冲步长一致时，矩形在内存里是连续的，
-     * 一次 rep movsq 完成，省掉每行一次循环与函数调用开销。
+     * 一次连续搬完成，省掉每行一次循环与函数调用开销。
      * 这是壁纸/最大化窗口/任务栏整列最常见的形态。 */
     if (x == 0 && lfb_stride == back_stride && w >= vbe_current.width) {
         fast_copy_dwords(fb32 + (uint32_t)y * lfb_stride, back + (uint32_t)y * back_stride,
@@ -316,8 +410,8 @@ void vbe_fill_rect_rows(uint16_t x, uint16_t w, uint16_t y0, uint16_t y1,
     uint32_t stride = back_pitch_bytes / 4;
     for (int yy = yy0; yy < yy1; yy++) {
         uint32_t *row = back + (uint32_t)yy * stride;
-        /* 用 rep stosq 填充整行区间：逐像素 C 循环在 QEMU TCG 下会
-         * 产生 4 倍以上的指令数，壁纸背景每次局部重绘都要走这里。 */
+        /* 用展开的 64 位写填充整行区间：逐像素 C 循环在 QEMU TCG 下
+         * 会产生 2 倍以上的指令数，壁纸背景每次局部重绘都要走这里。 */
         fast_fill_dwords(row + x0, (uint32_t)(x1 - x0), color);
     }
 }
@@ -370,13 +464,21 @@ void vbe_blend_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
     uint32_t sg = ((color >> 8) & 0xFFu) * a / 255u;
     uint32_t sb = (color & 0xFFu) * a / 255u;
 
+    /* 目标分量乘 ia/255 用查表代替逐像素整数除法：阴影与半透明面板
+     * 是窗口重绘里面积最大的混合操作，每像素 3 次除法会直接吃掉
+     * 几十毫秒。表只有 256 项，每次调用重建一次即可。 */
+    uint8_t mul[256];
+    for (uint32_t i = 0; i < 256u; i++) {
+        mul[i] = (uint8_t)(i * ia / 255u);
+    }
+
     for (int row = y0; row < y1; row++) {
         uint32_t *line = back_ptr((uint16_t)x0, (uint16_t)row);
         for (int col = x0; col < x1; col++) {
             uint32_t d = line[col - x0];
-            uint32_t dr = ((d >> 16) & 0xFFu) * ia / 255u;
-            uint32_t dg = ((d >> 8) & 0xFFu) * ia / 255u;
-            uint32_t db = (d & 0xFFu) * ia / 255u;
+            uint32_t dr = mul[(d >> 16) & 0xFFu];
+            uint32_t dg = mul[(d >> 8) & 0xFFu];
+            uint32_t db = mul[d & 0xFFu];
             line[col - x0] = 0xFF000000u | ((dr + sr) << 16) | ((dg + sg) << 8) | (db + sb);
         }
     }
@@ -467,6 +569,12 @@ void vbe_restore_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint
  * GUI 的透明文本才需要读取 backbuffer 现有像素。
  * ============================================================ */
 
+/* 除以 255 的精确快速形式（x <= 65025）：用乘法移位代替整数除法。
+ * 逐像素混合里每像素有 3 次除法，换成这个后字形/阴影混合快很多。 */
+static inline uint32_t div255(uint32_t x) {
+    return (x * 257u + 32768u) >> 16;
+}
+
 static inline uint32_t blend_over(uint32_t dst, uint32_t src, uint32_t a) {
     if (a == 0) return dst;
     if (a >= 255) return src;
@@ -479,9 +587,9 @@ static inline uint32_t blend_over(uint32_t dst, uint32_t src, uint32_t a) {
     uint32_t sb = src & 0xFFu;
     uint32_t inv = 255u - a;
 
-    uint32_t r = (sr * a + dr * inv + 127u) / 255u;
-    uint32_t g = (sg * a + dg * inv + 127u) / 255u;
-    uint32_t b = (sb * a + db * inv + 127u) / 255u;
+    uint32_t r = div255(sr * a + dr * inv + 127u);
+    uint32_t g = div255(sg * a + dg * inv + 127u);
+    uint32_t b = div255(sb * a + db * inv + 127u);
     return (r << 16) | (g << 8) | b;
 }
 
@@ -571,6 +679,10 @@ extern const uint8_t font16x32[256][32][2];
 static uint32_t g_lut_fg = 0xFFFFFFFFu;
 static uint32_t g_lut_bg = 0xFFFFFFFFu;
 static uint32_t g_row_lut[256][8];
+/* 128 位版本：每行 16 像素 = 64 字节 = 4 次 16B 写（原来是 16 次 4B 写）。
+ * QEMU/TCG 下每次显存写都有固定开销，指令数降到 1/4 直接换算成
+ * 文本输出的延迟。LUT 本身按 16 字节对齐。 */
+static __m128i g_row_lut128[256][2] __attribute__((aligned(16)));
 
 static void build_row_lut(uint32_t fg, uint32_t bg) {
     if (fg == g_lut_fg && bg == g_lut_bg) return;
@@ -579,6 +691,10 @@ static void build_row_lut(uint32_t fg, uint32_t bg) {
         for (int i = 0; i < 8; i++) {
             row[i] = (b & (0x80 >> i)) ? fg : bg;
         }
+        g_row_lut128[b][0] = _mm_set_epi32((int)row[3], (int)row[2],
+                                           (int)row[1], (int)row[0]);
+        g_row_lut128[b][1] = _mm_set_epi32((int)row[7], (int)row[6],
+                                           (int)row[5], (int)row[4]);
     }
     g_lut_fg = fg;
     g_lut_bg = bg;
@@ -592,7 +708,8 @@ void vbe_draw_char(uint16_t cx, uint16_t cy, char c, uint32_t fg, uint32_t bg) {
     if ((uint32_t)py + FONT16_H > vbe_current.height) return;
 
     /* 平滑字体优先；字体不覆盖该码位时回退点阵。 */
-    if (slyertype_draw_cell_buf_opaque(px, py, FONT16_W, FONT16_H,
+    if (g_smooth_text &&
+        slyertype_draw_cell_buf_opaque(px, py, FONT16_W, FONT16_H,
                                        (uint32_t)(uint8_t)c, fg, bg)) {
         return;
     }
@@ -602,11 +719,16 @@ void vbe_draw_char(uint16_t cx, uint16_t cy, char c, uint32_t fg, uint32_t bg) {
     const uint8_t (*glyph)[2] = font16x32[(uint8_t)c];
     uint32_t back_stride = back_pitch_bytes / 4;
     for (int row = 0; row < FONT16_H; row++) {
-        uint32_t *line = back + (uint32_t)(py + row) * back_stride + px;
-        const uint32_t *left = g_row_lut[glyph[row][0]];
-        const uint32_t *right = g_row_lut[glyph[row][1]];
-        for (int i = 0; i < 8; i++) line[i] = left[i];
-        for (int i = 0; i < 8; i++) line[8 + i] = right[i];
+        uint8_t *line = (uint8_t *)(void *)(back +
+                         (uint32_t)(py + row) * back_stride + px);
+        __m128i l0 = g_row_lut128[glyph[row][0]][0];
+        __m128i l1 = g_row_lut128[glyph[row][0]][1];
+        __m128i r0 = g_row_lut128[glyph[row][1]][0];
+        __m128i r1 = g_row_lut128[glyph[row][1]][1];
+        _mm_storeu_si128((__m128i *)(void *)line, l0);
+        _mm_storeu_si128((__m128i *)(void *)(line + 16), l1);
+        _mm_storeu_si128((__m128i *)(void *)(line + 32), r0);
+        _mm_storeu_si128((__m128i *)(void *)(line + 48), r1);
     }
 }
 
@@ -624,7 +746,8 @@ static void draw_ascii_px(uint16_t x, uint16_t y, uint8_t ch,
     if ((uint32_t)x + FONT16_W > vbe_current.width) return;
     if ((uint32_t)y + FONT16_H > vbe_current.height) return;
 
-    if (slyertype_draw_cell_buf_opaque(x, y, FONT16_W, FONT16_H,
+    if (g_smooth_text &&
+        slyertype_draw_cell_buf_opaque(x, y, FONT16_W, FONT16_H,
                                        (uint32_t)ch, fg, bg)) {
         return;
     }
@@ -712,7 +835,8 @@ static void draw_ascii_transparent(uint16_t x, uint16_t y, uint8_t ch, uint32_t 
     if ((uint32_t)x + FONT16_W > vbe_current.width) return;
     if ((uint32_t)y + FONT16_H > vbe_current.height) return;
 
-    if (slyertype_draw_cell_buf(x, y, FONT16_W, FONT16_H,
+    if (g_smooth_text &&
+        slyertype_draw_cell_buf(x, y, FONT16_W, FONT16_H,
                                 (uint32_t)ch, fg)) {
         return;
     }
@@ -808,10 +932,10 @@ void vbe_fb_clear(uint32_t color) {
     uint32_t stride = vbe_current.pitch / 4;
     volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)vbe_current.framebuffer;
     for (uint32_t y = 0; y < vbe_current.height; y++) {
-        volatile uint32_t *row = fb + y * stride;
-        for (uint32_t x = 0; x < vbe_current.width; x++) {
-            row[x] = color;
-        }
+        /* 逐像素 volatile 写在 QEMU TCG 下要执行上百万条指令，
+         * rep stosq 一条指令填完整行。 */
+        fast_fill_dwords((uint32_t *)(uintptr_t)(fb + y * stride),
+                         vbe_current.width, color);
     }
 }
 
@@ -819,11 +943,12 @@ void vbe_fb_fill_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint32_t c
     if (!vbe_is_enabled()) return;
     if ((uint32_t)x + w > vbe_current.width) return;
     if ((uint32_t)y + h > vbe_current.height) return;
+    uint32_t stride = vbe_current.pitch / 4;
+    volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)vbe_current.framebuffer;
     for (uint16_t row = 0; row < h; row++) {
-        volatile uint32_t *line = fb_ptr(x, (uint16_t)(y + row));
-        for (uint16_t col = 0; col < w; col++) {
-            line[col] = color;
-        }
+        fast_fill_dwords(
+            (uint32_t *)(uintptr_t)(fb + (uint32_t)(y + row) * stride + x),
+            w, color);
     }
 }
 
@@ -838,7 +963,7 @@ void vbe_fb_draw_char(uint16_t cx, uint16_t cy, char c, uint32_t fg, uint32_t bg
      * (码位, 字号, 单元格) 缓存，重复字符不会重新光栅化，
      * 因此这里只付一次掩码混合的代价，而不是每字符解析轮廓。
      * 字体未就绪 / 未覆盖的字符回退 16×32 点阵。 */
-    if (slyertype_available() &&
+    if (g_smooth_text && slyertype_available() &&
         slyertype_draw_cell_fb((int)px, (int)py, FONT16_W, FONT16_H,
                                (uint32_t)(uint8_t)c, fg, bg)) {
         return;
@@ -847,13 +972,29 @@ void vbe_fb_draw_char(uint16_t cx, uint16_t cy, char c, uint32_t fg, uint32_t bg
     /* 回退：16×32 点阵查表直写。 */
     build_row_lut(fg, bg);
 
+    /* 先把整行拼到局部缓冲，再用 rep movsq 搬到显存。
+     * QEMU 对 rep movsq 走块搬运快速路径，而针对显存的单条 16B
+     * store 每次都要走慢路径；终端每字符 32 行，用 rep 明显更快。 */
     const uint8_t (*glyph)[2] = font16x32[(uint8_t)c];
+    uint8_t rowbuf[FONT16_W * 4];
+
     for (int row = 0; row < FONT16_H; row++) {
-        volatile uint32_t *line = fb_ptr(px, (uint16_t)(py + row));
-        const uint32_t *left = g_row_lut[glyph[row][0]];
-        const uint32_t *right = g_row_lut[glyph[row][1]];
-        for (int i = 0; i < 8; i++) line[i] = left[i];
-        for (int i = 0; i < 8; i++) line[8 + i] = right[i];
+        _mm_storeu_si128((__m128i *)(void *)(rowbuf + 0),
+                         g_row_lut128[glyph[row][0]][0]);
+        _mm_storeu_si128((__m128i *)(void *)(rowbuf + 16),
+                         g_row_lut128[glyph[row][0]][1]);
+        _mm_storeu_si128((__m128i *)(void *)(rowbuf + 32),
+                         g_row_lut128[glyph[row][1]][0]);
+        _mm_storeu_si128((__m128i *)(void *)(rowbuf + 48),
+                         g_row_lut128[glyph[row][1]][1]);
+
+        uint8_t *d = (uint8_t *)(void *)fb_ptr(px, (uint16_t)(py + row));
+        const uint8_t *s = rowbuf;
+        uint64_t qwords = (FONT16_W * 4u) / 8u;
+        __asm__ volatile ("cld\n\trep movsq"
+                          : "+D"(d), "+S"(s), "+c"(qwords)
+                          :
+                          : "memory");
     }
 }
 
@@ -892,7 +1033,7 @@ void vbe_fb_draw_cjk(uint16_t cx, uint16_t cy, uint32_t cp, uint32_t fg, uint32_
     if (py + FONT_CJK_H > vbe_current.height) return;
 
     /* 与 ASCII 直写一致：优先平滑字形，缺字再回退 32×32 点阵。 */
-    if (cp != 0 && slyertype_available() &&
+    if (cp != 0 && g_smooth_text && slyertype_available() &&
         slyertype_draw_cell_fb((int)px, (int)py, FONT_CJK_W, FONT_CJK_H,
                                cp, fg, bg)) {
         return;
@@ -952,7 +1093,8 @@ void vbe_draw_cjk_transparent(uint16_t x, uint16_t y, uint32_t cp, uint32_t fg) 
     if ((uint32_t)x + FONT_CJK_W > vbe_current.width) return;
     if ((uint32_t)y + FONT_CJK_H > vbe_current.height) return;
 
-    if (slyertype_draw_cell_buf(x, y, FONT_CJK_W, FONT_CJK_H, cp, fg)) {
+    if (g_smooth_text &&
+        slyertype_draw_cell_buf(x, y, FONT_CJK_W, FONT_CJK_H, cp, fg)) {
         return;
     }
 
@@ -996,20 +1138,18 @@ void vbe_fb_scroll_up(uint16_t pixel_rows, uint32_t fill_color) {
     }
     uint32_t stride = vbe_current.pitch / 4;
     uint32_t width = vbe_current.width;
+    uint32_t height = vbe_current.height;
     volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)vbe_current.framebuffer;
+    uint32_t rows = height - pixel_rows;
 
-    for (uint32_t y = 0; y < (uint32_t)(vbe_current.height - pixel_rows); y++) {
-        volatile uint32_t *dst = fb + y * stride;
-        volatile uint32_t *src = fb + (y + pixel_rows) * stride;
-        for (uint32_t x = 0; x < width; x++) {
-            dst[x] = src[x];
-        }
+    /* 滚动是每行一次整行搬运：rep movsq 把 1600×1200 的整屏滚动
+     * 从数百万条逐像素 load/store 降到一次线性拷贝。 */
+    for (uint32_t y = 0; y < rows; y++) {
+        fast_copy_dwords(fb + y * stride,
+                         (const uint32_t *)(uintptr_t)(fb + (y + pixel_rows) * stride),
+                         width);
     }
-    for (uint32_t y = (uint32_t)(vbe_current.height - pixel_rows);
-         y < vbe_current.height; y++) {
-        volatile uint32_t *dst = fb + y * stride;
-        for (uint32_t x = 0; x < width; x++) {
-            dst[x] = fill_color;
-        }
+    for (uint32_t y = rows; y < height; y++) {
+        fast_fill_dwords((uint32_t *)(uintptr_t)(fb + y * stride), width, fill_color);
     }
 }

@@ -125,28 +125,70 @@ try {
 Update-HostStorageCache -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 800
 
+# Clear-Disk 之后 Windows 可能仍持有残留的卷/挂载点。只要还有
+# 分区对象，独占打开物理盘后的第一次 Write 就会返回 ERROR_ACCESS_DENIED。
+# 这里显式删除挂载点与残余分区，并反复确认直到盘上没有分区。
+for ($round = 0; $round -lt 5; $round++) {
+    $parts = @(Get-Partition -DiskNumber $diskNumber -ErrorAction SilentlyContinue)
+    if ($parts.Count -eq 0) { break }
+
+    foreach ($p in $parts) {
+        if ($p.DriveLetter) {
+            & mountvol ("{0}:" -f $p.DriveLetter) /P 2>$null | Out-Null
+        }
+        try {
+            Remove-Partition -DiskNumber $diskNumber `
+                -PartitionNumber $p.PartitionNumber -Confirm:$false -ErrorAction Stop
+        } catch {
+            Write-Host ("  删除残余分区失败（继续）：{0}" -f $_.Exception.Message) -ForegroundColor Yellow
+        }
+    }
+
+    Update-HostStorageCache -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
+}
+
 $src = $null
 $dst = $null
-try {
-    $src = [System.IO.File]::OpenRead($imageItem.FullName)
-    # 物理磁盘必须以 FileShare.None 独占打开；File.OpenWrite 默认是
-    # FileShare.Read，会被 Windows 拒绝为 ERROR_INVALID_PARAMETER。
-    $dst = New-Object System.IO.FileStream(
-        ("\\.\PhysicalDrive{0}" -f $diskNumber),
-        [System.IO.FileMode]::Open,
-        [System.IO.FileAccess]::Write,
-        [System.IO.FileShare]::None)
+$written = 0
+$attempt = 0
 
-    $buffer = New-Object byte[] (1024 * 1024)
-    $written = 0
-    while (($read = $src.Read($buffer, 0, $buffer.Length)) -gt 0) {
-        $dst.Write($buffer, 0, $read)
-        $written += $read
-        $percent = [int](($written * 100) / $imageBytes)
-        Write-Progress -Activity '写入 SaylterOS 镜像' -Status ("{0} / {1} 字节" -f $written, $imageBytes) -PercentComplete $percent
+try {
+    while ($attempt -lt 3) {
+        $attempt++
+        $written = 0
+        try {
+            $src = [System.IO.File]::OpenRead($imageItem.FullName)
+            # 物理磁盘必须以 FileShare.None 独占打开；File.OpenWrite 默认是
+            # FileShare.Read，会被 Windows 拒绝为 ERROR_INVALID_PARAMETER。
+            $dst = New-Object System.IO.FileStream(
+                ("\\.\PhysicalDrive{0}" -f $diskNumber),
+                [System.IO.FileMode]::Open,
+                [System.IO.FileAccess]::Write,
+                [System.IO.FileShare]::None)
+
+            $buffer = New-Object byte[] (1024 * 1024)
+            while (($read = $src.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $dst.Write($buffer, 0, $read)
+                $written += $read
+                $percent = [int](($written * 100) / $imageBytes)
+                Write-Progress -Activity '写入 SaylterOS 镜像' -Status ("{0} / {1} 字节" -f $written, $imageBytes) -PercentComplete $percent
+            }
+            $dst.Flush()
+            Write-Progress -Activity '写入 SaylterOS 镜像' -Completed
+            break
+        } catch {
+            Write-Progress -Activity '写入 SaylterOS 镜像' -Completed
+            if ($dst) { $dst.Dispose(); $dst = $null }
+            if ($src) { $src.Dispose(); $src = $null }
+            if ($attempt -ge 3) { throw }
+
+            Write-Host ("  写入失败（第 {0} 次）：{1}" -f $attempt, $_.Exception.Message) -ForegroundColor Yellow
+            Write-Host '  2 秒后重新打开物理盘重试...' -ForegroundColor Yellow
+            Start-Sleep -Seconds 2
+            Update-HostStorageCache -ErrorAction SilentlyContinue
+        }
     }
-    $dst.Flush()
-    Write-Progress -Activity '写入 SaylterOS 镜像' -Completed
 
     if ($written -ne $imageBytes) {
         throw ("写入长度不一致：{0} != {1}" -f $written, $imageBytes)

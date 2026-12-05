@@ -20,6 +20,9 @@ void tty_repaint(void);
 void tty_putchar(char c);
 void tty_write(const char *s, int len);
 void tty_set_color(uint8_t color);
+/* 启动阶段静音屏幕输出：串口日志照常，屏幕不被文字覆盖。 */
+void tty_set_screen_output(int on);
+int  tty_screen_output(void);
 void tty_set_cursor(uint16_t x, uint16_t y);
 void tty_set_cursor_shape(uint8_t start_scanline, uint8_t end_scanline);
 uint16_t tty_get_cursor_x(void);
@@ -40,6 +43,11 @@ void printk(const char *fmt, ...);
 /* 输出重定向：fn 非 NULL 时 printk 的字符全部交给它，不写屏幕/串口。
  * GUI 内嵌终端用它在窗口里显示 shell 命令输出。传 NULL 恢复默认。 */
 void tty_set_output_hook(void (*fn)(const char *s, int len));
+
+/* 串口镜像开关：关闭后 printk 只写屏幕，不再逐字符等待 COM1。
+ * 交互使用时能显著降低打字/整屏输出的延迟。 */
+void tty_set_serial_mirror(int on);
+int  tty_serial_mirror(void);
 
 /* ---- 直接单元格绘制（编辑器 / 蓝屏 / shell 行编辑使用） ---- */
 
@@ -67,5 +75,13 @@ void tty_tick(void);
  * 图形终端用 PIT 计数器计时，约 0.5s 切换一次"擦除/重绘"；
  * 文本终端由 VGA 硬件光标负责，本函数直接返回。 */
 void tty_tick(void);
+
+/* ---- TTY 鼠标 ----
+ * 图形终端下可选的 PS/2 指针：启用后屏幕上出现箭头光标，滚轮向上
+ * 翻阅回滚历史（最多 256 行），向下回到实时画面。文本模式不支持。
+ * tty_mouse_set_enabled(1) 返回 0 表示当前后端不支持或没有鼠标。 */
+int tty_mouse_supported(void);
+int tty_mouse_enabled(void);
+int tty_mouse_set_enabled(int on);
 
 #endif

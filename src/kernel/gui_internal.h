@@ -54,6 +54,24 @@
  * ============================================================ */
 
 #define GUI_TASKBAR_W 88
+#define GUI_TASKBAR_H 56
+
+/* 任务栏位置（Windows 11 默认底部） */
+enum {
+    GUI_TB_BOTTOM = 0,
+    GUI_TB_TOP = 1,
+    GUI_TB_LEFT = 2
+};
+
+int  gui_tb_pos(void);
+void gui_taskbar_set_pos(int pos);
+int  gui_work_left(void);
+int  gui_work_top(void);
+int  gui_work_right(void);
+int  gui_work_bottom(void);
+int  gui_in_taskbar(int x, int y);
+int  gui_taskbar_bar_y(void);
+
 #define GUI_WIN_MAX   10
 #define GUI_APP_COUNT 8
 #define GUI_FM_MAX    128
@@ -341,6 +359,17 @@ void gui_ime_layout(void);
 void gui_ime_render(void);
 ui_rect gui_ime_rect(void);
 
+/* 内核电源菜单（Alt+F4）：覆盖层，不属于任何窗口。
+ * 与任务栏的 gui_power_menu_*（电源键菜单）刻意分开实现。 */
+void gui_kpower_menu_render(void);
+void gui_kpower_menu_open(void);
+int  gui_kpower_menu_active(void);
+int  gui_kpower_menu_click(int x, int y);
+int  gui_kpower_menu_key(char key);
+
+/* GUI 终端交互命令的模态输入框（passwd/su/rm 确认/ask） */
+void gui_modal_render(void);
+
 void gui_ring(int cx, int cy, int radius, int thickness, uint32_t color);
 void gui_avatar(int cx, int cy, int radius, const char *name, uint32_t c1, uint32_t c2);
 void gui_button(ui_rect r, const char *label, int hover, int primary);
@@ -400,6 +429,7 @@ void dirty_all(void);
 void dirty_add(int x, int y, int w, int h);
 void dirty_add_rect(const ui_rect *r);
 void dirty_add_padded(const ui_rect *r, int pad);
+void dirty_add_rect_sub(const ui_rect *oldr, const ui_rect *keep);
 void dirty_compact(void);
 void dirty_hover_scan(int old_x, int old_y, int x, int y);
 void dirty_window(int id);
@@ -414,6 +444,10 @@ void dirty_key_surface(void);
 void dirty_blink_surface(void);
 
 void gui_present_all(void);
+void gui_bench_win_redraw(int n);
+void gui_bench_drag(int n);
+void gui_drag_apply(int id, int nx, int ny);
+void gui_present_extra_add(int x, int y, int w, int h);
 void gui_present_cursor(void);
 void gui_present_dirty(void);
 
@@ -477,7 +511,6 @@ void gui_search_panel_render(void);
 void gui_user_menu_render(void);
 void gui_power_menu_render(void);
 void gui_net_menu_render(void);
-void gui_clock_badge(void);
 
 void gui_taskbar_click(int x, int y);
 void gui_user_menu_click(int x, int y);

@@ -1,4 +1,4 @@
-/* ============================================================
+﻿/* ============================================================
  * gui.c - SaylterOS 图形会话
  * ------------------------------------------------------------
  * 启动模式由 etc\system.cfg 的 boot.mode 决定：
@@ -36,6 +36,7 @@
 #include "task.h"
 #include "smp.h"
 #include "vm.h"
+#include "process.h"
 #include "ata.h"
 #include "ime.h"
 #include "unicode.h"
@@ -45,7 +46,11 @@
 #include "image.h"
 #include "audio.h"
 #include "blk.h"
+#include "install_core.h"
+#include "tls.h"
+#include "js.h"
 #include "gui_internal.h"
+#include "saylter_version.h"
 
 /* 界面文案统一走语言包：LTR("Files") 在当前语言为中文时返回"文件"，
  * 未收录的条目自动回退英文，新增语言不需要改任何调用点。 */
@@ -57,6 +62,11 @@ extern void kserial_puts(const char *s);
 extern void kserial_dec32(uint32_t v);
 
 static uint32_t g_perf_stage_us;
+
+/* 1 = 由 boot.mode=gui 直接启动，使用 Windows 风格开机画面 */
+static int g_boot_start = 0;
+static int g_boot_frame = 0;
+static void gui_boot_stage(int frames);
 
 /* 打一个启动阶段点：输出距上一点的耗时与启动后的绝对毫秒数。 */
 static void perf_boot_stage(const char *name) {
@@ -272,7 +282,7 @@ static void gui_login_render(const struct GuiLoginState *st) {
         gui_button(sw, "SWITCH USER", sw_hover, 0);
     }
 
-    gui_text_center("SaylterOS v0.3 Beta2", gW / 2, gH - 44, C_DIM);
+    gui_text_center("SaylterOS v" SAYLTER_VERSION, gW / 2, gH - 44, C_DIM);
 }
 
 static void login_try(struct GuiLoginState *st, int *logged_in) {
@@ -302,6 +312,9 @@ static int gui_login_screen(void) {
     gui_load_users();
     perf_boot_stage("users");
 
+    /* 开机画面一直转圈到登录页真正绘制出来。 */
+    gui_boot_stage(3);
+
     st.sel = 0;
     st.pw_len = 0;
     st.password[0] = '\0';
@@ -316,6 +329,9 @@ static int gui_login_screen(void) {
     gui_cursor_draw(g_mx, g_my);
     ui_swap();
     perf_boot_stage("login_swap");
+
+    /* 登录页已经上屏，之后的登录/注销不再显示开机画面。 */
+    g_boot_start = 0;
 
     while (!logged_in) {
         int need_full = 0;
@@ -497,6 +513,141 @@ static void gui_startup_screen(void) {
     gui_delay_ms(180);
     gui_startup_stage("Starting desktop", 100);
     gui_delay_ms(260);
+}
+
+/* ============================================================
+ * 开机启动画面（boot.mode=gui 专用）
+ * ------------------------------------------------------------
+ * 模仿 Windows 的开机体验：纯黑背景、居中的几何 Logo、
+ * 下方一圈旋转的圆点。只有从 system.cfg / bootmode 进入 GUI
+ * 时才使用；在 TTY 里输入 gui 仍走原来的进度条版本。
+ * ============================================================ */
+
+
+
+void gui_set_boot_start(int from_boot) {
+    g_boot_start = from_boot ? 1 : 0;
+    g_boot_frame = 0;
+}
+
+static int boot_isqrt(int v) {
+    int r = 0;
+    while ((r + 1) * (r + 1) <= v) r++;
+    return r;
+}
+
+static void boot_fill_circle(int cx, int cy, int r, uint32_t color) {
+    for (int dy = -r; dy <= r; dy++) {
+        int half = boot_isqrt(r * r - dy * dy);
+        if (half <= 0) continue;
+        vbe_fill_rect((uint16_t)(cx - half), (uint16_t)(cy + dy),
+                      (uint16_t)(half * 2), 1, color);
+    }
+}
+
+static void boot_ring(int cx, int cy, int r, int thick, uint32_t color) {
+    if (thick <= 0) return;
+    int inner_r = r - thick;
+
+    for (int dy = -r; dy <= r; dy++) {
+        int outer = boot_isqrt(r * r - dy * dy);
+        if (outer <= 0) continue;
+
+        if (inner_r > 0 && dy > -inner_r && dy < inner_r) {
+            int inner = boot_isqrt(inner_r * inner_r - dy * dy);
+            if (outer - inner > 0) {
+                vbe_fill_rect((uint16_t)(cx - outer), (uint16_t)(cy + dy),
+                              (uint16_t)(outer - inner), 1, color);
+                vbe_fill_rect((uint16_t)(cx + inner), (uint16_t)(cy + dy),
+                              (uint16_t)(outer - inner), 1, color);
+            }
+        } else {
+            vbe_fill_rect((uint16_t)(cx - outer), (uint16_t)(cy + dy),
+                          (uint16_t)(outer * 2), 1, color);
+        }
+    }
+}
+
+static void boot_thick_line(int x0, int y0, int x1, int y1, uint32_t color) {
+    for (int dx = -1; dx <= 1; dx++) {
+        for (int dy = -1; dy <= 1; dy++) {
+            ui_line(x0 + dx, y0 + dy, x1 + dx, y1 + dy, color);
+        }
+    }
+}
+
+/* 开机画面的真实 Logo 句柄。状态位保证只解码一次。
+ * 解码在绘制第一帧之前完成：宁可多等一次 1536×1536 的 PNG 解码
+ * （QEMU TCG 约 2 秒），也不要先闪几帧几何占位图。 */
+static int g_boot_logo = IMAGE_NONE;
+static int g_boot_logo_state = 0;
+
+static void boot_logo_preload(void) {
+    if (g_boot_logo_state) return;
+    g_boot_logo_state = 1;
+    g_boot_logo = image_load("system\\logo.png");
+}
+
+static void gui_boot_splash_draw(void) {
+    vbe_fill_rect(0, 0, (uint16_t)gW, (uint16_t)gH, 0x000000);
+
+    /* 第一帧：先让黑底上屏，再做 PNG 解码（TCG 下约 2 秒）。
+     * 否则这两秒里屏幕会停在上一帧残留内容上。 */
+    if (!g_boot_logo_state) {
+        ui_swap();
+    }
+
+    boot_logo_preload();
+
+    int cx = gW / 2;
+    int cy = gH / 2 - 40;
+
+    if (g_boot_logo != IMAGE_NONE) {
+        /* 按 280×280 居中绘制，透明像素按 alpha 合成到黑底上 */
+        int size = 280;
+        image_draw_scaled(g_boot_logo, cx - size / 2, cy - size / 2, size, size);
+    } else {
+        /* 几何占位：外环 + 内环 + 菱形 + 中心点 */
+        boot_ring(cx, cy, 76, 6, 0xEDF2F8);
+        boot_ring(cx, cy, 58, 2, 0x5B6B80);
+
+        boot_thick_line(cx, cy - 34, cx + 34, cy, C_ACCENT);
+        boot_thick_line(cx + 34, cy, cx, cy + 34, C_ACCENT);
+        boot_thick_line(cx, cy + 34, cx - 34, cy, C_ACCENT);
+        boot_thick_line(cx - 34, cy, cx, cy - 34, C_ACCENT);
+        boot_fill_circle(cx, cy, 8, C_ACCENT2);
+    }
+
+    /* Windows 风格转圈：8 个点，尾部渐隐 */
+    static const int dx[8] = { 100, 71, 0, -71, -100, -71, 0, 71 };
+    static const int dy[8] = { 0, 71, 100, 71, 0, -71, -100, -71 };
+
+    int scx = cx;
+    int scy = cy + 232;
+
+    for (int i = 7; i >= 0; i--) {
+        int phase = (g_boot_frame - i) & 7;
+        if (phase < 0) phase += 8;
+        int level = 245 - phase * 26;
+        if (level < 40) level = 40;
+        uint32_t color = ((uint32_t)level << 16) |
+                         ((uint32_t)level << 8) | (uint32_t)level;
+        int px = scx + dx[i] * 46 / 100;
+        int py = scy + dy[i] * 46 / 100;
+        boot_fill_circle(px, py, 5, color);
+    }
+
+    ui_swap();
+}
+
+static void gui_boot_stage(int frames) {
+    if (!g_boot_start) return;
+    if (frames <= 0) frames = 1;
+    for (int i = 0; i < frames; i++) {
+        gui_boot_splash_draw();
+        g_boot_frame++;
+        gui_delay_ms(70);
+    }
 }
 
 /* ============================================================
@@ -2008,6 +2159,18 @@ static void gui_settings_render(const ui_theme *t, ui_rect c) {
     gui_button(m_plus, "+", g_point_in(&m_plus, g_mx, g_my), 0);
     ui_text_transparent(c.x + 518, c.y + 362, minute_text, C_TEXT);
 
+    /* 任务栏位置（Windows 11 默认底部） */
+    ui_text_transparent(c.x + 24, c.y + 360, "TASKBAR POSITION", C_DIM);
+    ui_rect tbb = { c.x + 24,  c.y + 386, 90, 32 };
+    ui_rect tbt = { c.x + 120, c.y + 386, 90, 32 };
+    ui_rect tbl = { c.x + 216, c.y + 386, 90, 32 };
+    gui_button(tbb, "Bottom", g_point_in(&tbb, g_mx, g_my),
+               gui_tb_pos() == GUI_TB_BOTTOM);
+    gui_button(tbt, "Top", g_point_in(&tbt, g_mx, g_my),
+               gui_tb_pos() == GUI_TB_TOP);
+    gui_button(tbl, "Left", g_point_in(&tbl, g_mx, g_my),
+               gui_tb_pos() == GUI_TB_LEFT);
+
     ui_hline(c.x + 24, c.y + 420, c.w - 48, C_BORDER);
 
     ui_text_transparent(c.x + 24, c.y + 434, LTR("Config: etc\\system.cfg"), C_DIM);
@@ -2056,6 +2219,27 @@ static void gui_settings_click(ui_rect c, int x, int y) {
     ui_rect h_plus  = { c.x + 458, c.y + 308, 48, 40 };
     ui_rect m_minus = { c.x + 402, c.y + 358, 48, 40 };
     ui_rect m_plus  = { c.x + 458, c.y + 358, 48, 40 };
+
+    ui_rect tbb = { c.x + 24,  c.y + 386, 90, 32 };
+    ui_rect tbt = { c.x + 120, c.y + 386, 90, 32 };
+    ui_rect tbl = { c.x + 216, c.y + 386, 90, 32 };
+
+    if (g_point_in(&tbb, x, y)) {
+        gui_taskbar_set_pos(GUI_TB_BOTTOM);
+        g_copy(g_set_msg, "Taskbar moved to bottom.", 60);
+        g_set_msg_until = net_now_ms() + 3200;
+        return;
+    } else if (g_point_in(&tbt, x, y)) {
+        gui_taskbar_set_pos(GUI_TB_TOP);
+        g_copy(g_set_msg, "Taskbar moved to top.", 60);
+        g_set_msg_until = net_now_ms() + 3200;
+        return;
+    } else if (g_point_in(&tbl, x, y)) {
+        gui_taskbar_set_pos(GUI_TB_LEFT);
+        g_copy(g_set_msg, "Taskbar moved to left.", 60);
+        g_set_msg_until = net_now_ms() + 3200;
+        return;
+    }
 
     if (g_point_in(&lang_en, x, y) && lang_current() != LANG_EN) {
         lang_set(LANG_EN);
@@ -2952,7 +3136,7 @@ static void gui_tm_render_devices(ui_rect p) {
     ui_rect c6 = { rx, p.y + (card_h + gap) * 2, col_w, card_h };
     ui_round_panel(c6, 14, C_BORDER, C_PANEL);
     ui_text_transparent(c6.x + 18, c6.y + 10, "SYSTEM", C_DIM);
-    ui_text_transparent(c6.x + 18, c6.y + 44, "SaylterOS v0.3 Beta2  x86_64 long mode", C_TEXT);
+    ui_text_transparent(c6.x + 18, c6.y + 44, "SaylterOS v" SAYLTER_VERSION "  x86_64 long mode", C_TEXT);
 
     g_copy(buf, "SMP ", sizeof(buf));
     bp = 4;
@@ -4159,12 +4343,159 @@ static void te_key(char key) {
     }
 }
 
+/* ============================================================
+ * GUI 模态输入
+ * ------------------------------------------------------------
+ * GUI 终端里没有 TTY 键盘：passwd / su / rm 确认 / ask 如果继续走
+ * kb_read_char 会永久阻塞整个图形循环，用户只能"回到终端"再执行。
+ * 这里提供键盘驱动的模态框；回调只在执行 GUI 终端命令期间注册。
+ * ============================================================ */
+static int  g_modal_kind;          /* 0=无 1=文本 2=密码 3=确认 */
+static char g_modal_title[96];
+static char g_modal_buf[80];
+static int  g_modal_len;
+static int  g_modal_mask;
+static int  g_modal_result;
+
+void gui_modal_render(void) {
+    if (!g_modal_kind) return;
+
+    int cw = 560;
+    int ch = 200;
+    ui_rect c = { (gW - cw) / 2, (gH - ch) / 2, cw, ch };
+    ui_shadow(c, 20, 12);
+    ui_round_panel(c, 16, C_BORDER, C_PANEL);
+    gui_text_center(g_modal_title, c.x + c.w / 2, c.y + 26, C_TEXT);
+
+    ui_rect box = { c.x + 28, c.y + 74, c.w - 56, 54 };
+    ui_round_panel(box, 10, C_ACCENT, C_PANEL2);
+
+    if (g_modal_kind == 3 || g_modal_kind == 4) {
+        gui_text_center(g_modal_kind == 4
+                            ? "Enter / Y = restart     Esc / N = close"
+                            : "Enter / Y = yes     Esc / N = no",
+                        c.x + c.w / 2, box.y + 12, C_TEXT);
+        gui_text_center(g_modal_kind == 4
+                            ? "The rest of the system keeps running"
+                            : "This action cannot be undone",
+                        c.x + c.w / 2, c.y + 146, C_DIM);
+        return;
+    }
+
+    char shown[sizeof(g_modal_buf)];
+    int n = g_modal_len;
+    for (int i = 0; i < n; i++) shown[i] = g_modal_mask ? '*' : g_modal_buf[i];
+    shown[n] = '\0';
+    ui_text_transparent(box.x + 12, box.y + 10, shown, C_TEXT);
+    vbe_fill_rect((uint16_t)(box.x + 12 + n * 16), (uint16_t)(box.y + 12),
+                  2, 30, C_ACCENT);
+    gui_text_center("Enter = confirm     Esc = cancel",
+                    c.x + c.w / 2, c.y + 146, C_DIM);
+}
+
+static int gui_modal_run(int kind, const char *title, int mask,
+                         char *out, int cap) {
+    g_modal_kind = kind;
+    g_copy(g_modal_title, (title && *title) ? title : "Input",
+           (int)sizeof(g_modal_title));
+    g_modal_len = 0;
+    g_modal_buf[0] = '\0';
+    g_modal_mask = mask;
+    g_modal_result = 0;
+    dirty_all();
+
+    /* 8042 只有一个字节的输出缓冲：整帧渲染期间键盘字节会被丢掉。
+     * 因此只在内容变化时重绘，其余时间紧循环读键。 */
+    int need_render = 1;
+    for (;;) {
+        if (need_render) {
+            gui_present_all();
+            need_render = 0;
+        }
+        char key = gui_kb_read();
+        if (key == 0) {
+            /* 8042 只有一个输出缓冲：鼠标包滞留会让键盘字节永远读不到。
+             * 主循环靠 gui_mouse_update 消费 AUX 字节，模态循环也必须做。 */
+            gui_mouse_update();
+            gui_delay_ms(4);
+            continue;
+        }
+        need_render = 1;
+        if (key == 27 || key == 3) {           /* Esc / Ctrl+C */
+            g_modal_result = 0;
+            break;
+        }
+        if (kind == 3 || kind == 4) {
+            if (key == 'y' || key == 'Y' || key == '\r' || key == '\n') {
+                g_modal_result = 1;
+                break;
+            }
+            if (key == 'n' || key == 'N') {
+                g_modal_result = 0;
+                break;
+            }
+            continue;
+        }
+        if (key == '\r' || key == '\n') {
+            g_modal_result = 1;
+            break;
+        }
+        if (key == '\b' || key == 127) {
+            if (g_modal_len > 0) g_modal_len--;
+            continue;
+        }
+        if ((unsigned char)key >= 32 && (unsigned char)key < 127 &&
+            g_modal_len < (int)sizeof(g_modal_buf) - 1) {
+            g_modal_buf[g_modal_len++] = key;
+        }
+    }
+
+    g_modal_buf[g_modal_len] = '\0';
+    g_modal_kind = 0;
+    if (out && cap > 0 && kind != 3) {
+        int n = g_modal_len < cap - 1 ? g_modal_len : cap - 1;
+        for (int i = 0; i < n; i++) out[i] = g_modal_buf[i];
+        out[n] = '\0';
+    }
+    dirty_all();
+    return g_modal_result;
+}
+
+static int gui_prompt_password_cb(const char *prompt, char *out, int cap) {
+    return gui_modal_run(2, (prompt && *prompt) ? prompt : "Password",
+                         1, out, cap);
+}
+
+static int gui_prompt_confirm_cb(const char *prompt) {
+    return gui_modal_run(3, (prompt && *prompt) ? prompt : "Are you sure?",
+                         0, 0, 0);
+}
+
+/* 进程崩溃弹窗：Enter/Y = 重启应用，Esc/N = 关闭窗口。
+ * 详细信息（RIP/CR2/向量）已经由 process.c 打到终端与串口。 */
+static int gui_process_crash_cb(const struct ProcessCrash *crash) {
+    char title[96];
+    int p = 0;
+    const char *pre = "App '";
+    while (*pre && p < (int)sizeof(title) - 1) title[p++] = *pre++;
+
+    const char *name = (crash && crash->name[0]) ? crash->name : "unknown";
+    for (int i = 0; name[i] && i < 24 && p < (int)sizeof(title) - 1; i++) {
+        title[p++] = name[i];
+    }
+    const char *post = "' crashed. Restart?";
+    while (*post && p < (int)sizeof(title) - 1) title[p++] = *post++;
+    title[p] = '\0';
+
+    return gui_modal_run(4, title, 0, 0, 0);
+}
+
 /* GUI 终端里必须由图形层接管的命令：
- *   - reboot/poweroff 走桌面会话的统一退出路径（恢复 IRQ1、关鼠标上报）；
+ *   - reboot/poweroff/logout 走桌面会话的统一退出路径；
  *   - gui 会递归进入图形会话，必须拦；
  *   - clear/exit 直接操作终端自身。
- * 其余命令全部交给 shell；shell 的非交互模式已经处理了
- * nano（转 GUI 编辑器）、rm（要求 -f）、logout/passwd/ask（拒绝执行）。 */
+ * 其余命令全部交给 shell；交互式命令通过上面的模态框取输入，
+ * 不再要求用户回到 TTY。 */
 static int term_blocked(const char *cmd) {
     return g_strcmp(cmd, "gui") == 0;
 }
@@ -4211,6 +4542,12 @@ static void term_execute(void) {
     }
     if (g_strcmp(word, "exit") == 0 || g_strcmp(word, "quit") == 0) {
         win_close(WIN_TERM);
+        return;
+    }
+    if (g_strcmp(word, "logout") == 0) {
+        term_print("Logging out...", 3);
+        term_newline();
+        g_pending_action = ACT_LOGOUT;
         return;
     }
     if (g_strcmp(word, "reboot") == 0) {
@@ -4298,7 +4635,14 @@ static void term_execute(void) {
 
     tty_set_output_hook(term_sink);
     shell_set_noninteractive(1);
+    /* 交互式命令（passwd/su/rm 确认/ask）改走 GUI 模态框 */
+    auth_set_password_prompt(gui_prompt_password_cb);
+    shell_set_confirm_prompt(gui_prompt_confirm_cb);
+    process_set_crash_handler(gui_process_crash_cb);
     shell_exec_line(line);
+    process_set_crash_handler(0);
+    shell_set_confirm_prompt(0);
+    auth_set_password_prompt(0);
     shell_set_noninteractive(0);
     tty_set_output_hook(0);
 
@@ -4310,11 +4654,11 @@ void gui_term_reset(void) {
     if (g_term_ready) return;
 
     term_clear();
-    term_print("SaylterOS v0.3 Beta2 - GUI terminal", 4);
+    term_print("SaylterOS v" SAYLTER_VERSION " - GUI terminal", 4);
     term_newline();
     term_print("Same shell as the TTY session. Type help for commands.", 3);
     term_newline();
-    term_print("nano opens the GUI editor. rm needs -f here.", 3);
+    term_print("nano opens the GUI editor. rm/passwd use dialogs.", 3);
     term_newline();
     term_print("reboot / poweroff / exit work in this window.", 3);
     term_newline();
@@ -4581,9 +4925,10 @@ static void gui_term_key(char key) {
 /* ============================================================
  * 浏览器应用
  * ------------------------------------------------------------
- * 约束（与网络栈一致）：只支持 http://，没有 TLS；只渲染 HTML+CSS，
- * 不执行 JavaScript；页面用浅色画布渲染，白底深字最接近真实网页。
- * 加载是同步的：点击 Go 之后 GUI 会等待 TCP 收完，期间画面不动。
+ * 支持 http:// 与 https://（TLS 1.3 / 1.2 / 1.1），带证书查看与
+ * 不安全连接警告。HTML+CSS 由 html.c 排版，JavaScript 由 js.c
+ * 执行；页面用浅色画布渲染，白底深字最接近真实网页。
+ * 加载是同步的：点击 Go 之后 GUI 会等待网络收完，期间画面不动。
  * ============================================================ */
 
 #define GUI_BR_MAX   131072
@@ -4611,12 +4956,33 @@ static int  g_br_hist_pos = 0;
 
 static int  g_br_ready = 0;
 
+/* HTTPS 状态 */
+static int  g_br_is_tls = 0;
+static int  g_br_insecure = 0;       /* 用户选择“仍然继续” */
+static int  g_br_warn = 0;           /* 显示证书警告页 */
+static char g_br_warn_text[160];
+static struct TlsInfo g_br_tls;
+static int  g_br_tls_valid = 0;
+static int  g_br_cert_open = 0;
+
+/* JavaScript：每页一个运行时 + DOM */
+static struct JsRuntime *g_br_js = 0;
+static struct JsDom *g_br_dom = 0;
+static char g_br_render[GUI_BR_MAX];
+static int  g_br_render_len = 0;
+static int  g_br_js_dirty = 0;
+static uint32_t g_br_tick_ms = 0;
+
 static ui_rect br_back_rect(ui_rect c) {
-    return (ui_rect){ c.x, c.y, 96, 44 };
+    return (ui_rect){ c.x, c.y, 88, 44 };
+}
+
+static ui_rect br_badge_rect(ui_rect c) {
+    return (ui_rect){ c.x + 94, c.y, 92, 44 };
 }
 
 static ui_rect br_addr_rect(ui_rect c) {
-    return (ui_rect){ c.x + 104, c.y, c.w - 104 - 100, 44 };
+    return (ui_rect){ c.x + 192, c.y, c.w - 192 - 100, 44 };
 }
 
 static ui_rect br_go_rect(ui_rect c) {
@@ -4644,27 +5010,84 @@ static void br_hist_add(const char *url) {
     g_br_hist_pos = g_br_hist_count;
 }
 
-/* 补全协议前缀：用户只输 "example.com" 也当成 http://example.com */
+static int br_has_prefix(const char *s, const char *p) {
+    int i = 0;
+    while (p[i]) {
+        if (s[i] != p[i]) return 0;
+        i++;
+    }
+    return 1;
+}
+
+/* 补全协议前缀：
+ *   - 已经写明 http:// 或 https:// 的原样使用；
+ *   - 纯 IP（首字符是数字）走 http://，方便连本地服务；
+ *   - 其余主机名默认 https://。 */
 static void br_normalize(const char *in, char *out, int cap) {
     if (!in || !in[0]) {
         out[0] = '\0';
         return;
     }
 
-    if (in[0] == 'h' && in[1] == 't' && in[2] == 't' && in[3] == 'p' &&
-        in[4] == ':' && in[5] == '/' && in[6] == '/') {
+    if (br_has_prefix(in, "http://") || br_has_prefix(in, "https://")) {
         g_copy(out, in, cap);
         return;
     }
 
+    const char *prefix = (in[0] >= '0' && in[0] <= '9') ? "http://" : "https://";
     int p = 0;
-    const char *prefix = "http://";
     for (int i = 0; prefix[i] && p < cap - 1; i++) out[p++] = prefix[i];
     for (int i = 0; in[i] && p < cap - 1; i++) out[p++] = in[i];
     out[p] = '\0';
 }
 
-static void br_load(const char *url, int add_history) {
+static void br_capture_tls(void) {
+    const struct TlsInfo *ti = tls_info();
+    if (ti && ti->version != 0) {
+        g_br_tls = *ti;
+        g_br_tls_valid = 1;
+    } else {
+        g_br_tls_valid = 0;
+    }
+}
+
+static void br_free_page(void) {
+    if (g_br_dom) {
+        js_dom_free(g_br_dom);
+        g_br_dom = 0;
+    }
+    if (g_br_js) {
+        js_destroy(g_br_js);
+        g_br_js = 0;
+    }
+    g_br_render_len = 0;
+    g_br_js_dirty = 0;
+}
+
+static int br_refresh_html(void) {
+    if (!g_br_js || !g_br_dom) return 0;
+    int n = js_dom_render_html(g_br_js, g_br_dom, g_br_render, GUI_BR_MAX);
+    g_br_render_len = n > 0 ? n : 0;
+    g_br_js_dirty = 0;
+    return n;
+}
+
+static void br_build_page(const char *html, int len, const char *url) {
+    br_free_page();
+
+    g_br_js = js_create();
+    if (!g_br_js) return;
+
+    g_br_dom = js_dom_parse(html, len);
+    if (!g_br_dom) return;
+
+    js_bind_dom(g_br_js, g_br_dom, url);
+    js_run_scripts(g_br_js, g_br_dom);
+    br_refresh_html();
+    g_br_tick_ms = net_now_ms();
+}
+
+static void br_load_ex(const char *url, int add_history, int insecure) {
     char full[GUI_BR_URL];
     br_normalize(url, full, (int)sizeof(full));
     if (!full[0]) return;
@@ -4675,23 +5098,51 @@ static void br_load(const char *url, int add_history) {
     g_br_addr_focus = 0;
     g_br_scroll = 0;
     g_br_content_h = 0;
+    g_br_warn = 0;
+    g_br_cert_open = 0;
+    g_br_insecure = insecure;
+
+    g_br_is_tls = br_has_prefix(full, "https://");
 
     if (add_history) br_hist_add(full);
 
     br_set_msg("Loading...");
     g_br_status = 0;
+    br_free_page();
+    g_br_len = 0;
 
     char ctype[64];
     int code = 0;
-    int n = net_http_get(full, g_br_src, GUI_BR_MAX, &code, ctype,
-                         (int)sizeof(ctype));
+    int n = net_http_get_ex(full, g_br_src, GUI_BR_MAX, &code, ctype,
+                            (int)sizeof(ctype), insecure);
     g_br_code = code;
+
+    if (g_br_is_tls) br_capture_tls();
+    else g_br_tls_valid = 0;
+
+    if (n == NET_HTTP_ERR_TLS_VERIFY) {
+        g_br_len = 0;
+        g_br_status = 2;
+        g_br_warn = 1;
+        const char *reason = g_br_tls_valid && g_br_tls.verify_error[0]
+                                 ? g_br_tls.verify_error
+                                 : tls_error_text();
+        br_set_msg("Certificate verification failed");
+        g_copy(g_br_warn_text, reason, (int)sizeof(g_br_warn_text));
+        return;
+    }
 
     if (n <= 0) {
         g_br_len = 0;
         g_br_status = 2;
-        br_set_msg(n == -2 ? "Incomplete HTTP response"
-                           : "Cannot load page (network or DNS)");
+        if (n == NET_HTTP_ERR_HEADERS) {
+            br_set_msg("Incomplete HTTP response");
+        } else if (n == NET_HTTP_ERR_TLS) {
+            br_set_msg("TLS handshake failed");
+            g_copy(g_br_warn_text, tls_error_text(), (int)sizeof(g_br_warn_text));
+        } else {
+            br_set_msg("Cannot load page (network or DNS)");
+        }
         return;
     }
 
@@ -4699,34 +5150,235 @@ static void br_load(const char *url, int add_history) {
     g_br_len = n;
     g_br_status = 1;
 
+    br_build_page(g_br_src, n, full);
+
     if (code >= 300 && code < 400) {
         br_set_msg("Redirect (not followed)");
     } else if (code >= 400) {
         br_set_msg("HTTP error");
+    } else if (g_br_js && js_error_count(g_br_js) > 0) {
+        char msg[96];
+        int p = 0;
+        const char *pre = "JS: ";
+        for (int i = 0; pre[i] && p < (int)sizeof(msg) - 1; i++) msg[p++] = pre[i];
+        const char *err = js_last_error(g_br_js);
+        for (int i = 0; err[i] && p < (int)sizeof(msg) - 1; i++) msg[p++] = err[i];
+        msg[p] = '\0';
+        br_set_msg(msg);
+    } else if (g_br_is_tls) {
+        br_set_msg(g_br_tls_valid && g_br_tls.verified
+                       ? "Done (secure)"
+                       : "Done (certificate not verified)");
     } else {
-        br_set_msg("Done");
+        br_set_msg("Done (not secure: plain HTTP)");
     }
+}
+
+static void br_load(const char *url, int add_history) {
+    br_load_ex(url, add_history, 0);
 }
 
 void gui_browser_reset(void) {
     if (g_br_ready) return;
 
-    g_copy(g_br_input, "http://example.com/", GUI_BR_URL);
+    g_copy(g_br_input, "https://example.com/", GUI_BR_URL);
     g_br_input_len = g_strlen(g_br_input);
     g_br_addr_focus = 1;
     g_br_status = 0;
     g_br_code = 0;
-    br_set_msg("Enter an http:// address and press Enter");
+    g_br_is_tls = 0;
+    g_br_tls_valid = 0;
+    g_br_warn = 0;
+    g_br_cert_open = 0;
+    br_set_msg("Enter an address and press Enter");
 
     g_br_ready = 1;
+}
+
+static void br_fmt_fingerprint(const uint8_t fp[32], char *out, int cap) {
+    static const char hex[] = "0123456789ABCDEF";
+    int p = 0;
+    for (int i = 0; i < 32 && p + 3 < cap; i++) {
+        if (i > 0) out[p++] = ':';
+        out[p++] = hex[(fp[i] >> 4) & 15u];
+        out[p++] = hex[fp[i] & 15u];
+    }
+    out[p] = '\0';
+}
+
+static void br_kv(int x, int y, int w, const char *label, const char *value,
+                  uint32_t color) {
+    char line[320];
+    int p = 0;
+    for (int i = 0; label[i] && p < (int)sizeof(line) - 3; i++) line[p++] = label[i];
+    line[p++] = ':';
+    line[p++] = ' ';
+    for (int i = 0; value[i] && p < (int)sizeof(line) - 1; i++) line[p++] = value[i];
+    line[p] = '\0';
+    gui_text_n(x, y, line, w / 16, color);
+}
+
+static ui_rect br_cert_panel_rect(ui_rect view) {
+    ui_rect p = { view.x + 26, view.y + 16, view.w - 52, view.h - 32 };
+    if (p.w < 360) p = (ui_rect){ view.x + 8, view.y + 8, view.w - 16, view.h - 16 };
+    return p;
+}
+
+static ui_rect br_cert_close_rect(ui_rect view) {
+    ui_rect p = br_cert_panel_rect(view);
+    return (ui_rect){ p.x + p.w - 140, p.y + p.h - 54, 118, 38 };
+}
+
+static void br_badge_draw(ui_rect r) {
+    const char *label = "--";
+    uint32_t fill = 0xE7ECF3;
+    uint32_t fg = C_DIM;
+
+    if (g_br_url[0]) {
+        if (g_br_is_tls) {
+            if (g_br_tls_valid && g_br_tls.verified) {
+                label = "HTTPS";
+                fill = 0xE2F6E8;
+                fg = 0x1D7A3D;
+            } else if (g_br_tls_valid && g_br_insecure) {
+                label = "HTTPS*";
+                fill = 0xFFF3D6;
+                fg = 0x8A5B00;
+            } else {
+                label = "HTTPS?";
+                fill = 0xFFF3D6;
+                fg = 0x8A5B00;
+            }
+        } else {
+            label = "HTTP";
+            fill = 0xFDE7E7;
+            fg = 0xA33A3A;
+        }
+    }
+
+    ui_round_fill(r, 10, fill);
+    int tw = 0;
+    while (label[tw]) tw++;
+    int tx = r.x + (r.w - tw * 16) / 2;
+    if (tx < r.x + 4) tx = r.x + 4;
+    ui_text_transparent(tx, r.y + 6, label, fg);
+}
+
+static void br_cert_draw(ui_rect view) {
+    ui_rect p = br_cert_panel_rect(view);
+    vbe_push_clip(view.x, view.y, view.w, view.h);
+
+    ui_round_panel(p, 12, C_BORDER, 0xFFFFFF);
+    gui_text_n(p.x + 22, p.y + 12, "Certificate", (p.w - 44) / 16, C_TEXT);
+
+    char time_text[32];
+    char key_text[40];
+    char tls_text[160];
+    char fp_text[110];
+
+    if (g_br_tls.cert.key_type == X509_KEY_RSA) {
+        int p2 = 0;
+        const char *pre = "RSA ";
+        for (int i = 0; pre[i]; i++) key_text[p2++] = pre[i];
+        char num[12];
+        int n = 0;
+        int v = g_br_tls.cert.key_bits;
+        if (v == 0) num[n++] = '0';
+        while (v > 0) { num[n++] = (char)('0' + (v % 10)); v /= 10; }
+        while (n > 0) key_text[p2++] = num[--n];
+        const char *post = "-bit";
+        for (int i = 0; post[i]; i++) key_text[p2++] = post[i];
+        key_text[p2] = '\0';
+    } else if (g_br_tls.cert.key_type == X509_KEY_EC) {
+        int p2 = 0;
+        const char *pre = "EC P-";
+        for (int i = 0; pre[i]; i++) key_text[p2++] = pre[i];
+        char num[8];
+        int n = 0;
+        int v = g_br_tls.cert.key_bits;
+        if (v == 0) num[n++] = '0';
+        while (v > 0) { num[n++] = (char)('0' + (v % 10)); v /= 10; }
+        while (n > 0) key_text[p2++] = num[--n];
+        key_text[p2] = '\0';
+    } else {
+        g_copy(key_text, "unknown", (int)sizeof(key_text));
+    }
+
+    {
+        int q = 0;
+        const char *vn = g_br_tls.version_name ? g_br_tls.version_name : "TLS";
+        for (int i = 0; vn[i] && q < (int)sizeof(tls_text) - 2; i++) tls_text[q++] = vn[i];
+        tls_text[q++] = ' ';
+        tls_text[q++] = '/';
+        tls_text[q++] = ' ';
+        const char *cn = g_br_tls.cipher_name ? g_br_tls.cipher_name : "";
+        for (int i = 0; cn[i] && q < (int)sizeof(tls_text) - 1; i++) tls_text[q++] = cn[i];
+        tls_text[q] = '\0';
+    }
+
+    br_fmt_fingerprint(g_br_tls.cert.fingerprint, fp_text, (int)sizeof(fp_text));
+
+    int lx = p.x + 22;
+    int w = p.w - 44;
+    int y = p.y + 54;
+
+    br_kv(lx, y, w, "Subject", g_br_tls.cert.subject, C_TEXT); y += 34;
+    br_kv(lx, y, w, "Issuer", g_br_tls.cert.issuer, C_TEXT); y += 34;
+
+    x509_format_time(g_br_tls.cert.not_before, time_text, (int)sizeof(time_text));
+    br_kv(lx, y, w, "Valid from", time_text, C_TEXT); y += 34;
+
+    x509_format_time(g_br_tls.cert.not_after, time_text, (int)sizeof(time_text));
+    br_kv(lx, y, w, "Valid to", time_text, C_TEXT); y += 34;
+
+    br_kv(lx, y, w, "DNS names", g_br_tls.cert.san[0] ? g_br_tls.cert.san : "(none)",
+          C_TEXT); y += 34;
+    br_kv(lx, y, w, "Public key", key_text, C_TEXT); y += 34;
+    br_kv(lx, y, w, "Protocol", tls_text, C_TEXT); y += 34;
+
+    br_kv(lx, y, w, "Status",
+          g_br_tls.verified ? "Verified"
+                            : (g_br_insecure && g_br_tls_valid
+                                   ? "Not verified (user accepted)"
+                                   : "Not verified"),
+          g_br_tls.verified ? 0x1D7A3D : 0xA33A3A);
+    y += 34;
+
+    gui_text_n(lx, y, "SHA-256 fingerprint:", w / 16, C_DIM);
+    gui_text_wrap(lx, y + 30, w, fp_text, 0x51627A, 2);
+
+    ui_rect close = br_cert_close_rect(view);
+    gui_button(close, "Close", g_point_in(&close, g_mx, g_my), 1);
+
+    vbe_pop_clip();
+}
+
+static ui_rect br_warn_back_rect(ui_rect view) {
+    return (ui_rect){ view.x + 24, view.y + view.h - 76, 120, 42 };
+}
+
+static ui_rect br_warn_go_rect(ui_rect view) {
+    return (ui_rect){ view.x + 160, view.y + view.h - 76, 240, 42 };
 }
 
 static void gui_browser_render(const ui_theme *t, ui_rect c) {
     (void)t;
 
+    /* 定时器与微任务：每帧推进一次 */
+    if (g_br_js) {
+        uint32_t now = net_now_ms();
+        if (now != g_br_tick_ms) {
+            int pending = js_has_pending_timers(g_br_js);
+            js_tick(g_br_js, now);
+            g_br_tick_ms = now;
+            if (pending) br_refresh_html();
+        }
+    }
+
     ui_round_fill(c, 10, C_BG);
 
     ui_rect back = br_back_rect(c);
+    ui_rect badge = br_badge_rect(c);
     ui_rect addr = br_addr_rect(c);
     ui_rect go = br_go_rect(c);
     ui_rect view = br_view_rect(c);
@@ -4735,6 +5387,8 @@ static void gui_browser_render(const ui_theme *t, ui_rect c) {
 
     int back_hover = g_point_in(&back, g_mx, g_my) && g_br_hist_pos > 1;
     gui_button(back, "Back", back_hover, 0);
+
+    br_badge_draw(badge);
 
     ui_round_panel(addr, 10, g_br_addr_focus ? C_ACCENT : C_BORDER, C_PANEL);
     gui_text_n(addr.x + 14, addr.y + 6, g_br_input,
@@ -4750,9 +5404,44 @@ static void gui_browser_render(const ui_theme *t, ui_rect c) {
 
     ui_round_fill(view, 6, 0xF7F9FC);
 
-    if (g_br_status == 1 && g_br_len > 0) {
+    if (g_br_warn) {
         vbe_push_clip(view.x, view.y, view.w, view.h);
-        html_render(g_br_src, g_br_len, view.x + 18, view.y + 14,
+
+        gui_text_n(view.x + 24, view.y + 24, "Security Warning",
+                   (view.w - 48) / 16, C_ERR);
+        gui_text_wrap(view.x + 24, view.y + 68, view.w - 48,
+                      "The certificate for this site could not be verified.",
+                      0x51627A, 2);
+        gui_text_wrap(view.x + 24, view.y + 108, view.w - 48,
+                      g_br_warn_text[0] ? g_br_warn_text
+                                        : "certificate verification failed",
+                      0xA33A3A, 2);
+        gui_text_wrap(view.x + 24, view.y + 152, view.w - 48,
+                      g_br_url, 0x51627A, 2);
+        gui_text_wrap(view.x + 24, view.y + 196, view.w - 48,
+                      "Continuing may expose your data to an attacker.",
+                      0x8A5B00, 2);
+
+        ui_rect wb = br_warn_back_rect(view);
+        ui_rect wg = br_warn_go_rect(view);
+        gui_button(wb, "Go Back", g_point_in(&wb, g_mx, g_my), 0);
+        gui_button(wg, "Continue (unsafe)", g_point_in(&wg, g_mx, g_my), 1);
+
+        vbe_pop_clip();
+    } else if (g_br_status == 1 && g_br_len > 0) {
+        const char *page = (g_br_js && g_br_dom) ? g_br_render : g_br_src;
+        int page_len = (g_br_js && g_br_dom) ? g_br_render_len : g_br_len;
+
+        uint32_t pbg = 0, pfg = 0;
+        int pfg_set = 0;
+        if (html_page_background(page, page_len, &pbg, &pfg, &pfg_set)) {
+            ui_rect_fill(view, pbg);
+        }
+        (void)pfg;
+        (void)pfg_set;
+
+        vbe_push_clip(view.x, view.y, view.w, view.h);
+        html_render(page, page_len, view.x + 18, view.y + 14,
                     view.w - 36, g_br_scroll, &g_br_content_h);
         vbe_pop_clip();
 
@@ -4773,23 +5462,31 @@ static void gui_browser_render(const ui_theme *t, ui_rect c) {
         }
     } else if (g_br_status == 2) {
         gui_text_wrap(view.x + 24, view.y + 24, view.w - 48, g_br_msg, C_ERR, 2);
-        gui_text_wrap(view.x + 24, view.y + 96, view.w - 48,
-                      "Only http:// is supported. https needs TLS, "
-                      "which is not implemented yet.", 0x51627A, 3);
+        gui_text_wrap(view.x + 24, view.y + 84, view.w - 48,
+                      g_br_warn_text, 0x51627A, 2);
+        gui_text_wrap(view.x + 24, view.y + 132, view.w - 48,
+                      "Check the address, DNS and network, then try again.",
+                      0x8FA0B5, 2);
     } else {
         gui_text_wrap(view.x + 24, view.y + 24, view.w - 48,
-                      "Enter an http:// address in the bar above, then press Enter or click Go.",
+                      "Enter an address in the bar above, then press Enter or click Go.",
                       0x51627A, 3);
-        gui_text_wrap(view.x + 24, view.y + 110, view.w - 48,
-                      "HTML and CSS are rendered; JavaScript is not executed.",
-                      0x8FA0B5, 2);
+        gui_text_wrap(view.x + 24, view.y + 100, view.w - 48,
+                      "HTTPS sites show a certificate button; click it to inspect "
+                      "the certificate chain.",
+                      0x8FA0B5, 3);
+    }
+
+    /* 证书面板画在最上层 */
+    if (g_br_cert_open && g_br_tls_valid) {
+        br_cert_draw(view);
     }
 
     /* 状态栏 */
     ui_rect st = { c.x, c.y + c.h - 32, c.w, 32 };
     ui_hline(st.x, st.y, st.w, C_BORDER);
 
-    char line[160];
+    char line[192];
     int p = 0;
     if (g_br_code > 0) {
         p += g_utoa((uint32_t)g_br_code, line);
@@ -4819,15 +5516,27 @@ static void gui_browser_render(const ui_theme *t, ui_rect c) {
 
 static void gui_browser_click(ui_rect c, int x, int y) {
     ui_rect back = br_back_rect(c);
+    ui_rect badge = br_badge_rect(c);
     ui_rect addr = br_addr_rect(c);
     ui_rect go = br_go_rect(c);
     ui_rect view = br_view_rect(c);
+
+    if (g_br_cert_open) {
+        ui_rect close = br_cert_close_rect(view);
+        g_br_cert_open = 0;
+        (void)close;
+        return;
+    }
 
     if (g_point_in(&back, x, y)) {
         if (g_br_hist_pos > 1) {
             g_br_hist_pos--;
             br_load(g_br_hist[g_br_hist_pos - 1], 0);
         }
+        return;
+    }
+    if (g_point_in(&badge, x, y)) {
+        if (g_br_is_tls && g_br_tls_valid) g_br_cert_open = 1;
         return;
     }
     if (g_point_in(&go, x, y)) {
@@ -4841,7 +5550,37 @@ static void gui_browser_click(ui_rect c, int x, int y) {
 
     g_br_addr_focus = 0;
 
+    if (g_br_warn && g_point_in(&view, x, y)) {
+        ui_rect wb = br_warn_back_rect(view);
+        ui_rect wg = br_warn_go_rect(view);
+
+        if (g_point_in(&wb, x, y)) {
+            if (g_br_hist_pos > 1) {
+                g_br_hist_pos--;
+                br_load(g_br_hist[g_br_hist_pos - 1], 0);
+            } else {
+                g_br_warn = 0;
+                g_br_status = 0;
+                g_br_len = 0;
+                br_set_msg("Navigation cancelled");
+            }
+            return;
+        }
+        if (g_point_in(&wg, x, y)) {
+            br_load_ex(g_br_url, 0, 1);
+            return;
+        }
+        return;
+    }
+
     if (g_point_in(&view, x, y)) {
+        int hid = html_hot_at(x, y);
+        if (hid > 0 && g_br_js) {
+            js_click(g_br_js, hid);
+            br_refresh_html();
+            return;
+        }
+
         char href[128];
         if (html_link_at(x, y, href, (int)sizeof(href))) {
             br_load(href, 1);
@@ -4877,6 +5616,10 @@ static void gui_browser_key(char key) {
         return;
     }
     if (key == 27) {
+        if (g_br_cert_open) {
+            g_br_cert_open = 0;
+            return;
+        }
         g_br_addr_focus = 0;
         return;
     }
@@ -4922,6 +5665,118 @@ static int      g_desk_input_len = 0;
 static uint32_t g_desk_click_ms = 0;
 int      g_desk_click_idx = -1;
 
+/* ============================================================
+ * 内核电源菜单（桌面按 Alt+F4 触发）
+ * ------------------------------------------------------------
+ * 独立的覆盖层，属于内核，不走 Slyz，也不复用桌面新建提示框
+ * 与电源键的关机确认。选项：关机 / 重启 / 取消。
+ * ============================================================ */
+#define KPOWER_MENU_ITEMS 3
+
+static int g_kpower_menu = 0;
+static int g_kpower_sel = 0;
+
+static ui_rect kpower_menu_rect(void) {
+    ui_rect r;
+    r.w = 340;
+    r.h = 72 + KPOWER_MENU_ITEMS * 54;
+    int wl = gui_work_left(), wt = gui_work_top();
+    r.x = wl + (gui_work_right() - wl - r.w) / 2;
+    r.y = wt + (gui_work_bottom() - wt - r.h) / 2;
+    return r;
+}
+
+static ui_rect kpower_menu_row(const ui_rect *c, int i) {
+    ui_rect row = { c->x + 16, c->y + 60 + i * 54, c->w - 32, 46 };
+    return row;
+}
+
+static const char *kpower_menu_label(int i) {
+    if (i == 0) return "Power off";
+    if (i == 1) return "Reboot";
+    return "Cancel";
+}
+
+static void kpower_menu_activate(int i) {
+    g_kpower_menu = 0;
+    if (i == 0) g_pending_action = ACT_SHUTDOWN;
+    else if (i == 1) g_pending_action = ACT_REBOOT;
+    dirty_all();
+}
+
+void gui_kpower_menu_render(void) {
+    if (!g_kpower_menu) return;
+
+    ui_rect c = kpower_menu_rect();
+    ui_shadow(c, 18, 12);
+    ui_round_panel(c, 16, C_BORDER, C_MENU_BG);
+    ui_text_transparent(c.x + 24, c.y + 20, "POWER", C_DIM);
+
+    for (int i = 0; i < KPOWER_MENU_ITEMS; i++) {
+        ui_rect row = kpower_menu_row(&c, i);
+        int hot = g_point_in(&row, g_mx, g_my) || g_kpower_sel == i;
+        ui_round_panel(row, 10, hot ? C_ACCENT : C_PANEL, C_PANEL);
+        ui_text_transparent(row.x + 18, row.y + 7, kpower_menu_label(i), C_TEXT);
+    }
+}
+
+int gui_kpower_menu_active(void) {
+    return g_kpower_menu;
+}
+
+/* 返回 1 表示这次点击已被电源菜单吃掉 */
+int gui_kpower_menu_click(int x, int y) {
+    if (!g_kpower_menu) return 0;
+
+    ui_rect c = kpower_menu_rect();
+    if (!g_point_in(&c, x, y)) {
+        g_kpower_menu = 0;
+        dirty_all();
+        return 1;
+    }
+
+    for (int i = 0; i < KPOWER_MENU_ITEMS; i++) {
+        ui_rect row = kpower_menu_row(&c, i);
+        if (!g_point_in(&row, x, y)) continue;
+        kpower_menu_activate(i);
+        return 1;
+    }
+    return 1;
+}
+
+/* 返回 1 表示按键已被电源菜单吃掉 */
+int gui_kpower_menu_key(char key) {
+    if (!g_kpower_menu) return 0;
+
+    if (key == 27) {
+        g_kpower_menu = 0;
+        dirty_all();
+        return 1;
+    }
+    if (key == (char)0xF6) {                 /* 上 */
+        g_kpower_sel = (g_kpower_sel + KPOWER_MENU_ITEMS - 1) % KPOWER_MENU_ITEMS;
+        dirty_all();
+        return 1;
+    }
+    if (key == (char)0xF7) {                 /* 下 */
+        g_kpower_sel = (g_kpower_sel + 1) % KPOWER_MENU_ITEMS;
+        dirty_all();
+        return 1;
+    }
+    if (key == '\r' || key == '\n') {
+        kpower_menu_activate(g_kpower_sel);
+        return 1;
+    }
+    return 1;                                /* 菜单打开时吞掉其它按键 */
+}
+
+/* 无焦点窗口时打开菜单（桌面 Alt+F4） */
+void gui_kpower_menu_open(void) {
+    g_kpower_menu = 1;
+    g_kpower_sel = 0;
+    dirty_all();
+}
+
 static int desk_is_dir(const struct GuiDeskEntry *e) {
     return e->type == GUI_DIR_DIR;
 }
@@ -4934,9 +5789,9 @@ static int desk_less(const struct GuiDeskEntry *a, const struct GuiDeskEntry *b)
 }
 
 static void desk_layout(void) {
-    int x0 = GUI_TASKBAR_W + 24;
-    int y0 = 24;
-    int avail = gW - GUI_TASKBAR_W - 48;
+    int x0 = gui_work_left() + 24;
+    int y0 = gui_work_top() + 24;
+    int avail = gui_work_right() - gui_work_left() - 48;
     int cols = avail / GUI_DESK_CELL_W;
     if (cols < 1) cols = 1;
 
@@ -5006,7 +5861,7 @@ static int desk_menu_width(void) {
         if (tw > w) w = tw;
     }
 
-    int avail = gW - GUI_TASKBAR_W - 16;
+    int avail = gui_work_right() - gui_work_left() - 16;
     if (w > avail) w = avail;
     if (w < 160) w = 160;
     return w;
@@ -5019,9 +5874,9 @@ static ui_rect desk_menu_rect(void) {
     int x = g_desk_menu_x;
     int y = g_desk_menu_y;
     if (x + w > gW - 8) x = gW - 8 - w;
-    if (x < GUI_TASKBAR_W + 4) x = GUI_TASKBAR_W + 4;
-    if (y + h > gH - 8) y = gH - 8 - h;
-    if (y < 4) y = 4;
+    if (x < gui_work_left() + 4) x = gui_work_left() + 4;
+    if (y + h > gui_work_bottom() - 8) y = gui_work_bottom() - 8 - h;
+    if (y < gui_work_top() + 4) y = gui_work_top() + 4;
     return (ui_rect){ x, y, w, h };
 }
 
@@ -5047,8 +5902,9 @@ static ui_rect desk_prompt_card(void) {
     ui_rect c;
     c.w = 480;
     c.h = 210;
-    c.x = GUI_TASKBAR_W + (gW - GUI_TASKBAR_W - c.w) / 2;
-    c.y = (gH - c.h) / 2;
+    int wl = gui_work_left(), wt = gui_work_top();
+    c.x = wl + (gui_work_right() - wl - c.w) / 2;
+    c.y = wt + (gui_work_bottom() - wt - c.h) / 2;
     return c;
 }
 
@@ -5213,7 +6069,7 @@ static void gui_desktop_rclick(int x, int y) {
     }
 
     /* 任务栏图标右键：打开"打开/取消固定"或"关闭/结束任务/固定"菜单 */
-    if (x < GUI_TASKBAR_W) {
+    if (gui_in_taskbar(x, y)) {
         gui_taskbar_rclick(x, y);
         return;
     }
@@ -5303,8 +6159,11 @@ void gui_desk_render(void) {
     }
 
     if (g_desk_count == 0) {
-        int cx = GUI_TASKBAR_W + (gW - GUI_TASKBAR_W) / 2;
-        gui_text_center("Empty home directory", cx, gH / 2 - 40, C_DIM);
+        int cx = gui_work_left() +
+                 (gui_work_right() - gui_work_left()) / 2;
+        int cy = gui_work_top() +
+                 (gui_work_bottom() - gui_work_top()) / 2 - 40;
+        gui_text_center("Empty home directory", cx, cy, C_DIM);
     }
 
     if (g_desk_menu) gui_desk_menu_render();
@@ -5748,7 +6607,13 @@ static void slz_run_action(const char *action) {
 
         tty_set_output_hook(slz_sink);
         shell_set_noninteractive(1);
+        auth_set_password_prompt(gui_prompt_password_cb);
+        shell_set_confirm_prompt(gui_prompt_confirm_cb);
+        process_set_crash_handler(gui_process_crash_cb);
         shell_exec_line(buf + 6);
+        process_set_crash_handler(0);
+        shell_set_confirm_prompt(0);
+        auth_set_password_prompt(0);
         shell_set_noninteractive(0);
         tty_set_output_hook(0);
 
@@ -6003,6 +6868,20 @@ static void gui_desktop_key(char key) {
         return;
     }
 
+    /* 电源菜单打开时它是模态的：按键全部交给它 */
+    if (gui_kpower_menu_key(key)) return;
+
+    /* Alt+F4：有焦点窗口就关闭，桌面则打开内核电源菜单 */
+    if (key == (char)0xFD) {
+        if (g_focus >= 0 && g_focus < GUI_WIN_MAX && g_wins[g_focus].open) {
+            win_close(g_focus);
+            dirty_all();
+        } else {
+            gui_kpower_menu_open();
+        }
+        return;
+    }
+
     /* 拼音状态只在文本输入窗口内生效，避免在计算器里把按键吃掉 */
     int text_focus = (g_focus == WIN_EDITOR || g_focus == WIN_TERM);
     if (text_focus && (ime_chinese_enabled() || ime_composing()[0] != '\0')) {
@@ -6211,7 +7090,9 @@ static void gui_desktop_click(int x, int y) {
         return;
     }
 
-    if (x < GUI_TASKBAR_W) {
+    if (gui_kpower_menu_click(x, y)) return;
+
+    if (gui_in_taskbar(x, y)) {
         gui_taskbar_click(x, y);
         return;
     }
@@ -6359,20 +7240,38 @@ static int gui_desktop_run(void) {
     uint32_t perf_frames = 0;
     uint32_t perf_presents = 0;
 
+    /* 每 500ms 窗口的帧耗时 / 呈现耗时 / 输入到可见延迟统计 */
+    uint32_t stat_n = 0, stat_work_sum = 0, stat_work_max = 0;
+    uint32_t stat_blit_sum = 0, stat_blit_max = 0;
+    uint32_t stat_lat_sum = 0, stat_lat_max = 0;
+    uint32_t stat_yield_max = 0;
+    uint32_t stat_acpi_max = 0, stat_audio_max = 0, stat_rest_max = 0;
+    uint32_t event_us = 0;
+
     for (;;) {
         uint64_t frame_start = gui_rdtsc();
         uint32_t frame_t0_us = net_now_us();
 
+        uint32_t acpi_t0 = net_now_us();
         if (acpica_power_button_pending()) {
             gui_cursor_erase();
             return ACT_SHUTDOWN;
         }
         acpica_drain_deferred();
+        uint32_t acpi_us = net_now_us() - acpi_t0;
+        if (acpi_us > stat_acpi_max) stat_acpi_max = acpi_us;
 
+        uint32_t audio_t0 = net_now_us();
         audio_pump();
+        uint32_t audio_us = net_now_us() - audio_t0;
+        if (audio_us > stat_audio_max) stat_audio_max = audio_us;
 
-        /* 协作式调度：给音频驱动任务一个执行时间片。 */
+        /* 协作式调度：给音频驱动任务一个执行时间片。
+         * 单独计时，用于定位偶发的帧内长停顿究竟来自任务切换。 */
+        uint32_t yield_t0 = net_now_us();
         task_yield();
+        uint32_t yield_us = net_now_us() - yield_t0;
+        if (yield_us > stat_yield_max) stat_yield_max = yield_us;
 
         dirty_reset();
         if (g_redraw_all_pending) {
@@ -6394,6 +7293,11 @@ static int gui_desktop_run(void) {
         int old_my = g_my;
 
         gui_mouse_update();
+
+        /* 记录"输入到达"的时间戳；present 完成后就能算出输入→可见延迟。 */
+        int input_seen = (old_mx != g_mx) || (old_my != g_my) ||
+                         g_mclicked || g_rclicked;
+        if (input_seen && !event_us) event_us = net_now_us();
 
         /* 鼠标滚轮：模态对话框优先，其次内容区内的 SLYZ 应用，
          * 终端窗口沿用历史滚动。 */
@@ -6438,20 +7342,21 @@ static int gui_desktop_run(void) {
         }
 
         if (g_dragging >= 0 && g_mmoved) {
-            ui_rect before = g_wins[g_dragging].r;
             ui_rect *r = &g_wins[g_dragging].r;
 
-            r->x = g_mx - g_drag_dx;
-            r->y = g_my - g_drag_dy;
+            int nx = g_mx - g_drag_dx;
+            int ny = g_my - g_drag_dy;
 
-            if (r->x < GUI_TASKBAR_W) r->x = GUI_TASKBAR_W;
-            if (r->y < 0) r->y = 0;
-            if (r->x + r->w > gW - 4) r->x = gW - 4 - r->w;
-            if (r->y + r->h > gH - 4) r->y = gH - 4 - r->h;
+            if (nx < gui_work_left()) nx = gui_work_left();
+            if (ny < gui_work_top()) ny = gui_work_top();
+            if (nx + r->w > gui_work_right() - 4)
+                nx = gui_work_right() - 4 - r->w;
+            if (ny + r->h > gui_work_bottom() - 4)
+                ny = gui_work_bottom() - 4 - r->h;
 
-            /* 窗口跟手：旧位置要擦，新位置要画，两个矩形都要上屏 */
-            dirty_add_padded(&before, GUI_SHADOW_PAD);
-            dirty_add_padded(r, GUI_SHADOW_PAD);
+            /* 窗口跟手：像素直接从旧位置搬走，只重绘让出来的背景，
+             * 不必把标题栏/内容重新画一遍。 */
+            gui_drag_apply(g_dragging, nx, ny);
         } else if (g_resizing >= 0 && g_mmoved) {
             ui_rect before = g_wins[g_resizing].r;
             ui_rect *rr = &g_wins[g_resizing].r;
@@ -6463,14 +7368,16 @@ static int gui_desktop_run(void) {
                 int nw = g_resize_start.w + dx;
                 int min_w = (g_resizing == WIN_TASKMGR) ? 900 : 520;
                 if (nw < min_w) nw = min_w;
-                if (rr->x + nw > gW - 8) nw = gW - 8 - rr->x;
+                if (rr->x + nw > gui_work_right() - 8)
+                    nw = gui_work_right() - 8 - rr->x;
                 rr->w = nw;
             }
             if (g_resize_edge & 2) {
                 int nh = g_resize_start.h + dy;
                 int min_h = (g_resizing == WIN_TASKMGR) ? 660 : 360;
                 if (nh < min_h) nh = min_h;
-                if (rr->y + nh > gH - 8) nh = gH - 8 - rr->y;
+                if (rr->y + nh > gui_work_bottom() - 8)
+                    nh = gui_work_bottom() - 8 - rr->y;
                 rr->h = nh;
             }
 
@@ -6546,6 +7453,7 @@ static int gui_desktop_run(void) {
         }
         if (typed) {
             dirty_key_surface();
+            if (!event_us) event_us = net_now_us();
         }
 
         if (gui_editor_should_close()) {
@@ -6629,7 +7537,34 @@ static int gui_desktop_run(void) {
 
         uint64_t work_end = gui_rdtsc();
 
-        for (volatile int spin = 0; spin < 12000; spin++) {
+        /* 帧/延迟统计：全部用微秒，串口每 500ms 汇总一次 */
+        {
+            uint32_t now_us = net_now_us();
+            uint32_t work_us = now_us - frame_t0_us;
+            stat_n++;
+            stat_work_sum += work_us;
+            if (work_us > stat_work_max) stat_work_max = work_us;
+
+            /* 去掉已单独计时的阶段（ACPI 延迟队列、音频泵、任务让出、
+             * 上次呈现的渲染/上屏），剩下的就是 GUI 主循环自身逻辑。 */
+            uint32_t accounted = acpi_us + audio_us + yield_us +
+                                 g_perf_render_us + g_perf_blit_us;
+            uint32_t rest_us = (work_us > accounted) ? (work_us - accounted) : 0;
+            if (rest_us > stat_rest_max) stat_rest_max = rest_us;
+
+            stat_blit_sum += g_perf_blit_us;
+            if (g_perf_blit_us > stat_blit_max) stat_blit_max = g_perf_blit_us;
+            if (event_us) {
+                uint32_t lat = now_us - event_us;
+                stat_lat_sum += lat;
+                if (lat > stat_lat_max) stat_lat_max = lat;
+                event_us = 0;
+            }
+        }
+
+        /* 少量让步，避免纯空转把 CPU 打满；不要再用上万次 nop，
+         * 那会直接增加下一帧的输入响应延迟。 */
+        for (volatile int spin = 0; spin < 2000; spin++) {
             __asm__ volatile ("nop");
         }
 
@@ -6677,11 +7612,35 @@ static int gui_desktop_run(void) {
             kserial_dec32((uint32_t)g_perf_full);
             kserial_puts(" anim=");
             kserial_dec32((uint32_t)(gui_anim_active() ? 1 : 0));
-            kserial_puts("\r\n");
+            kserial_puts(" work_avg=");
+            kserial_dec32(stat_n ? stat_work_sum / stat_n : 0);
+            kserial_puts("us work_max=");
+            kserial_dec32(stat_work_max);
+            kserial_puts("us blit_avg=");
+            kserial_dec32(stat_n ? stat_blit_sum / stat_n : 0);
+            kserial_puts("us blit_max=");
+            kserial_dec32(stat_blit_max);
+            kserial_puts("us lat_avg=");
+            kserial_dec32(stat_n ? stat_lat_sum / stat_n : 0);
+            kserial_puts("us lat_max=");
+            kserial_dec32(stat_lat_max);
+            kserial_puts("us yield_max=");
+            kserial_dec32(stat_yield_max);
+            kserial_puts("us acpi_max=");
+            kserial_dec32(stat_acpi_max);
+            kserial_puts("us audio_max=");
+            kserial_dec32(stat_audio_max);
+            kserial_puts("us rest_max=");
+            kserial_dec32(stat_rest_max);
+            kserial_puts("us\r\n");
 
             perf_last_us = frame_t1_us;
             perf_frames = 0;
             perf_presents = 0;
+            stat_n = 0; stat_work_sum = 0; stat_work_max = 0;
+            stat_blit_sum = 0; stat_blit_max = 0;
+            stat_lat_sum = 0; stat_lat_max = 0; stat_yield_max = 0;
+            stat_acpi_max = 0; stat_audio_max = 0; stat_rest_max = 0;
         }
     }
 }
@@ -6707,6 +7666,9 @@ void gui_main(void) {
     /* 主题在登录前就应用，启动画面与登录页也使用用户选择的配色。 */
     gui_theme_apply(system_cfg_theme());
     perf_boot_stage("theme");
+
+    /* boot.mode=gui 时立刻切到 Windows 风格开机画面，覆盖 TTY 残留。 */
+    gui_boot_stage(1);
 
     (void)ps2_mouse_init();
     perf_boot_stage("mouse");
@@ -6735,8 +7697,12 @@ void gui_main(void) {
      * 打出一行文本。串口日志仍然保留。 */
     slyzfs_set_quiet(1);
 
-    gui_startup_stage("Initializing display", 8);
-    gui_delay_ms(80);
+    if (!g_boot_start) {
+        gui_startup_stage("Initializing display", 8);
+        gui_delay_ms(80);
+    } else {
+        gui_boot_stage(2);
+    }
     perf_boot_stage("splash1");
 
     /* 网络栈只初始化一次：任务栏指示点、网络面板、浏览器都依赖它。
@@ -6746,18 +7712,31 @@ void gui_main(void) {
 
     auth_init();
     perf_boot_stage("auth_init");
+    install_apply_first_boot();
 
-    gui_startup_stage("Loading accounts", 42);
-    gui_delay_ms(100);
+    if (!g_boot_start) {
+        gui_startup_stage("Loading accounts", 42);
+        gui_delay_ms(100);
+    } else {
+        gui_boot_stage(3);
+    }
     auth_reload();
     perf_boot_stage("auth_reload");
 
-    gui_startup_stage("Preparing user session", 74);
-    gui_delay_ms(100);
+    if (!g_boot_start) {
+        gui_startup_stage("Preparing user session", 74);
+        gui_delay_ms(100);
+    } else {
+        gui_boot_stage(3);
+    }
     perf_boot_stage("splash2");
 
-    gui_startup_stage("Starting desktop", 100);
-    gui_delay_ms(140);
+    if (!g_boot_start) {
+        gui_startup_stage("Starting desktop", 100);
+        gui_delay_ms(140);
+    } else {
+        gui_boot_stage(4);
+    }
     perf_boot_stage("splash3");
 
     for (;;) {
@@ -6777,7 +7756,8 @@ void gui_main(void) {
             continue;
         }
         if (action == ACT_TTY) {
-            auth_logout();
+            /* 回终端不是注销：会话身份必须保留，否则回到 TTY 后
+             * root 会变成"未登录"，useradd 之类命令会报权限不足。 */
             slyzfs_set_quiet(0);
             gui_kb_end();
             return;

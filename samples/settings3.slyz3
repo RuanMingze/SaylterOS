@@ -18,6 +18,7 @@ state mode = "tty"
 state lang = "en"
 state theme = "dark"
 state anim = "off"
+state taskbar = "bottom"
 state tz = 8
 state wallpaper = ""
 state avatar = ""
@@ -47,27 +48,27 @@ state c_hover = 0x2B1F13
 
 fn load_palette() {
     if theme == "light" {
-        c_bg = 0xE9F4EB
-        c_bg2 = 0xF6FBF7
+        c_bg = 0xF3F3F3
+        c_bg2 = 0xFAFAFA
         c_card = 0xFFFFFF
-        c_field = 0xF1F7F2
-        c_border = 0xC6DCCB
-        c_text = 0x15271B
-        c_dim = 0x5B7263
-        c_accent = 0x1FA45A
-        c_accent2 = 0x177F46
-        c_hover = 0xE3F1E7
+        c_field = 0xF6F6F6
+        c_border = 0xD0D0D0
+        c_text = 0x1A1A1A
+        c_dim = 0x5F5F5F
+        c_accent = 0x0067C0
+        c_accent2 = 0x005A9E
+        c_hover = 0xEAEAEA
     } else {
-        c_bg = 0x0E0B08
-        c_bg2 = 0x1A140F
-        c_card = 0x1A140F
-        c_field = 0x231A12
-        c_border = 0x3C2C1D
-        c_text = 0xF7EFE5
-        c_dim = 0xB39C83
-        c_accent = 0xFF7A18
-        c_accent2 = 0xD85B05
-        c_hover = 0x2B1F13
+        c_bg = 0x202020
+        c_bg2 = 0x2B2B2B
+        c_card = 0x2B2B2B
+        c_field = 0x323232
+        c_border = 0x454545
+        c_text = 0xF5F5F5
+        c_dim = 0xA8A8A8
+        c_accent = 0x4CC2FF
+        c_accent2 = 0x2D8CC0
+        c_hover = 0x383838
     }
 }
 
@@ -112,6 +113,10 @@ fn load_all() {
     anim = cfg.get("anim")
     if anim == "" {
         anim = "off"
+    }
+    taskbar = cfg.get("taskbar")
+    if taskbar == "" {
+        taskbar = "bottom"
     }
     load_palette()
 
@@ -189,6 +194,15 @@ fn pick_anim(value) {
         notice("Animation saved.")
     } else {
         notice("Cannot write etc\\system.cfg")
+    }
+}
+
+fn pick_taskbar(value) {
+    if cfg.set("taskbar", value) == 0 {
+        taskbar = value
+        notice("Taskbar position saved.")
+    } else {
+        notice("Cannot move taskbar.")
     }
 }
 
@@ -336,6 +350,21 @@ fn draw_avatar_card() {
     }
 
     draw_tab(RIGHT_X + 14, 514, RIGHT_W - 28, 32, "Browse file system...", 0)
+}
+
+fn draw_taskbar_card() {
+    draw_card(RIGHT_X, 552, RIGHT_W, 84)
+    gfx.text(RIGHT_X + 16, 564, "Taskbar position", c_text)
+
+    let b = 0
+    let t = 0
+    let l = 0
+    if taskbar == "bottom" { b = 1 }
+    if taskbar == "top" { t = 1 }
+    if taskbar == "left" { l = 1 }
+    draw_tab(RIGHT_X + 16, 594, 104, 32, "Bottom", b)
+    draw_tab(RIGHT_X + 130, 594, 104, 32, "Top", t)
+    draw_tab(RIGHT_X + 244, 594, 104, 32, "Left", l)
 }
 
 fn draw_theme_card() {
@@ -493,6 +522,7 @@ fn draw() {
 
     draw_wallpaper_card()
     draw_avatar_card()
+    draw_taskbar_card()
 
     if msg != "" && time.ms() < msg_until {
         gfx.text(LEFT_X, 608, fit(msg, 40), c_accent)
@@ -536,6 +566,22 @@ fn hit_theme(px, py) {
     }
     if px >= LEFT_X + 164 && px < LEFT_X + 304 {
         return "light"
+    }
+    return ""
+}
+
+fn hit_taskbar(px, py) {
+    if py < 594 || py > 626 {
+        return ""
+    }
+    if px >= RIGHT_X + 16 && px < RIGHT_X + 120 {
+        return "bottom"
+    }
+    if px >= RIGHT_X + 130 && px < RIGHT_X + 234 {
+        return "top"
+    }
+    if px >= RIGHT_X + 244 && px < RIGHT_X + 348 {
+        return "left"
     }
     return ""
 }
@@ -689,6 +735,11 @@ fn handle_click(px, py) {
     let a = hit_anim(px, py)
     if a != "" {
         pick_anim(a)
+    }
+
+    let tb = hit_taskbar(px, py)
+    if tb != "" {
+        pick_taskbar(tb)
     }
 
     if py >= 552 && py <= 580 {

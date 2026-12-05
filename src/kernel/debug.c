@@ -25,6 +25,8 @@
 #include "keyboard.h"
 #include "mem.h"
 #include "blk.h"
+#include "usb_msc.h"
+#include "ehci_msc.h"
 #include "reboot.h"
 #include "slyertype.h"
 
@@ -492,7 +494,177 @@ static void hud_render_buf(const char lines[3][28]) {
     vbe_swap_rect((uint16_t)x, (uint16_t)y, (uint16_t)w, (uint16_t)h);
 }
 
+/* ============================================================
+ * 疯狂模式：VBE 画面裸写
+ * ------------------------------------------------------------
+ * 真机常见故障：VBE 模式设置成功、内核也画完了，屏幕却是黑的。
+ * 这里把两块内容持续写到启动盘（不经过文件系统）：
+ *   1. LFB 当前像素 —— 屏幕上"实际有什么"；
+ *   2. backbuffer 缩略图 —— 内核"打算显示什么"。
+ * 对比两者即可区分"没画"与"画了但没显示"。
+ *
+ * 为控制体积按 320x180 采样并转 RGB565：每帧 225 个扇区，两块
+ * 共 451 个扇区，放在 raw log（7296..7423）之后的 7424..8191
+ * 预留区，不碰 SlyzFS（8192 起）。
+ *
+ * 只写 USB 启动盘，与 raw log 同样的安全策略：USB 探测失败时
+ * 宁可放弃记录，也不能回退去写内置 SATA 盘。
+ * ============================================================ */
+#if SAYLTER_CRAZY
+
+#define CRAZY_LBA           7424u
+#define CRAZY_MAX_SECTORS   768u
+#define CRAZY_TW            320u
+#define CRAZY_TH            180u
+#define CRAZY_PIX_BYTES     (CRAZY_TW * CRAZY_TH * 2u)
+#define CRAZY_BUF_SECTORS   ((CRAZY_PIX_BYTES + 511u) / 512u)
+#define CRAZY_LBA_LFB       (CRAZY_LBA + 1u)
+#define CRAZY_LBA_BACK      (CRAZY_LBA_LFB + CRAZY_BUF_SECTORS)
+#define CRAZY_TICK_CYCLES   750000000ull   /* 约 0.25 秒（按 3GHz 估算） */
+
+struct CrazyHeader {
+    char     magic[8];        /* "SLYCRAZY" */
+    uint32_t version;
+    uint32_t seq;             /* 每写一帧 +1 */
+    uint32_t vbe_w;
+    uint32_t vbe_h;
+    uint32_t pitch;
+    uint32_t bpp;
+    uint32_t fb_phys;
+    uint32_t tw;
+    uint32_t th;
+    uint32_t lba_lfb;
+    uint32_t lba_back;
+    uint32_t bytes_each;
+    uint32_t sum_lfb;         /* FNV-1a，离线比对用 */
+    uint32_t sum_back;
+    uint32_t raw_console_lba;
+    uint32_t flags;           /* bit0: RGB565 小端缩略图 */
+};
+
+static uint16_t g_crazy_pix[CRAZY_TW * CRAZY_TH];
+static uint8_t  g_crazy_hdr[512];
+static uint64_t g_crazy_last;
+static uint32_t g_crazy_seq;
+static int      g_crazy_state;    /* 0=未探测, 1=可用, -1=不可用 */
+
+static uint32_t crazy_sum(const uint8_t *p, uint32_t n) {
+    uint32_t s = 2166136261u;
+    for (uint32_t i = 0; i < n; i++) {
+        s ^= p[i];
+        s *= 16777619u;
+    }
+    return s;
+}
+
+static int crazy_ready(void) {
+    if (g_crazy_state == 1) return 1;
+    if (g_crazy_state < 0) return 0;
+    if (!blk_try_usb() || !blk_present()) {
+        g_crazy_state = -1;
+        return 0;
+    }
+    if (blk_total_sectors() < CRAZY_LBA + CRAZY_MAX_SECTORS) {
+        g_crazy_state = -1;
+        return 0;
+    }
+    g_crazy_state = 1;
+    return 1;
+}
+
+/* 从 32bpp 源（LFB 或 backbuffer）按整数步长采样成 RGB565。 */
+static void crazy_sample(uint16_t *dst, const uint8_t *base, uint32_t stride) {
+    uint32_t sw = vbe_current.width;
+    uint32_t sh = vbe_current.height;
+    uint32_t sx = sw / CRAZY_TW;
+    uint32_t sy = sh / CRAZY_TH;
+    if (sx == 0) sx = 1;
+    if (sy == 0) sy = 1;
+
+    for (uint32_t y = 0; y < CRAZY_TH; y++) {
+        uint32_t yy = y * sy;
+        if (yy >= sh) yy = sh - 1;
+        const volatile uint8_t *row = base + (uintptr_t)yy * stride;
+        for (uint32_t x = 0; x < CRAZY_TW; x++) {
+            uint32_t xx = x * sx;
+            if (xx >= sw) xx = sw - 1;
+            uint32_t px = *(const volatile uint32_t *)(row + (uintptr_t)xx * 4u);
+            uint32_t r = (px >> 16) & 0xFFu;
+            uint32_t g = (px >> 8) & 0xFFu;
+            uint32_t b = px & 0xFFu;
+            dst[y * CRAZY_TW + x] =
+                (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        }
+    }
+}
+
+void debug_crazy_tick(void) {
+    uint64_t now = debug_rdtsc();
+    if (g_crazy_last != 0 && now - g_crazy_last < CRAZY_TICK_CYCLES) return;
+    g_crazy_last = now;
+
+    if (!vbe_is_enabled() || vbe_current.width == 0 || vbe_current.height == 0) return;
+    if (!crazy_ready()) return;
+
+    /* 1. 实际屏幕像素 */
+    crazy_sample(g_crazy_pix,
+                 (const uint8_t *)(uintptr_t)vbe_current.framebuffer,
+                 vbe_current.pitch);
+    uint32_t sum_lfb = crazy_sum((const uint8_t *)g_crazy_pix, CRAZY_PIX_BYTES);
+    if (!blk_write_multi(CRAZY_LBA_LFB, CRAZY_BUF_SECTORS,
+                         (const uint8_t *)g_crazy_pix)) {
+        g_crazy_state = -1;
+        return;
+    }
+
+    /* 2. 内核打算显示的 backbuffer 像素 */
+    uint32_t back_phys = vbe_backbuffer_phys();
+    uint32_t back_stride = vbe_backbuffer_stride();
+    uint32_t sum_back = 0;
+    if (back_phys && back_stride) {
+        crazy_sample(g_crazy_pix, (const uint8_t *)(uintptr_t)back_phys, back_stride);
+        sum_back = crazy_sum((const uint8_t *)g_crazy_pix, CRAZY_PIX_BYTES);
+    } else {
+        for (uint32_t i = 0; i < CRAZY_TW * CRAZY_TH; i++) g_crazy_pix[i] = 0;
+    }
+    if (!blk_write_multi(CRAZY_LBA_BACK, CRAZY_BUF_SECTORS,
+                         (const uint8_t *)g_crazy_pix)) {
+        g_crazy_state = -1;
+        return;
+    }
+
+    /* 3. 最后写头扇区：读到 magic 时两块数据已经落盘 */
+    struct CrazyHeader *h = (struct CrazyHeader *)g_crazy_hdr;
+    for (uint32_t i = 0; i < 512u; i++) g_crazy_hdr[i] = 0;
+    static const char magic[8] = { 'S', 'L', 'Y', 'C', 'R', 'A', 'Z', 'Y' };
+    for (int i = 0; i < 8; i++) h->magic[i] = magic[i];
+    h->version = 1;
+    h->seq = ++g_crazy_seq;
+    h->vbe_w = vbe_current.width;
+    h->vbe_h = vbe_current.height;
+    h->pitch = vbe_current.pitch;
+    h->bpp = vbe_current.bpp;
+    h->fb_phys = vbe_current.framebuffer;
+    h->tw = CRAZY_TW;
+    h->th = CRAZY_TH;
+    h->lba_lfb = CRAZY_LBA_LFB;
+    h->lba_back = CRAZY_LBA_BACK;
+    h->bytes_each = CRAZY_PIX_BYTES;
+    h->sum_lfb = sum_lfb;
+    h->sum_back = sum_back;
+    h->raw_console_lba = DBG_RAW_LBA;
+    h->flags = 1;
+
+    (void)blk_write(CRAZY_LBA, g_crazy_hdr);
+    blk_flush();
+}
+
+#endif /* SAYLTER_CRAZY */
+
 void debug_tick(void) {
+    /* 疯狂模式独立节流，且不受 hud/seriallog/rawlog 运行期开关影响 */
+    debug_crazy_tick();
+
     uint64_t now = debug_rdtsc();
     if (g_last_tick != 0 && now - g_last_tick < DBG_TICK_CYCLES) return;
     g_last_tick = now;
@@ -508,6 +680,9 @@ void debug_tick(void) {
 }
 
 void debug_hud_gui_tick(void) {
+    /* GUI 帧循环：疯狂模式同样按自己的节流频率转储 */
+    debug_crazy_tick();
+
     if (!g_hud_on) return;
 
     static uint64_t last;
@@ -588,6 +763,8 @@ static void cmd_help(void) {
     printk(" hud on|off           persistent memory/CPU/disk overlay\n");
     printk(" safeformat on|off    disable/enable auto-format after mount failure\n");
     printk(" disk                 probe block backend and read LBA0 (read-only)\n");
+    printk(" ports                print live xHCI/EHCI port status\n");
+    printk(" usbrescan            rescan root ports (plug/unplug without reboot)\n");
     printk(" selftest             block read + font coverage self test\n");
     printk(" mem                  kernel heap statistics\n");
     printk(" font                 SlyerType status\n");
@@ -745,6 +922,18 @@ static int handle_command(const char *line) {
         return 0;
     }
     if (dbg_streq(cmd, "disk")) { cmd_disk(); return 0; }
+    if (dbg_streq(cmd, "ports")) {
+        usb_msc_diag(0);
+        ehci_msc_diag();
+        return 0;
+    }
+    if (dbg_streq(cmd, "usbrescan")) {
+        printk(" rescanning USB root ports...\n");
+        int ok = usb_msc_rescan();
+        printk(" rescan result : %s\n", ok ? "device found" : "no device");
+        usb_msc_diag(0);
+        return 0;
+    }
     if (dbg_streq(cmd, "selftest")) { cmd_selftest(); return 0; }
     if (dbg_streq(cmd, "mem")) { cmd_mem(); return 0; }
     if (dbg_streq(cmd, "font")) { cmd_font(); return 0; }
@@ -772,6 +961,12 @@ static int handle_command(const char *line) {
 }
 
 void debug_early_console(void) {
+    /* kernel_main 在建屏后就把 tty 屏幕输出静音（后续启动画面自绘）。
+     * 调试控制台必须把文字真正写到屏幕上：没有串口线的真机只能看画面，
+     * 若保持静音就会出现"彩色进度块 + 光标，但整屏没有一个字"。
+     * 退出时再恢复静音，避免后续内核日志刷屏。 */
+    tty_set_screen_output(1);
+
     /* 内嵌字体让调试控制台也使用平滑字形；此阶段不访问 SlyzFS。 */
     (void)slyertype_init_early();
     debug_progress(3);
@@ -794,6 +989,16 @@ void debug_early_console(void) {
     con_settings();
     printk("\n");
 
+    /* 启动盘探测结果直接留在屏幕上：真机没有串口时，这是唯一
+     * 能看到 legacy hand-off 与根端口状态的地方（next 之前的清屏
+     * 会把探测阶段的 printk 全部抹掉）。 */
+    usb_msc_diag(0);
+    ehci_msc_diag();
+    printk("\n");
+
+    /* 控制台画面也转储一次（疯狂模式下不受 rawlog/hud 开关影响） */
+    debug_crazy_tick();
+
     char line[DBG_LINE_MAX];
     int len = 0;
     int boot = 0;
@@ -806,6 +1011,7 @@ void debug_early_console(void) {
     while (!boot) {
         int c = dbg_getkey();
         if (c == 0) {
+            debug_crazy_tick();
             debug_serial_flush();
             continue;
         }
@@ -847,6 +1053,8 @@ void debug_early_console(void) {
     }
 
     tty_set_color(0x0F);
+    /* 控制台结束：恢复 build 阶段设定的"内核日志只走串口"状态。 */
+    tty_set_screen_output(0);
 }
 
 #endif /* SAYLTER_DEBUG */

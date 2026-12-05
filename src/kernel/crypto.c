@@ -216,14 +216,162 @@ static void sha1_block(uint32_t h[5], const uint8_t *p) {
     h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
 }
 
+void sha1_init(struct Sha1Ctx *ctx) {
+    ctx->h[0] = 0x67452301u;
+    ctx->h[1] = 0xEFCDAB89u;
+    ctx->h[2] = 0x98BADCFEu;
+    ctx->h[3] = 0x10325476u;
+    ctx->h[4] = 0xC3D2E1F0u;
+    ctx->bits = 0;
+    ctx->fill = 0;
+}
+
+void sha1_update(struct Sha1Ctx *ctx, const void *data, uint32_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    ctx->bits += (uint64_t)len * 8u;
+
+    if (ctx->fill != 0) {
+        uint32_t need = 64u - ctx->fill;
+        uint32_t take = len < need ? len : need;
+        c_memcpy(ctx->buf + ctx->fill, p, take);
+        ctx->fill += take;
+        p += take;
+        len -= take;
+        if (ctx->fill == 64u) {
+            sha1_block(ctx->h, ctx->buf);
+            ctx->fill = 0;
+        }
+    }
+
+    while (len >= 64u) {
+        sha1_block(ctx->h, p);
+        p += 64u;
+        len -= 64u;
+    }
+
+    if (len != 0) {
+        c_memcpy(ctx->buf, p, len);
+        ctx->fill = len;
+    }
+}
+
+void sha1_final(struct Sha1Ctx *ctx, uint8_t out[20]) {
+    uint8_t tail[128];
+    uint32_t rem = ctx->fill;
+
+    c_memzero(tail, sizeof(tail));
+    c_memcpy(tail, ctx->buf, rem);
+    tail[rem] = 0x80;
+
+    uint32_t tail_len = (rem + 1u + 8u <= 64u) ? 64u : 128u;
+    wr64_be(tail + tail_len - 8, ctx->bits);
+
+    sha1_block(ctx->h, tail);
+    if (tail_len == 128u) sha1_block(ctx->h, tail + 64);
+
+    for (int i = 0; i < 5; i++) wr32_be(out + i * 4, ctx->h[i]);
+    c_memzero(tail, sizeof(tail));
+    c_memzero(ctx, sizeof(*ctx));
+}
+
 void sha1_buf(const void *data, uint32_t len, uint8_t out[20]) {
-    uint32_t h[5] = {
-        0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u
+    struct Sha1Ctx ctx;
+    sha1_init(&ctx);
+    sha1_update(&ctx, data, len);
+    sha1_final(&ctx, out);
+}
+
+/* ============================================================
+ * MD5（TLS 1.0/1.1 PRF 专用）
+ * ============================================================ */
+
+static uint32_t rd32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void wr32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static uint32_t rotl32(uint32_t v, int n) {
+    return (v << n) | (v >> (32 - n));
+}
+
+/* floor(2^32 * |sin(i + 1)|) —— RFC 1321 定义的常数表。 */
+static const uint32_t MD5_K[64] = {
+    0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu,
+    0xf57c0fafu, 0x4787c62au, 0xa8304613u, 0xfd469501u,
+    0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu,
+    0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u,
+    0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
+    0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
+    0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu,
+    0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au,
+    0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu,
+    0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+    0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u,
+    0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
+    0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u,
+    0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
+    0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
+    0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u
+};
+
+static const uint8_t MD5_S[64] = {
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+};
+
+static void md5_block(uint32_t h[4], const uint8_t *p) {
+    uint32_t m[16];
+    for (int i = 0; i < 16; i++) m[i] = rd32_le(p + i * 4);
+
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+
+    for (int i = 0; i < 64; i++) {
+        uint32_t f;
+        int g;
+        if (i < 16) {
+            f = (b & c) | ((~b) & d);
+            g = i;
+        } else if (i < 32) {
+            f = (d & b) | ((~d) & c);
+            g = (5 * i + 1) & 15;
+        } else if (i < 48) {
+            f = b ^ c ^ d;
+            g = (3 * i + 5) & 15;
+        } else {
+            f = c ^ (b | (~d));
+            g = (7 * i) & 15;
+        }
+
+        uint32_t tmp = d;
+        d = c;
+        c = b;
+        b = b + rotl32(a + f + MD5_K[i] + m[g], MD5_S[i]);
+        a = tmp;
+    }
+
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+}
+
+void md5_buf(const void *data, uint32_t len, uint8_t out[16]) {
+    uint32_t h[4] = {
+        0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u
     };
 
     const uint8_t *p = (const uint8_t *)data;
     uint32_t full = len / 64u;
-    for (uint32_t i = 0; i < full; i++) sha1_block(h, p + i * 64u);
+    for (uint32_t i = 0; i < full; i++) md5_block(h, p + i * 64u);
 
     uint8_t tail[128];
     uint32_t rem = len - full * 64u;
@@ -233,12 +381,12 @@ void sha1_buf(const void *data, uint32_t len, uint8_t out[20]) {
 
     uint32_t tail_len = (rem + 1u + 8u <= 64u) ? 64u : 128u;
     uint64_t bits = (uint64_t)len * 8u;
-    wr64_be(tail + tail_len - 8, bits);
+    wr64_le(tail + tail_len - 8, bits);
 
-    sha1_block(h, tail);
-    if (tail_len == 128u) sha1_block(h, tail + 64);
+    md5_block(h, tail);
+    if (tail_len == 128u) md5_block(h, tail + 64);
 
-    for (int i = 0; i < 5; i++) wr32_be(out + i * 4, h[i]);
+    for (int i = 0; i < 4; i++) wr32_le(out + i * 4, h[i]);
 }
 
 /* ============================================================
@@ -431,6 +579,242 @@ void hmac_sha256(const uint8_t *key, uint32_t key_len,
     c_memzero(k, sizeof(k));
     c_memzero(ipad, sizeof(ipad));
     c_memzero(opad, sizeof(opad));
+}
+
+void hmac_sha1(const uint8_t *key, uint32_t key_len,
+               const uint8_t *data, uint32_t data_len,
+               uint8_t out[20]) {
+    uint8_t k[64];
+    uint8_t ipad[64];
+    uint8_t opad[64];
+    c_memset(k, 0, sizeof(k));
+
+    if (key_len > 64) {
+        sha1_buf(key, key_len, k);
+    } else {
+        c_memcpy(k, key, key_len);
+    }
+
+    for (int i = 0; i < 64; i++) {
+        ipad[i] = (uint8_t)(k[i] ^ 0x36);
+        opad[i] = (uint8_t)(k[i] ^ 0x5c);
+    }
+
+    struct Sha1Ctx ctx;
+    uint8_t inner[20];
+
+    sha1_init(&ctx);
+    sha1_update(&ctx, ipad, 64);
+    sha1_update(&ctx, data, data_len);
+    sha1_final(&ctx, inner);
+
+    sha1_init(&ctx);
+    sha1_update(&ctx, opad, 64);
+    sha1_update(&ctx, inner, 20);
+    sha1_final(&ctx, out);
+
+    c_memzero(k, sizeof(k));
+    c_memzero(ipad, sizeof(ipad));
+    c_memzero(opad, sizeof(opad));
+}
+
+/* ---------------- TLS PRF ---------------- */
+
+#define PRF_LABEL_MAX 96
+#define PRF_SEED_MAX  384
+#define PRF_BUF_MAX   (PRF_LABEL_MAX + PRF_SEED_MAX)
+
+static uint32_t prf_label_len(const char *label) {
+    uint32_t n = 0;
+    while (label[n]) n++;
+    return n;
+}
+
+/* P_SHA256(secret, seed) */
+static int p_hash_sha256(const uint8_t *secret, uint32_t secret_len,
+                         const uint8_t *seed, uint32_t seed_len,
+                         uint8_t *out, uint32_t out_len) {
+    uint8_t a[32];
+    uint8_t block[32];
+    uint8_t buf[32 + PRF_SEED_MAX];
+    uint32_t done = 0;
+
+    if (seed_len > PRF_SEED_MAX) return 0;
+
+    hmac_sha256(secret, secret_len, seed, seed_len, a);
+
+    while (done < out_len) {
+        c_memcpy(buf, a, 32);
+        c_memcpy(buf + 32, seed, seed_len);
+        hmac_sha256(secret, secret_len, buf, 32 + seed_len, block);
+
+        uint32_t take = out_len - done;
+        if (take > 32) take = 32;
+        c_memcpy(out + done, block, take);
+        done += take;
+
+        hmac_sha256(secret, secret_len, a, 32, a);
+    }
+
+    c_memzero(a, sizeof(a));
+    c_memzero(block, sizeof(block));
+    c_memzero(buf, sizeof(buf));
+    return 1;
+}
+
+/* P_SHA1(secret, seed) */
+static int p_hash_sha1(const uint8_t *secret, uint32_t secret_len,
+                       const uint8_t *seed, uint32_t seed_len,
+                       uint8_t *out, uint32_t out_len) {
+    uint8_t a[20];
+    uint8_t block[20];
+    uint8_t buf[20 + PRF_SEED_MAX];
+    uint32_t done = 0;
+
+    if (seed_len > PRF_SEED_MAX) return 0;
+
+    hmac_sha1(secret, secret_len, seed, seed_len, a);
+
+    while (done < out_len) {
+        c_memcpy(buf, a, 20);
+        c_memcpy(buf + 20, seed, seed_len);
+        hmac_sha1(secret, secret_len, buf, 20 + seed_len, block);
+
+        uint32_t take = out_len - done;
+        if (take > 20) take = 20;
+        c_memcpy(out + done, block, take);
+        done += take;
+
+        hmac_sha1(secret, secret_len, a, 20, a);
+    }
+
+    c_memzero(a, sizeof(a));
+    c_memzero(block, sizeof(block));
+    c_memzero(buf, sizeof(buf));
+    return 1;
+}
+
+/* P_MD5(secret, seed) */
+static int p_hash_md5(const uint8_t *secret, uint32_t secret_len,
+                      const uint8_t *seed, uint32_t seed_len,
+                      uint8_t *out, uint32_t out_len) {
+    uint8_t a[16];
+    uint8_t block[16];
+    uint8_t buf[16 + PRF_SEED_MAX];
+    uint32_t done = 0;
+
+    if (seed_len > PRF_SEED_MAX) return 0;
+
+    /* HMAC-MD5 需要单独实现：复用 md5_buf 构造 ipad/opad。 */
+    uint8_t k[64];
+    uint8_t ipad[64];
+    uint8_t opad[64];
+    c_memset(k, 0, sizeof(k));
+    if (secret_len > 64) {
+        md5_buf(secret, secret_len, k);
+    } else {
+        c_memcpy(k, secret, secret_len);
+    }
+    for (int i = 0; i < 64; i++) {
+        ipad[i] = (uint8_t)(k[i] ^ 0x36);
+        opad[i] = (uint8_t)(k[i] ^ 0x5c);
+    }
+
+    /* A(1) = HMAC(secret, seed) */
+    {
+        uint8_t inner[16];
+        uint8_t cat[64 + PRF_SEED_MAX];
+        c_memcpy(cat, ipad, 64);
+        c_memcpy(cat + 64, seed, seed_len);
+        md5_buf(cat, 64 + seed_len, inner);
+
+        uint8_t outer[64 + 16];
+        c_memcpy(outer, opad, 64);
+        c_memcpy(outer + 64, inner, 16);
+        md5_buf(outer, 80, a);
+    }
+
+    while (done < out_len) {
+        uint8_t inner[16];
+        uint8_t cat[64 + 16 + PRF_SEED_MAX];
+        c_memcpy(cat, ipad, 64);
+        c_memcpy(cat + 64, a, 16);
+        c_memcpy(cat + 80, seed, seed_len);
+        md5_buf(cat, 80 + seed_len, inner);
+
+        uint8_t outer[64 + 16];
+        c_memcpy(outer, opad, 64);
+        c_memcpy(outer + 64, inner, 16);
+        md5_buf(outer, 80, block);
+
+        uint32_t take = out_len - done;
+        if (take > 16) take = 16;
+        c_memcpy(out + done, block, take);
+        done += take;
+
+        /* A(i+1) = HMAC(secret, A(i)) */
+        c_memcpy(cat, ipad, 64);
+        c_memcpy(cat + 64, a, 16);
+        md5_buf(cat, 80, inner);
+        c_memcpy(outer, opad, 64);
+        c_memcpy(outer + 64, inner, 16);
+        md5_buf(outer, 80, a);
+    }
+
+    c_memzero(k, sizeof(k));
+    c_memzero(ipad, sizeof(ipad));
+    c_memzero(opad, sizeof(opad));
+    c_memzero(a, sizeof(a));
+    c_memzero(block, sizeof(block));
+    c_memzero(buf, sizeof(buf));
+    return 1;
+}
+
+int tls12_prf(const uint8_t *secret, uint32_t secret_len, const char *label,
+              const uint8_t *seed, uint32_t seed_len,
+              uint8_t *out, uint32_t out_len) {
+    uint8_t buf[PRF_BUF_MAX];
+    uint32_t ll = prf_label_len(label);
+    if (!secret || !out) return 0;
+    if (ll + seed_len > PRF_BUF_MAX) return 0;
+
+    c_memcpy(buf, label, ll);
+    if (seed_len) c_memcpy(buf + ll, seed, seed_len);
+
+    return p_hash_sha256(secret, secret_len, buf, ll + seed_len, out, out_len);
+}
+
+int tls10_prf(const uint8_t *secret, uint32_t secret_len, const char *label,
+              const uint8_t *seed, uint32_t seed_len,
+              uint8_t *out, uint32_t out_len) {
+    uint8_t buf[PRF_BUF_MAX];
+    uint8_t md5_out[PRF_BUF_MAX];
+    uint8_t sha_out[PRF_BUF_MAX];
+    uint32_t ll = prf_label_len(label);
+    uint32_t half;
+
+    if (!secret || !out) return 0;
+    if (ll + seed_len > PRF_BUF_MAX) return 0;
+    if (out_len > PRF_BUF_MAX) return 0;
+
+    c_memcpy(buf, label, ll);
+    if (seed_len) c_memcpy(buf + ll, seed, seed_len);
+
+    half = (secret_len + 1u) / 2u;
+
+    if (!p_hash_md5(secret, half, buf, ll + seed_len, md5_out, out_len)) return 0;
+    if (!p_hash_sha1(secret + half, secret_len - half, buf, ll + seed_len,
+                     sha_out, out_len)) {
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < out_len; i++) {
+        out[i] = (uint8_t)(md5_out[i] ^ sha_out[i]);
+    }
+
+    c_memzero(md5_out, sizeof(md5_out));
+    c_memzero(sha_out, sizeof(sha_out));
+    return 1;
 }
 
 void hkdf_extract(const uint8_t *salt, uint32_t salt_len,
@@ -688,6 +1072,110 @@ void aes128_encrypt_block(const struct Aes128 *ctx,
     }
 
     c_memcpy(out, s, 16);
+}
+
+/* 逆 S 盒：由正向表反推，首次用到时构建。 */
+static uint8_t g_aes_inv_sbox[256];
+static int g_aes_inv_ready = 0;
+
+static void aes_build_inv_sbox(void) {
+    for (int i = 0; i < 256; i++) {
+        g_aes_inv_sbox[AES_SBOX[i]] = (uint8_t)i;
+    }
+    g_aes_inv_ready = 1;
+}
+
+static void aes_inv_shift_rows(uint8_t s[16]) {
+    uint8_t t[16];
+    for (int col = 0; col < 4; col++) {
+        t[0 + col * 4] = s[0 + col * 4];
+        t[1 + col * 4] = s[1 + ((col + 3) & 3) * 4];
+        t[2 + col * 4] = s[2 + ((col + 2) & 3) * 4];
+        t[3 + col * 4] = s[3 + ((col + 1) & 3) * 4];
+    }
+    c_memcpy(s, t, 16);
+}
+
+static void aes_inv_mix_columns(uint8_t s[16]) {
+    for (int col = 0; col < 4; col++) {
+        uint8_t *p = s + col * 4;
+        uint8_t a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3];
+        p[0] = (uint8_t)(aes_mul(a0, 14) ^ aes_mul(a1, 11) ^
+                         aes_mul(a2, 13) ^ aes_mul(a3, 9));
+        p[1] = (uint8_t)(aes_mul(a0, 9) ^ aes_mul(a1, 14) ^
+                         aes_mul(a2, 11) ^ aes_mul(a3, 13));
+        p[2] = (uint8_t)(aes_mul(a0, 13) ^ aes_mul(a1, 9) ^
+                         aes_mul(a2, 14) ^ aes_mul(a3, 11));
+        p[3] = (uint8_t)(aes_mul(a0, 11) ^ aes_mul(a1, 13) ^
+                         aes_mul(a2, 9) ^ aes_mul(a3, 14));
+    }
+}
+
+void aes128_decrypt_block(const struct Aes128 *ctx,
+                          const uint8_t in[16], uint8_t out[16]) {
+    if (!g_aes_inv_ready) aes_build_inv_sbox();
+
+    uint8_t s[16];
+    c_memcpy(s, in, 16);
+
+    for (int i = 0; i < 16; i++) s[i] ^= ctx->round_key[160 + i];
+
+    for (int round = 9; round >= 1; round--) {
+        aes_inv_shift_rows(s);
+        for (int i = 0; i < 16; i++) s[i] = g_aes_inv_sbox[s[i]];
+        for (int i = 0; i < 16; i++) s[i] ^= ctx->round_key[round * 16 + i];
+        aes_inv_mix_columns(s);
+    }
+
+    aes_inv_shift_rows(s);
+    for (int i = 0; i < 16; i++) s[i] = g_aes_inv_sbox[s[i]];
+    for (int i = 0; i < 16; i++) s[i] ^= ctx->round_key[i];
+
+    c_memcpy(out, s, 16);
+}
+
+int aes128_cbc_encrypt(const uint8_t key[16], const uint8_t iv[16],
+                       const uint8_t *in, uint32_t len, uint8_t *out) {
+    if (!key || !iv || !in || !out || (len & 15u) != 0) return 0;
+
+    struct Aes128 ctx;
+    aes128_init(&ctx, key);
+
+    uint8_t prev[16];
+    c_memcpy(prev, iv, 16);
+
+    for (uint32_t off = 0; off < len; off += 16) {
+        uint8_t block[16];
+        for (int i = 0; i < 16; i++) block[i] = (uint8_t)(in[off + i] ^ prev[i]);
+        aes128_encrypt_block(&ctx, block, out + off);
+        c_memcpy(prev, out + off, 16);
+    }
+
+    c_memzero(&ctx, sizeof(ctx));
+    return 1;
+}
+
+int aes128_cbc_decrypt(const uint8_t key[16], const uint8_t iv[16],
+                       const uint8_t *in, uint32_t len, uint8_t *out) {
+    if (!key || !iv || !in || !out || (len & 15u) != 0) return 0;
+
+    struct Aes128 ctx;
+    aes128_init(&ctx, key);
+
+    uint8_t prev[16];
+    c_memcpy(prev, iv, 16);
+
+    for (uint32_t off = 0; off < len; off += 16) {
+        uint8_t block[16];
+        uint8_t cipher[16];
+        c_memcpy(cipher, in + off, 16);
+        aes128_decrypt_block(&ctx, cipher, block);
+        for (int i = 0; i < 16; i++) out[off + i] = (uint8_t)(block[i] ^ prev[i]);
+        c_memcpy(prev, cipher, 16);
+    }
+
+    c_memzero(&ctx, sizeof(ctx));
+    return 1;
 }
 
 /* ============================================================
@@ -1347,6 +1835,37 @@ int rsa_verify_pkcs1(const uint8_t *n, uint32_t n_len,
     return 1;
 }
 
+int rsa_encrypt_pkcs1(const uint8_t *n, uint32_t n_len,
+                      const uint8_t *e, uint32_t e_len,
+                      const uint8_t *message, uint32_t message_len,
+                      uint8_t *out) {
+    if (!n || !e || !message || !out) return 0;
+    if (n_len < 16 || n_len > CRYPTO_BN_LIMBS * 4) return 0;
+    if (message_len > n_len - 11u) return 0;
+
+    uint8_t em[CRYPTO_BN_LIMBS * 4];
+    em[0] = 0x00;
+    em[1] = 0x02;
+
+    uint32_t ps_len = n_len - message_len - 3u;
+    uint8_t pad[CRYPTO_BN_LIMBS * 4];
+    crypto_random(pad, ps_len);
+
+    /* PKCS#1 v1.5 要求填充字节非零。 */
+    for (uint32_t i = 0; i < ps_len; i++) {
+        while (pad[i] == 0) crypto_random(pad + i, 1);
+        em[2 + i] = pad[i];
+    }
+    em[2 + ps_len] = 0x00;
+    c_memcpy(em + 3 + ps_len, message, message_len);
+
+    rsa_modexp(out, n_len, em, n_len, e, e_len, n, n_len);
+
+    c_memzero(em, sizeof(em));
+    c_memzero(pad, sizeof(pad));
+    return 1;
+}
+
 static void mgf1_sha256(const uint8_t *seed, uint32_t seed_len,
                         uint8_t *out, uint32_t out_len) {
     uint32_t done = 0;
@@ -1787,9 +2306,22 @@ static void pt_to_affine(uint8_t x_be[32], const struct P256Point *p) {
     fp_to_be(x_be, ax);
 }
 
-int ecdsa_p256_verify_digest(const uint8_t r_be[32], const uint8_t s_be[32],
-                             const uint8_t digest[32],
-                             const uint8_t qx_be[32], const uint8_t qy_be[32]) {
+static void pt_to_affine_xy(uint8_t x_be[32], uint8_t y_be[32],
+                            const struct P256Point *p) {
+    uint32_t zinv[P256_LIMBS], z2[P256_LIMBS], z3[P256_LIMBS];
+    uint32_t ax[P256_LIMBS], ay[P256_LIMBS];
+
+    fp_inv(zinv, p->z);
+    fp_sqr(z2, zinv);
+    fp_mul(z3, z2, zinv);
+    fp_mul(ax, p->x, z2);
+    fp_mul(ay, p->y, z3);
+    fp_to_be(x_be, ax);
+    fp_to_be(y_be, ay);
+}
+
+/* 初始化 P-256 曲线参数（Montgomery 常数只算一次）。 */
+static void p256_curve_init(void) {
     bn_from_be(g_fp_p, P256_P_BE, 32, P256_LIMBS);
     bn_from_be(g_fp_n, P256_N_BE, 32, P256_LIMBS);
     g_fp_p_n0 = bn_n0inv(g_fp_p);
@@ -1802,6 +2334,86 @@ int ecdsa_p256_verify_digest(const uint8_t r_be[32], const uint8_t s_be[32],
         fp_small(g_fp_eight, 8);
         g_fp_consts_ready = 1;
     }
+}
+
+/* 校验 (x,y) 是曲线上的仿射点。 */
+static int p256_point_on_curve(const uint8_t x_be[32],
+                               const uint8_t y_be[32]) {
+    uint32_t x[P256_LIMBS], y[P256_LIMBS];
+    uint32_t y2[P256_LIMBS], x2[P256_LIMBS], x3[P256_LIMBS];
+    uint32_t three_x[P256_LIMBS], b[P256_LIMBS], rhs[P256_LIMBS];
+    uint32_t three[P256_LIMBS];
+
+    /* 坐标必须 < p */
+    {
+        uint32_t raw[P256_LIMBS];
+        bn_from_be(raw, x_be, 32, P256_LIMBS);
+        if (bn_cmp(raw, g_fp_p, P256_LIMBS) >= 0) return 0;
+        bn_from_be(raw, y_be, 32, P256_LIMBS);
+        if (bn_cmp(raw, g_fp_p, P256_LIMBS) >= 0) return 0;
+    }
+
+    fp_from_be(x, x_be);
+    fp_from_be(y, y_be);
+
+    fp_sqr(y2, y);
+    fp_sqr(x2, x);
+    fp_mul(x3, x2, x);
+    fp_small(three, 3);
+    fp_mul(three_x, x, three);
+    fp_from_be(b, P256_B_BE);
+
+    fp_sub(rhs, x3, three_x);
+    fp_add(rhs, rhs, b);
+
+    return c_memcmp(y2, rhs, sizeof(y2)) == 0;
+}
+
+int p256_public_key(const uint8_t scalar[32],
+                    uint8_t out_x[32], uint8_t out_y[32]) {
+    if (!scalar || !out_x || !out_y) return 0;
+
+    p256_curve_init();
+
+    struct P256Point g, r;
+    fp_from_be(g.x, P256_GX_BE);
+    fp_from_be(g.y, P256_GY_BE);
+    fp_small(g.z, 1);
+    g.inf = 0;
+
+    pt_mul(&r, scalar, &g);
+    if (r.inf) return 0;
+
+    pt_to_affine_xy(out_x, out_y, &r);
+    return 1;
+}
+
+int p256_shared_secret(const uint8_t scalar[32],
+                       const uint8_t peer_x[32], const uint8_t peer_y[32],
+                       uint8_t out_x[32]) {
+    if (!scalar || !peer_x || !peer_y || !out_x) return 0;
+
+    p256_curve_init();
+
+    if (!p256_point_on_curve(peer_x, peer_y)) return 0;
+
+    struct P256Point q, r;
+    fp_from_be(q.x, peer_x);
+    fp_from_be(q.y, peer_y);
+    fp_small(q.z, 1);
+    q.inf = 0;
+
+    pt_mul(&r, scalar, &q);
+    if (r.inf) return 0;
+
+    pt_to_affine(out_x, &r);
+    return 1;
+}
+
+int ecdsa_p256_verify_digest(const uint8_t r_be[32], const uint8_t s_be[32],
+                             const uint8_t digest[32],
+                             const uint8_t qx_be[32], const uint8_t qy_be[32]) {
+    p256_curve_init();
 
     uint32_t r[P256_LIMBS], s[P256_LIMBS];
     bn_from_be(r, r_be, 32, P256_LIMBS);

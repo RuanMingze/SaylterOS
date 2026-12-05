@@ -25,67 +25,69 @@ void gui_theme_apply(int id) {
     struct GuiPalette *p = &g_pal;
 
     if (id == GUI_THEME_LIGHT_GREEN) {
-        p->bg           = 0xE9F4EB;
-        p->bg2          = 0xF6FBF7;
+        /* Windows 11 light（Fluent 中性白 + 蓝色强调） */
+        p->bg           = 0xF3F3F3;
+        p->bg2          = 0xFAFAFA;
         p->panel        = 0xFFFFFF;
-        p->panel2       = 0xF1F7F2;
-        p->panel3       = 0xE2EFE5;
-        p->border       = 0xC6DCCB;
-        p->text         = 0x15271B;
-        p->dim          = 0x5B7263;
-        p->accent       = 0x1FA45A;
-        p->accent2      = 0x177F46;
-        p->accent3      = 0x2FBF6E;
-        p->ok           = 0x1FA45A;
-        p->err          = 0xC63C3C;
-        p->warn         = 0xAD7200;
+        p->panel2       = 0xF6F6F6;
+        p->panel3       = 0xEDEDED;
+        p->border       = 0xD0D0D0;
+        p->text         = 0x1A1A1A;
+        p->dim          = 0x5F5F5F;
+        p->accent       = 0x0067C0;
+        p->accent2      = 0x005A9E;
+        p->accent3      = 0x1F8FE0;
+        p->ok           = 0x0F7B0F;
+        p->err          = 0xC42B1C;
+        p->warn         = 0x9D5D00;
 
-        p->avatar_a     = 0x2FBF6E;
-        p->avatar_b     = 0x177F46;
-        p->avatar_c     = 0x1FA45A;
-        p->avatar_d     = 0xC97A00;
+        p->avatar_a     = 0x1F8FE0;
+        p->avatar_b     = 0x0067C0;
+        p->avatar_c     = 0x0F7B0F;
+        p->avatar_d     = 0x9D5D00;
 
-        p->bar_top      = 0xF9FCFA;
-        p->bar_bottom   = 0xE7F2EA;
-        p->hover        = 0xE3F1E7;
-        p->selected     = 0xCFE9D6;
+        p->bar_top      = 0xFFFFFF;
+        p->bar_bottom   = 0xF3F3F3;
+        p->hover        = 0xEAEAEA;
+        p->selected     = 0xDFDFDF;
         p->win_body     = 0xFFFFFF;
-        p->title        = 0xEDF7F0;
-        p->title_active = 0xDCF0E2;
-        p->shadow       = 0x4A5C4F;
+        p->title        = 0xFAFAFA;
+        p->title_active = 0xF0F0F0;
+        p->shadow       = 0x808080;
         p->menu_bg      = 0xFFFFFF;
-        p->tip_bg       = 0x2A3D30;
+        p->tip_bg       = 0x333333;
     } else {
-        p->bg           = 0x0E0B08;
-        p->bg2          = 0x14100C;
-        p->panel        = 0x1A140F;
-        p->panel2       = 0x231A12;
-        p->panel3       = 0x2D2117;
-        p->border       = 0x3C2C1D;
-        p->text         = 0xF7EFE5;
-        p->dim          = 0xB39C83;
-        p->accent       = 0xFF7A18;
-        p->accent2      = 0xD85B05;
-        p->accent3      = 0xFFA24D;
-        p->ok           = 0x3DD68C;
+        /* Windows 11 dark（Mica 深灰 + 浅蓝强调） */
+        p->bg           = 0x202020;
+        p->bg2          = 0x1C1C1C;
+        p->panel        = 0x2B2B2B;
+        p->panel2       = 0x323232;
+        p->panel3       = 0x3A3A3A;
+        p->border       = 0x454545;
+        p->text         = 0xF5F5F5;
+        p->dim          = 0xA8A8A8;
+        p->accent       = 0x4CC2FF;
+        p->accent2      = 0x2D8CC0;
+        p->accent3      = 0x8BDBFF;
+        p->ok           = 0x6CCB5F;
         p->err          = 0xFF5F56;
-        p->warn         = 0xFFC145;
+        p->warn         = 0xFCE100;
 
-        p->avatar_a     = 0xFF8A3D;
-        p->avatar_b     = 0xD85B05;
-        p->avatar_c     = 0x3DD68C;
-        p->avatar_d     = 0xFFC145;
+        p->avatar_a     = 0x4CC2FF;
+        p->avatar_b     = 0x0078D4;
+        p->avatar_c     = 0x6CCB5F;
+        p->avatar_d     = 0xFCE100;
 
-        p->bar_top      = 0x1D140C;
-        p->bar_bottom   = 0x100B07;
-        p->hover        = 0x2B1F13;
-        p->selected     = 0x3B2816;
-        p->win_body     = 0x160F0A;
-        p->title        = 0x23180F;
-        p->title_active = 0x2E2115;
-        p->shadow       = 0x050301;
-        p->menu_bg      = 0x1A130D;
-        p->tip_bg       = 0x2A1E13;
+        p->bar_top      = 0x2C2C2C;
+        p->bar_bottom   = 0x202020;
+        p->hover        = 0x383838;
+        p->selected     = 0x454545;
+        p->win_body     = 0x202020;
+        p->title        = 0x2B2B2B;
+        p->title_active = 0x323232;
+        p->shadow       = 0x000000;
+        p->menu_bg      = 0x2B2B2B;
+        p->tip_bg       = 0x323232;
     }
 
     /* 组件库（ui.c）的颜色字段同步一份，保持窗口装饰一致。 */
@@ -490,25 +492,46 @@ void gui_kb_end(void) {
     g_kb_owned = 0;
 }
 
-char gui_kb_read(void) {
-    for (int i = 0; i < 16; i++) {
-        uint8_t status = inb(0x64);
-        if ((status & 0x21) != 0x01) break;   /* 没有键盘数据 */
+char gui_keyboard_poll(void);
 
-        uint8_t sc = inb(0x60);
-        char c = scancode_to_char(sc);
-        if (c != 0) return c;
-    }
-    /* 8042 没有按键时消费 USB 键盘注入的扫描码（内部会轮询 xHCI） */
-    return kb_read_char();
+char gui_kb_read(void) {
+    /* 统一走 gui_keyboard_poll 的限流 + 环形缓冲：
+     * 主循环每帧会调用这里多次，SLYZ 应用的渲染路径也会调，
+     * 原来每次都直接访问 8042，渲染一帧累计上千次端口陷入。 */
+    return gui_keyboard_poll();
 }
 
 int gui_keyboard_owned(void) {
     return g_kb_owned;
 }
 
+/* 键盘字符环形缓冲。
+ *
+ * 这段代码会被 GUI 主循环每帧调用多次，SLYZ 应用的渲染路径也会
+ * 通过 api_kbd_read 调进来。原来每次调用都直接 inb(0x64) 轮询
+ * 8042，一帧下来累计成百上千次端口访问；在 QEMU 里每次端口访问
+ * 都是一次陷入，窗口重绘会被拖到几十毫秒。
+ *
+ * 现在改成：同一毫秒内只真正访问一次 8042，把读到的字符缓存进
+ * 环形缓冲，后续调用直接从缓冲取。输入不会丢，最多推迟一帧。 */
+static char g_kbd_ring[32];
+static int  g_kbd_head;
+static int  g_kbd_tail;
+
 char gui_keyboard_poll(void) {
     if (!g_kb_owned) return 0;
+
+    if (g_kbd_head != g_kbd_tail) {
+        char c = g_kbd_ring[g_kbd_tail];
+        g_kbd_tail = (g_kbd_tail + 1) & 31;
+        return c;
+    }
+
+    static uint32_t poll_ms;
+    uint32_t now = net_now_ms();
+    if (now != 0 && now == poll_ms) return 0;
+    poll_ms = now;
+
     /* 鼠标上报没有中断、完全靠 GUI 主循环轮询。预装应用独占屏幕时
      * 主循环停摆，鼠标包会持续占满 8042 唯一的数据缓冲。
      *
@@ -538,10 +561,23 @@ char gui_keyboard_poll(void) {
         }
 
         char c = scancode_to_char(inb(0x60));
-        if (c != 0) return c;
+        if (c != 0) {
+            int next = (g_kbd_head + 1) & 31;
+            if (next != g_kbd_tail) {
+                g_kbd_ring[g_kbd_head] = c;
+                g_kbd_head = next;
+            }
+        }
     }
-    /* USB 键盘（含 2.4G 接收器）：注入的扫描码走同一环形缓冲 */
-    return kb_read_char();
+
+    if (g_kbd_head == g_kbd_tail) {
+        /* USB 键盘（含 2.4G 接收器）：注入的扫描码走同一环形缓冲 */
+        return kb_read_char();
+    }
+
+    char c = g_kbd_ring[g_kbd_tail];
+    g_kbd_tail = (g_kbd_tail + 1) & 31;
+    return c;
 }
 
 /* ============================================================
@@ -874,13 +910,25 @@ void icon_settings(int x, int y, int s, uint32_t color) {
 }
 
 void icon_power(int cx, int cy, int radius, uint32_t color) {
-    gui_ring(cx, cy, radius, 3, color);
-    /* 经典电源符号：圆环 + 从顶部伸向圆心的竖线。
-     * 竖线起点必须离开圆环内侧几个像素，留出"缺口"；
-     * 直接从 cy-radius-3 画会把环顶盖住，看起来圆和竖连成一体。 */
-    int gap = 4;
-    vbe_fill_rect((uint16_t)(cx - 1), (uint16_t)(cy - radius + gap),
-                  3, (uint16_t)(radius / 2 + 2), color);
+    /* 经典电源符号：圆环在正上方留缺口，竖线从环外穿进圆心。
+     * 竖线两端都不能碰到圆环，否则会连成"竖线插在圆里"的怪样子。 */
+    int thickness = 3;
+    int inner = radius - thickness;
+    if (inner < 0) inner = 0;
+    int r2 = radius * radius;
+    int i2 = inner * inner;
+
+    for (int y = -radius; y <= radius; y++) {
+        for (int x = -radius; x <= radius; x++) {
+            int d2 = x * x + y * y;
+            if (d2 > r2 || d2 < i2) continue;
+            if (y < 0 && x >= -4 && x <= 4) continue;   /* 顶部缺口 */
+            vbe_put_pixel((uint16_t)(cx + x), (uint16_t)(cy + y), color);
+        }
+    }
+
+    vbe_fill_rect((uint16_t)(cx - 1), (uint16_t)(cy - radius - 3),
+                  3, (uint16_t)(radius + 5), color);
 }
 
 void icon_terminal(int x, int y, int s, uint32_t color) {
@@ -1142,13 +1190,15 @@ void gui_background(void) {
     int clipped = vbe_clip_active();
     if (clipped) vbe_get_clip(&cx, &cy, &cw, &ch);
 
-    for (int x = GUI_TASKBAR_W; x < gW; x += 64) {
+    int wl = gui_work_left(), wt = gui_work_top();
+    int ww = gui_work_right() - wl, wh = gui_work_bottom() - wt;
+    for (int x = wl; x < wl + ww; x += 64) {
         if (clipped && (x < cx || x >= cx + cw)) continue;
-        ui_vline(x, 0, gH, C_BORDER);
+        ui_vline(x, wt, wh, C_BORDER);
     }
-    for (int y = 0; y < gH; y += 64) {
+    for (int y = wt; y < wt + wh; y += 64) {
         if (clipped && (y < cy || y >= cy + ch)) continue;
-        ui_hline(GUI_TASKBAR_W, y, gW - GUI_TASKBAR_W, C_BORDER);
+        ui_hline(wl, y, ww, C_BORDER);
     }
 
     /* 底部一条很淡的强调色光带，避免大面积纯色显得空 */
@@ -1278,23 +1328,39 @@ int rtc_set_utc(int hour, int minute) {
     return 1;
 }
 
-/* 本地时间 = RTC(UTC) + 配置时区 */
+/* 本地时间 = RTC(UTC) + 配置时区
+ *
+ * 结果缓存 1 秒：GUI 主循环每帧都会调到这里刷新任务栏时钟，而一次
+ * RTC 读取要走 10 多次 0x70/0x71 端口访问（还有 UIP 等待），在 QEMU
+ * 下每次都是一次陷入。之前每帧都读一次 RTC，实测桌面空闲时每帧要
+ * 0.3~1.5ms，直接拖慢了鼠标与拖窗口的响应。
+ * 时钟只需要分钟精度，1 秒缓存对显示没有影响。 */
 void gui_clock_local(int *hour, int *minute) {
-    int h = 0;
-    int m = 0;
+    static uint32_t cache_ms;
+    static int cache_h;
+    static int cache_m;
 
-    if (!rtc_get_utc(&h, &m, 0)) {
-        *hour = 0;
-        *minute = 0;
-        return;
+    uint32_t now = net_now_ms();
+    if (cache_ms == 0 || (uint32_t)(now - cache_ms) >= 1000u) {
+        int h = 0;
+        int m = 0;
+
+        if (!rtc_get_utc(&h, &m, 0)) {
+            h = 0;
+            m = 0;
+        }
+
+        int total = h * 60 + m + system_cfg_timezone() * 60;
+        total %= 24 * 60;
+        if (total < 0) total += 24 * 60;
+
+        cache_h = total / 60;
+        cache_m = total % 60;
+        cache_ms = now ? now : 1u;
     }
 
-    int total = h * 60 + m + system_cfg_timezone() * 60;
-    total %= 24 * 60;
-    if (total < 0) total += 24 * 60;
-
-    *hour = total / 60;
-    *minute = total % 60;
+    *hour = cache_h;
+    *minute = cache_m;
 }
 
 void gui_clock_text(char out[6]) {

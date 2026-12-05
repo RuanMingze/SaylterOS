@@ -21,6 +21,7 @@
 #include "io.h"
 #include "tty.h"
 #include "vbe.h"
+#include "mouse.h"
 #include "unicode.h"
 #include "debug.h"
 
@@ -62,6 +63,9 @@ static uint16_t cursor_x = 0;
 static uint16_t cursor_y = 0;
 static uint8_t  tty_color = COLOR_DEFAULT;
 static uint16_t scroll_limit = 24;
+/* 屏幕输出开关：启动阶段关闭后，printk 只写串口，
+ * 屏幕上只保留图形启动画面与登录界面。 */
+static int g_screen_output = 1;
 
 /* 图形模式光标形态：1 = 方块（插入），0 = 下划线（覆盖） */
 static uint8_t gfx_cursor_block = 1;
@@ -77,6 +81,59 @@ static uint32_t cells[TTY_MAX_ROWS][TTY_MAX_COLS];
 /* 批量绘制深度（保留 API；直写帧缓冲后不再需要脏矩形合并） */
 static int batch_depth = 0;
 
+/* ============================================================
+ * TTY 鼠标与回滚历史
+ * ------------------------------------------------------------
+ * 光标直接画在 LFB 上，移动/覆盖时按 cells[][] 重画受影响单元格，
+ * 不保存屏幕像素，避免文字更新后旧像素被"还原"成花屏。
+ * 回滚历史是一个行环形缓冲：每次滚屏把最上面一行推进去，滚轮向上
+ * 时按历史行重新渲染整屏，向下回到实时画面。
+ * ============================================================ */
+#define TTY_HIST_LINES 256
+
+static uint32_t hist[TTY_HIST_LINES][TTY_MAX_COLS];
+static int hist_head;                 /* 下一个写入槽 */
+static int hist_count;
+static int view_off;                  /* 0=实时；>0=向上回滚的行数 */
+
+static int mouse_on;
+static int mouse_shown;
+static int mouse_x, mouse_y;
+
+/* 与 GUI 桌面完全相同的 16x24 箭头指针：
+ * X = 黑色描边，W = 白色填充，. = 透明。
+ * TTY 直接写 LFB，不能用 backbuffer 的 save/restore，所以擦除时
+ * 按 cells[][] 重画受影响单元格。 */
+#define TTY_CURSOR_W 16
+#define TTY_CURSOR_H 24
+
+static const char *const tty_cursor_img[TTY_CURSOR_H] = {
+    "X...............",
+    "XX..............",
+    "XWX.............",
+    "XWWX............",
+    "XWWWX...........",
+    "XWWWWX..........",
+    "XWWWWWX.........",
+    "XWWWWWWX........",
+    "XWWWWWWWX.......",
+    "XWWWWWWWWX......",
+    "XWWWWWWWWWX.....",
+    "XWWWWWWWWWWX....",
+    "XWWWWWWWWWWWX...",
+    "XWWWWWWWWWWWWX..",
+    "XWWWWWXXXXXXXX..",
+    "XWWXWWX.........",
+    "XWX.XWWX........",
+    "XX..XWWX........",
+    "X....XWWX.......",
+    ".....XWWX.......",
+    "......XWWX......",
+    "......XWWX......",
+    ".......XX.......",
+    "................"
+};
+
 /* forward declarations */
 static void tty_newline(void);
 static void tty_update_hw_cursor(void);
@@ -86,6 +143,10 @@ static void gfx_draw_glyph(int x, int y);
 static void gfx_draw_cursor_overlay(void);
 static void gfx_present(void);
 static void gfx_paint_row(int y);
+static void tty_view_repaint(void);
+static void tty_mouse_paint(void);
+static void tty_mouse_erase(void);
+static void tty_snap_live(void);
 
 /* ============================================================
  * 基础工具
@@ -232,6 +293,216 @@ static void gfx_present(void) {
 }
 
 /* ============================================================
+ * TTY 鼠标 / 回滚历史
+ * ============================================================ */
+
+static void hist_push_row(const uint32_t *row) {
+    for (int x = 0; x < TTY_MAX_COLS; x++) hist[hist_head][x] = row[x];
+    hist_head = (hist_head + 1) % TTY_HIST_LINES;
+    if (hist_count < TTY_HIST_LINES) hist_count++;
+}
+
+/* 当前视图第 y 行、第 x 列对应的字符单元。
+ * view_off=0 取实时矩阵；>0 时从历史环形缓冲取。 */
+static uint32_t view_cell(int x, int y) {
+    int s = hist_count + y - view_off;
+    if (s < 0) return blank_cell(tty_color);
+    if (s < hist_count) {
+        int slot = hist_head - hist_count + s;
+        slot %= TTY_HIST_LINES;
+        if (slot < 0) slot += TTY_HIST_LINES;
+        return hist[slot][x];
+    }
+    int ly = s - hist_count;
+    if (ly < 0 || ly >= (int)tty_rows) return blank_cell(tty_color);
+    return cells[ly][x];
+}
+
+static void view_draw_cell(int x, int y) {
+    if (x < 0 || y < 0 || x >= (int)tty_cols || y >= (int)tty_rows) return;
+    uint32_t cell = view_cell(x, y);
+    uint32_t cp = cell_cp(cell);
+    uint8_t attr = cell_attr(cell);
+    if (cp == CELL_CONT) {
+        if (x > 0) view_draw_cell(x - 1, y);
+        return;
+    }
+    if (utf32_width(cp) == 2) {
+        vbe_fb_draw_cjk((uint16_t)x, (uint16_t)y, cp,
+                        attr_fg(attr), attr_bg(attr));
+    } else {
+        vbe_fb_draw_char((uint16_t)x, (uint16_t)y, (char)cp,
+                         attr_fg(attr), attr_bg(attr));
+    }
+}
+
+/* 按当前视图（实时或历史）整屏重绘。 */
+static void tty_view_repaint(void) {
+    vbe_fb_clear(attr_bg(tty_color));
+
+    for (int y = 0; y < (int)tty_rows; y++) {
+        for (int x = 0; x < (int)tty_cols; x++) {
+            uint32_t cell = view_cell(x, y);
+            uint32_t cp = cell_cp(cell);
+            uint8_t attr = cell_attr(cell);
+            if (cp == CELL_CONT) continue;
+            if (cp == ' ' &&
+                (uint8_t)((attr >> 4) & 0x0F) == (uint8_t)((tty_color >> 4) & 0x0F)) {
+                continue;
+            }
+            if (utf32_width(cp) == 2) {
+                vbe_fb_draw_cjk((uint16_t)x, (uint16_t)y, cp,
+                                attr_fg(attr), attr_bg(attr));
+            } else {
+                vbe_fb_draw_char((uint16_t)x, (uint16_t)y, (char)cp,
+                                 attr_fg(attr), attr_bg(attr));
+            }
+        }
+    }
+    if (view_off == 0) gfx_draw_cursor_overlay();
+    mouse_shown = 0;
+}
+
+static void tty_mouse_pixel(int x, int y, uint32_t color) {
+    if (x < 0 || y < 0) return;
+    if (x >= (int)vbe_current.width || y >= (int)vbe_current.height) return;
+    volatile uint32_t *p =
+        (volatile uint32_t *)((uint8_t *)(uintptr_t)vbe_current.framebuffer +
+                              (uint32_t)y * vbe_current.pitch +
+                              (uint32_t)x * 4u);
+    *p = color;
+}
+
+static void tty_mouse_paint(void) {
+    if (!mouse_on) return;
+
+    /* 指针必须完全落在字符网格内：网格下方/右侧可能还有几个像素
+     * 不属于任何单元格，擦除时无法按 cells 还原，会留下白点。 */
+    int max_x = (int)tty_cols * GFX_FONT_W - TTY_CURSOR_W;
+    int max_y = (int)tty_rows * GFX_FONT_H - TTY_CURSOR_H;
+    if (max_x < 0) max_x = 0;
+    if (max_y < 0) max_y = 0;
+    if (mouse_x > max_x) mouse_x = max_x;
+    if (mouse_y > max_y) mouse_y = max_y;
+    if (mouse_x < 0) mouse_x = 0;
+    if (mouse_y < 0) mouse_y = 0;
+
+    /* 与 GUI 相同的逐像素箭头：X 黑描边、W 白填充 */
+    for (int row = 0; row < TTY_CURSOR_H; row++) {
+        const char *line = tty_cursor_img[row];
+        for (int col = 0; col < TTY_CURSOR_W; col++) {
+            char c = line[col];
+            if (c == 'X') {
+                tty_mouse_pixel(mouse_x + col, mouse_y + row, 0x00000000u);
+            } else if (c == 'W') {
+                tty_mouse_pixel(mouse_x + col, mouse_y + row, 0x00FFFFFFu);
+            }
+        }
+    }
+    mouse_shown = 1;
+}
+
+/* 擦除鼠标：按当前视图重画受影响单元格（不保存像素，文字更新后
+ * 也不会把旧内容还原回来）。这里不依赖 mouse_shown：任何一次
+ * 重绘/滚动都可能让旧位置失去记录，无条件重画才不会留下残影。 */
+static void tty_mouse_erase_cells(void) {
+    int x0 = mouse_x / GFX_FONT_W;
+    int x1 = (mouse_x + TTY_CURSOR_W - 1) / GFX_FONT_W;
+    int y0 = mouse_y / GFX_FONT_H;
+    int y1 = (mouse_y + TTY_CURSOR_H - 1) / GFX_FONT_H;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= (int)tty_cols) x1 = (int)tty_cols - 1;
+    if (y1 >= (int)tty_rows) y1 = (int)tty_rows - 1;
+    for (int y = y0; y <= y1; y++) {
+        for (int x = x0; x <= x1; x++) view_draw_cell(x, y);
+    }
+    mouse_shown = 0;
+}
+
+/* 普通移动/关闭：擦除后补画文字光标。滚动路径不能用它，否则
+ * 光标会被一起搬走留下残影，那里改用 tty_mouse_erase_cells()。 */
+static void tty_mouse_erase(void) {
+    tty_mouse_erase_cells();
+    if (view_off == 0) gfx_draw_cursor_overlay();
+}
+
+/* 有新输出时从历史视图回到实时画面。 */
+static void tty_snap_live(void) {
+    if (view_off == 0) return;
+    view_off = 0;
+    tty_view_repaint();
+    if (mouse_on) tty_mouse_paint();
+}
+
+static void tty_mouse_set_view(int off) {
+    if (off < 0) off = 0;
+    if (off > hist_count) off = hist_count;
+    if (off == view_off) return;
+    view_off = off;
+    tty_view_repaint();
+    if (mouse_on) tty_mouse_paint();
+}
+
+static void tty_mouse_poll(void) {
+    int8_t dx = 0, dy = 0, wheel = 0;
+    uint8_t buttons = 0;
+
+    while (ps2_mouse_poll_ex(&dx, &dy, &buttons, &wheel)) {
+        if (dx || dy) {
+            int nx = mouse_x + dx;
+            int ny = mouse_y + dy;
+            int w = (int)vbe_current.width;
+            int h = (int)vbe_current.height;
+            if (nx < 0) nx = 0;
+            if (ny < 0) ny = 0;
+            if (nx > w - TTY_CURSOR_W) nx = w - TTY_CURSOR_W;
+            if (ny > h - TTY_CURSOR_H) ny = h - TTY_CURSOR_H;
+            if (nx != mouse_x || ny != mouse_y) {
+                tty_mouse_erase();
+                mouse_x = nx;
+                mouse_y = ny;
+                tty_mouse_paint();
+            }
+        }
+        if (wheel) {
+            /* 一格滚轮 3 行。鼠标驱动的 wheel 正方向与用户直觉相反：
+             * 向下滚必须回到较新的内容（view_off 减小）。 */
+            tty_mouse_set_view(view_off - (int)wheel * 3);
+        }
+    }
+}
+
+int tty_mouse_supported(void) {
+    return tty_gfx ? 1 : 0;
+}
+
+int tty_mouse_enabled(void) {
+    return mouse_on;
+}
+
+int tty_mouse_set_enabled(int on) {
+    if (!on) {
+        if (mouse_on) {
+            tty_mouse_erase();
+            mouse_on = 0;
+        }
+        return 1;
+    }
+    if (!tty_gfx) return 0;
+    if (!ps2_mouse_init()) return 0;
+
+    if (!mouse_on) {
+        mouse_on = 1;
+        mouse_x = (int)vbe_current.width / 2;
+        mouse_y = (int)vbe_current.height / 2;
+        mouse_shown = 0;
+        tty_mouse_paint();
+    }
+    return 1;
+}
+
+/* ============================================================
  * 光标闪烁驱动（PIT 计数，软件实现）
  * ============================================================ */
 
@@ -240,6 +511,9 @@ void tty_tick(void) {
     debug_tick();
 
     if (!tty_gfx) return;
+
+    /* 空闲时处理鼠标：移动光标、滚轮翻阅历史。 */
+    if (mouse_on) tty_mouse_poll();
 
     uint16_t now = pit_read_count();
     int32_t delta = (int32_t)pit_last_count - (int32_t)now;
@@ -255,6 +529,8 @@ void tty_tick(void) {
     gfx_draw_glyph(cursor_x, cursor_y);
     cursor_on = !cursor_on;
     if (cursor_on) gfx_draw_cursor_overlay();
+    /* 光标重绘可能覆盖鼠标箭头的一部分，补画一次。 */
+    if (mouse_on) tty_mouse_paint();
 }
 
 static void gfx_paint_row(int y) {
@@ -300,9 +576,9 @@ static void gfx_paint_all(void) {
 /* 从影子字符矩阵强制重绘整个屏幕。
  * 调试 HUD 关闭时需要它：HUD 直接覆盖在 LFB 上，不清掉会残留。 */
 void tty_repaint(void) {
-    if (tty_gfx) {
-        gfx_paint_all();
-    }
+    if (!tty_gfx) return;
+    tty_view_repaint();
+    if (mouse_on) tty_mouse_paint();
 }
 
 /* ============================================================
@@ -338,7 +614,15 @@ static void tty_text_scroll(void) {
 static void gfx_scroll_up(void) {
     int oy = cursor_y;
 
-    /* 1. 字符矩阵上移一行 */
+    /* 滚动会搬移整屏像素：如果不先擦掉鼠标，箭头会被一起搬到上一行
+     * 变成"鼠标副本"。先按字符矩阵擦除，滚完再重画。 */
+    int mouse_was = (mouse_on && mouse_shown);
+    if (mouse_was) tty_mouse_erase_cells();
+
+    /* 1. 把即将离开屏幕的最上面一行推进回滚历史 */
+    hist_push_row(cells[0]);
+
+    /* 2. 字符矩阵上移一行 */
     for (int y = 0; y < (int)scroll_limit; y++) {
         for (int x = 0; x < (int)tty_cols; x++) {
             cells[y][x] = cells[y + 1][x];
@@ -348,17 +632,18 @@ static void gfx_scroll_up(void) {
         cells[scroll_limit][x] = blank_cell(tty_color);
     }
 
-    /* 2. 像素直接在 LFB 内按行上移 32 像素，底部填当前背景色。
+    /* 3. 像素直接在 LFB 内按行上移 32 像素，底部填当前背景色。
      * 单缓冲下无需再回写整屏，滚动只产生一次显存内搬运。 */
     vbe_fb_scroll_up(GFX_FONT_H, attr_bg(tty_color));
 
     cursor_y = scroll_limit;
 
-    /* 3. 旧光标若落在保留区，那一行像素没有被搬移，需要按字符矩阵重绘 */
+    /* 4. 旧光标若落在保留区，那一行像素没有被搬移，需要按字符矩阵重绘 */
     if (oy > (int)scroll_limit) {
         gfx_paint_row(oy);
     }
     gfx_draw_cursor_overlay();
+    if (mouse_was) tty_mouse_paint();
 }
 
 /* ============================================================
@@ -413,7 +698,13 @@ void tty_clear(void) {
         cursor_x = 0;
         cursor_y = 0;
         scroll_limit = (uint16_t)(tty_rows - 1);
+        /* 清屏同时清空回滚历史，回到实时画面。 */
+        hist_head = 0;
+        hist_count = 0;
+        view_off = 0;
+        mouse_shown = 0;
         gfx_paint_all();
+        if (mouse_on) tty_mouse_paint();
         return;
     }
 
@@ -438,6 +729,7 @@ void tty_set_cursor(uint16_t x, uint16_t y) {
         return;
     }
 
+    tty_snap_live();
     if (x == cursor_x && y == cursor_y) return;
 
     int ox = cursor_x;
@@ -460,6 +752,7 @@ void tty_set_cursor_shape(uint8_t start_scanline, uint8_t end_scanline) {
     }
 
     /* 图形模式：扫描线起点在 0x08 及以上视为粗光标（方块），否则下划线 */
+    tty_snap_live();
     uint8_t block = (start_scanline >= 0x08) ? 1 : 0;
     if (block == gfx_cursor_block) return;
     gfx_cursor_block = block;
@@ -482,6 +775,7 @@ void tty_set_scroll_limit(uint16_t row) {
         return;
     }
 
+    tty_snap_live();
     if (oy != (int)cursor_y) {
         gfx_draw_glyph(ox, oy);
         gfx_draw_cursor_overlay();
@@ -497,6 +791,7 @@ void tty_commit_reserved(void) {
     uint16_t reserved = (uint16_t)(tty_rows - 1 - scroll_limit);
 
     if (tty_gfx) {
+        tty_snap_live();
         for (uint16_t r = 0; r < reserved; r++) {
             /* 把保留区第 r 行搬到滚动区末行，再整体上滚一行 */
             for (int x = 0; x < (int)tty_cols; x++) {
@@ -519,6 +814,7 @@ void tty_commit_reserved(void) {
         cursor_x = 0;
         cursor_y = scroll_limit;
         gfx_paint_all();
+        if (mouse_on) tty_mouse_paint();
         return;
     }
 
@@ -554,10 +850,12 @@ void tty_clear_row(uint16_t row, uint8_t attr) {
         tty_update_hw_cursor();
         return;
     }
+    tty_snap_live();
     for (int col = 0; col < (int)tty_cols; col++) {
         cells[row][col] = blank_cell(attr);
     }
     gfx_paint_row_with_cursor(row);
+    if (mouse_on) tty_mouse_paint();
 }
 
 void tty_clear_from(uint16_t x, uint16_t y) {
@@ -573,12 +871,14 @@ void tty_clear_from(uint16_t x, uint16_t y) {
         return;
     }
 
+    tty_snap_live();
     for (int col = x; col < (int)tty_cols; col++) {
         cells[y][col] = blank_cell(tty_color);
         gfx_draw_glyph(col, y);
     }
     if ((int)cursor_y == y && cursor_x >= x) gfx_draw_cursor_overlay();
     gfx_present();
+    if (mouse_on) tty_mouse_paint();
 }
 
 void tty_put_at(uint16_t x, uint16_t y, char c, uint8_t attr) {
@@ -588,10 +888,12 @@ void tty_put_at(uint16_t x, uint16_t y, char c, uint8_t attr) {
         tty_update_hw_cursor();
         return;
     }
+    tty_snap_live();
     cells[y][x] = cell_value(c, attr);
     gfx_draw_glyph(x, y);
     if (cursor_x == x && cursor_y == y) gfx_draw_cursor_overlay();
     gfx_present();
+    if (mouse_on) tty_mouse_paint();
 }
 
 int tty_put_at_cp(uint16_t x, uint16_t y, uint16_t cp, uint8_t attr) {
@@ -614,11 +916,13 @@ int tty_put_at_cp(uint16_t x, uint16_t y, uint16_t cp, uint8_t attr) {
         return 2;
     }
 
+    tty_snap_live();
     cells[y][x] = cell_make(cp, attr);
     cells[y][x + 1] = cell_make(CELL_CONT, attr);
     gfx_draw_glyph(x, y);
     if (cursor_x == x && cursor_y == y) gfx_draw_cursor_overlay();
     gfx_present();
+    if (mouse_on) tty_mouse_paint();
     return 2;
 }
 
@@ -754,6 +1058,8 @@ static void tty_put_cp(uint32_t cp) {
 static void tty_screen_putc(char c) {
     uint8_t b = (uint8_t)c;
 
+    tty_snap_live();
+
     if (b == '\n' || b == '\r') {
         u8_need = 0;
         tty_newline();
@@ -821,15 +1127,41 @@ void tty_putchar_vga(char c) {
     tty_screen_putc(c);
 }
 
+/* 串口镜像开关。每个字符都要在 0x3FD 上自旋等待再写 0x3F8，在 QEMU
+ * 里是一次完整陷入；交互使用时（尤其是整屏刷新与打字回显）这部分
+ * 比屏幕绘制还贵。默认开启以保留启动日志，shell 可以用 `serial off`
+ * 关掉，换成纯屏幕输出。 */
+static int g_serial_mirror = 1;
+
+void tty_set_serial_mirror(int on) {
+    g_serial_mirror = on ? 1 : 0;
+}
+
+int tty_serial_mirror(void) {
+    return g_serial_mirror;
+}
+
 void tty_putchar(char c) {
-    /* COM1 echo: 等 TX buffer 空再写, 否则 printk 快速输出时丢字节 */
-    while ((inb(0x3FD) & 0x20) == 0) {}
-    outb(0x3F8, (uint8_t)c);
+    if (g_serial_mirror) {
+        /* COM1 echo: 等 TX buffer 空再写, 否则 printk 快速输出时丢字节 */
+        while ((inb(0x3FD) & 0x20) == 0) {}
+        outb(0x3F8, (uint8_t)c);
 
-    /* 调试模式：把实际送出的串口字节镜像到落盘缓冲。 */
-    debug_serial_byte(c);
+        /* 调试模式：把实际送出的串口字节镜像到落盘缓冲。 */
+        debug_serial_byte(c);
+    }
 
-    tty_screen_putc(c);
+    /* 启动阶段可以静音屏幕输出：串口日志照常，屏幕上只保留
+     * 图形启动画面/登录界面，不再被内核日志打花。 */
+    if (g_screen_output) tty_screen_putc(c);
+}
+
+void tty_set_screen_output(int on) {
+    g_screen_output = on ? 1 : 0;
+}
+
+int tty_screen_output(void) {
+    return g_screen_output;
 }
 
 void tty_write(const char *s, int len) {
@@ -841,54 +1173,108 @@ void tty_set_color(uint8_t color) {
 }
 
 /* ============================================================
- * 简易 vsprintf (支持 %s, %d, %u, %x, %c)
+ * 简易 vsprintf（支持 %s / %d / %u / %x / %c）
+ * ------------------------------------------------------------
+ * 必须支持 `%02x` 这类宽度/补零修饰符：
+ *   - 之前遇到 `%02x` 时只输出 "02x" 且不消费可变参数，
+ *     导致后续所有参数整体错位（systeminfo 里 xHCI 的 bar/ports/
+ *     slots 打印成垃圾值就是这个原因）；
+ *   - 这里解析可选的 '0' 标志与十进制宽度，并对数字补零/补空格。
+ * 输出长度限制在 510 字节内，保证 printk 的 512 字节栈缓冲不溢出。
  * ============================================================ */
 static int tty_vsprintf(char *buf, const char *fmt, va_list args) {
     int len = 0;
+
+#define TTY_PUT(ch) do { if (len < 510) buf[len++] = (char)(ch); } while (0)
+
     while (*fmt) {
         if (*fmt == '%' && fmt[1]) {
             fmt++;
+
+            int zero_pad = 0;
+            int width = 0;
+
+            if (*fmt == '0') {
+                zero_pad = 1;
+                fmt++;
+            }
+            while (*fmt >= '0' && *fmt <= '9') {
+                width = width * 10 + (*fmt - '0');
+                if (width > 64) width = 64;
+                fmt++;
+            }
+
             switch (*fmt) {
+                case '%': {
+                    TTY_PUT('%');
+                    break;
+                }
                 case 's': {
                     const char *s = va_arg(args, const char *);
-                    while (*s) buf[len++] = *s++;
+                    int n = 0;
+                    if (!s) s = "(null)";
+                    while (s[n] && n < 510) n++;
+                    for (int i = 0; i < n; i++) TTY_PUT(s[i]);
+                    while (n < width) { TTY_PUT(' '); n++; }
                     break;
                 }
                 case 'd': {
                     int32_t v = va_arg(args, int32_t);
-                    char tmp[12]; int i = 0;
-                    if (v < 0) { buf[len++] = '-'; v = -v; }
-                    if (v == 0) tmp[i++] = '0';
-                    while (v) { tmp[i++] = '0' + v % 10; v /= 10; }
-                    while (i--) buf[len++] = tmp[i];
+                    char tmp[16];
+                    int i = 0;
+                    uint32_t uv;
+                    int neg = 0;
+                    if (v < 0) { neg = 1; uv = (uint32_t)(-(v + 1)) + 1u; }
+                    else { uv = (uint32_t)v; }
+                    if (uv == 0) tmp[i++] = '0';
+                    while (uv) { tmp[i++] = (char)('0' + (uv % 10u)); uv /= 10u; }
+                    int total = i + neg;
+                    if (neg) TTY_PUT('-');
+                    while (total < width) { TTY_PUT(zero_pad ? '0' : ' '); total++; }
+                    while (i--) TTY_PUT(tmp[i]);
                     break;
                 }
                 case 'u': {
                     uint32_t v = va_arg(args, uint32_t);
-                    char tmp[12]; int i = 0;
+                    char tmp[16];
+                    int i = 0;
                     if (v == 0) tmp[i++] = '0';
-                    while (v) { tmp[i++] = '0' + (v % 10); v /= 10; }
-                    while (i--) buf[len++] = tmp[i];
+                    while (v) { tmp[i++] = (char)('0' + (v % 10u)); v /= 10u; }
+                    while (i < width) { TTY_PUT(zero_pad ? '0' : ' '); width--; }
+                    while (i--) TTY_PUT(tmp[i]);
                     break;
                 }
                 case 'x': {
                     uint32_t v = va_arg(args, uint32_t);
-                    char tmp[12]; int i = 0;
+                    char tmp[16];
+                    int i = 0;
                     if (v == 0) tmp[i++] = '0';
-                    while (v) { tmp[i++] = "0123456789ABCDEF"[v & 0xF]; v >>= 4; }
-                    while (i--) buf[len++] = tmp[i];
+                    while (v) { tmp[i++] = "0123456789ABCDEF"[v & 0xFu]; v >>= 4; }
+                    while (i < width) { TTY_PUT(zero_pad ? '0' : ' '); width--; }
+                    while (i--) TTY_PUT(tmp[i]);
                     break;
                 }
-                case 'c': buf[len++] = (char)va_arg(args, int); break;
-                default:  buf[len++] = *fmt; break;
+                case 'c': {
+                    int c = va_arg(args, int);
+                    TTY_PUT(c);
+                    break;
+                }
+                default: {
+                    /* 未知格式：原样保留，避免吞掉字符或参数。 */
+                    TTY_PUT('%');
+                    TTY_PUT(*fmt);
+                    break;
+                }
             }
         } else {
-            buf[len++] = *fmt;
+            TTY_PUT(*fmt);
         }
         fmt++;
     }
     buf[len] = '\0';
     return len;
+
+#undef TTY_PUT
 }
 
 /* ------------------------------------------------------------

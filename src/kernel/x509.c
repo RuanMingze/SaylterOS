@@ -795,6 +795,66 @@ int x509_verify_message(const struct X509Cert *cert,
                                 digest, 32, CRYPTO_HASH_SHA256);
     }
 
+    if (sig_alg == X509_SIG_RSA_PKCS1_SHA1 &&
+        cert->key_type == X509_KEY_RSA) {
+        const uint8_t *n = 0;
+        const uint8_t *e = 0;
+        uint32_t n_len = 0;
+        uint32_t e_len = 0;
+        if (!rsa_public_key(cert, &n, &n_len, &e, &e_len)) return 0;
+        uint8_t digest[20];
+        sha1_buf(message, message_len, digest);
+        return rsa_verify_pkcs1(n, n_len, e, e_len, sig, sig_len,
+                                digest, 20, CRYPTO_HASH_SHA1);
+    }
+
+    if (sig_alg == X509_SIG_RSA_PKCS1_SHA384 &&
+        cert->key_type == X509_KEY_RSA) {
+        const uint8_t *n = 0;
+        const uint8_t *e = 0;
+        uint32_t n_len = 0;
+        uint32_t e_len = 0;
+        if (!rsa_public_key(cert, &n, &n_len, &e, &e_len)) return 0;
+        uint8_t digest[48];
+        sha384_buf(message, message_len, digest);
+        return rsa_verify_pkcs1(n, n_len, e, e_len, sig, sig_len,
+                                digest, 48, CRYPTO_HASH_SHA384);
+    }
+
+    if (sig_alg == X509_SIG_RSA_PKCS1_SHA512 &&
+        cert->key_type == X509_KEY_RSA) {
+        const uint8_t *n = 0;
+        const uint8_t *e = 0;
+        uint32_t n_len = 0;
+        uint32_t e_len = 0;
+        if (!rsa_public_key(cert, &n, &n_len, &e, &e_len)) return 0;
+        uint8_t digest[64];
+        sha512_buf(message, message_len, digest);
+        return rsa_verify_pkcs1(n, n_len, e, e_len, sig, sig_len,
+                                digest, 64, CRYPTO_HASH_SHA512);
+    }
+
+    if (sig_alg == X509_SIG_ECDSA_SHA1 &&
+        cert->key_type == X509_KEY_EC) {
+        int curve = 0;
+        uint8_t qx[48];
+        uint8_t qy[48];
+        uint8_t r[48];
+        uint8_t s[48];
+        if (!ec_public_key(cert, &curve, qx, qy)) return 0;
+        uint32_t coord = (curve == 256) ? 32u : 48u;
+        if (!parse_ecdsa_signature(sig, sig_len, r, s, coord)) return 0;
+
+        uint8_t digest[48];
+        x_memzero(digest, sizeof(digest));
+        uint8_t sha1_digest[20];
+        sha1_buf(message, message_len, sha1_digest);
+        x_memcpy(digest + coord - 20, sha1_digest, 20);
+
+        if (curve == 256) return ecdsa_p256_verify_digest(r, s, digest, qx, qy);
+        return ecdsa_p384_verify_digest(r, s, digest, qx, qy);
+    }
+
     if (sig_alg == X509_SIG_ECDSA_P256_SHA256 &&
         cert->key_type == X509_KEY_EC) {
         int curve = 0;
@@ -1096,5 +1156,277 @@ int x509_verify_chain(struct X509Cert *chain, int count, const char *host,
         }
     }
 
+    return 1;
+}
+
+/* ============================================================
+ * 证书展示信息
+ * ============================================================ */
+
+static const uint8_t OID_ATTR_CN[] = { 0x55, 0x04, 0x03 };
+static const uint8_t OID_ATTR_C[]  = { 0x55, 0x04, 0x06 };
+static const uint8_t OID_ATTR_L[]  = { 0x55, 0x04, 0x07 };
+static const uint8_t OID_ATTR_ST[] = { 0x55, 0x04, 0x08 };
+static const uint8_t OID_ATTR_O[]  = { 0x55, 0x04, 0x0A };
+static const uint8_t OID_ATTR_OU[] = { 0x55, 0x04, 0x0B };
+
+static void text_put(char *out, int cap, int *pos, const char *s) {
+    for (int i = 0; s[i] && *pos < cap - 1; i++) out[(*pos)++] = s[i];
+    out[*pos] = '\0';
+}
+
+static const char *attr_label(const uint8_t *oid, uint32_t len) {
+    if (oid_eq(oid, len, OID_ATTR_CN, sizeof(OID_ATTR_CN))) return "CN";
+    if (oid_eq(oid, len, OID_ATTR_C, sizeof(OID_ATTR_C))) return "C";
+    if (oid_eq(oid, len, OID_ATTR_L, sizeof(OID_ATTR_L))) return "L";
+    if (oid_eq(oid, len, OID_ATTR_ST, sizeof(OID_ATTR_ST))) return "ST";
+    if (oid_eq(oid, len, OID_ATTR_O, sizeof(OID_ATTR_O))) return "O";
+    if (oid_eq(oid, len, OID_ATTR_OU, sizeof(OID_ATTR_OU))) return "OU";
+    return 0;
+}
+
+/* 把 Name（RDNSequence）格式化成 "CN=..., O=..., C=..."。 */
+static void name_to_string(const uint8_t *tlv, uint32_t tlv_len,
+                           char *out, int cap) {
+    out[0] = '\0';
+    if (!tlv || tlv_len == 0) return;
+
+    const uint8_t *seq = 0;
+    uint32_t seq_len = 0;
+    uint32_t seq_total = 0;
+    if (!der_expect(tlv, tlv_len, 0x30, &seq, &seq_len, &seq_total)) return;
+
+    int pos = 0;
+    uint32_t off = 0;
+
+    while (off < seq_len) {
+        const uint8_t *set = 0;
+        uint32_t set_len = 0;
+        uint32_t set_total = 0;
+        if (!der_expect(seq + off, seq_len - off, 0x31,
+                        &set, &set_len, &set_total)) break;
+
+        uint32_t inner = 0;
+        while (inner < set_len) {
+            const uint8_t *rdn = 0;
+            uint32_t rdn_len = 0;
+            uint32_t rdn_total = 0;
+            if (!der_expect(set + inner, set_len - inner, 0x30,
+                            &rdn, &rdn_len, &rdn_total)) break;
+
+            const uint8_t *oid = 0;
+            uint32_t oid_len = 0;
+            uint32_t oid_total = 0;
+            if (der_expect(rdn, rdn_len, 0x06, &oid, &oid_len, &oid_total)) {
+                const char *label = attr_label(oid, oid_len);
+                uint32_t tag = 0;
+                const uint8_t *v = 0;
+                uint32_t vl = 0;
+                uint32_t vt = 0;
+
+                if (label &&
+                    der_next(rdn + oid_total, rdn_len - oid_total,
+                             &tag, &v, &vl, &vt)) {
+                    if (pos > 0) text_put(out, cap, &pos, ", ");
+                    text_put(out, cap, &pos, label);
+                    text_put(out, cap, &pos, "=");
+
+                    if (tag == 0x1E) {
+                        for (uint32_t i = 0; i + 1 < vl; i += 2) {
+                            char ch = (char)v[i + 1];
+                            if (v[i] == 0 && ch) {
+                                char s[2] = { ch, 0 };
+                                text_put(out, cap, &pos, s);
+                            }
+                        }
+                    } else {
+                        for (uint32_t i = 0; i < vl; i++) {
+                            char ch = (char)v[i];
+                            if (ch < 32 || ch > 126) ch = '?';
+                            char s[2] = { ch, 0 };
+                            text_put(out, cap, &pos, s);
+                        }
+                    }
+                }
+            }
+
+            inner += rdn_total;
+        }
+
+        off += set_total;
+    }
+}
+
+static void san_to_string(const uint8_t *tlv, uint32_t tlv_len,
+                          char *out, int cap) {
+    out[0] = '\0';
+    if (!tlv || tlv_len == 0) return;
+
+    const uint8_t *seq = 0;
+    uint32_t seq_len = 0;
+    uint32_t seq_total = 0;
+    if (!der_expect(tlv, tlv_len, 0x30, &seq, &seq_len, &seq_total)) return;
+
+    int pos = 0;
+    uint32_t off = 0;
+
+    while (off < seq_len) {
+        uint32_t tag = 0;
+        const uint8_t *v = 0;
+        uint32_t vl = 0;
+        uint32_t vt = 0;
+        if (!der_next(seq + off, seq_len - off, &tag, &v, &vl, &vt)) break;
+
+        if (pos > 0) text_put(out, cap, &pos, ", ");
+
+        if (tag == 0x82) {
+            for (uint32_t i = 0; i < vl; i++) {
+                char ch = (char)v[i];
+                if (ch < 32 || ch > 126) ch = '?';
+                char s[2] = { ch, 0 };
+                text_put(out, cap, &pos, s);
+            }
+        } else if (tag == 0x87 && vl == 4) {
+            char ip[20];
+            int q = 0;
+            for (int i = 0; i < 4; i++) {
+                unsigned int part = v[i];
+                char num[4];
+                int n = 0;
+                if (part == 0) num[n++] = '0';
+                while (part > 0) {
+                    num[n++] = (char)('0' + (part % 10u));
+                    part /= 10u;
+                }
+                while (n > 0) ip[q++] = num[--n];
+                if (i < 3) ip[q++] = '.';
+            }
+            ip[q] = '\0';
+            text_put(out, cap, &pos, ip);
+        } else {
+            text_put(out, cap, &pos, "(other)");
+        }
+
+        off += vt;
+    }
+}
+
+static void civil_from_days(int64_t z, int *year, int *month, int *day) {
+    z += 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    int64_t doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t y = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153;
+    int64_t d = doy - (153 * mp + 2) / 5 + 1;
+    int64_t m = mp + (mp < 10 ? 3 : -9);
+    y += (m <= 2);
+
+    *year = (int)y;
+    *month = (int)m;
+    *day = (int)d;
+}
+
+void x509_format_time(uint32_t when, char *out, int cap) {
+    if (!out || cap < 24) {
+        if (out && cap > 0) out[0] = '\0';
+        return;
+    }
+
+    int64_t days = (int64_t)when / 86400;
+    uint32_t rem = when % 86400u;
+    int y = 1970, m = 1, d = 1;
+    civil_from_days(days, &y, &m, &d);
+
+    int hh = (int)(rem / 3600u);
+    int mm = (int)((rem % 3600u) / 60u);
+    int ss = (int)(rem % 60u);
+
+    int p = 0;
+    int vals[6] = { y, m, d, hh, mm, ss };
+    int widths[6] = { 4, 2, 2, 2, 2, 2 };
+    const char *seps[6] = { "-", "-", " ", ":", ":", "" };
+
+    for (int i = 0; i < 6; i++) {
+        int v = vals[i];
+        char tmp[12];
+        int n = 0;
+        if (v == 0) tmp[n++] = '0';
+        while (v > 0) {
+            tmp[n++] = (char)('0' + (v % 10));
+            v /= 10;
+        }
+        while (n < widths[i]) tmp[n++] = '0';
+        while (n > 0 && p < cap - 1) out[p++] = tmp[--n];
+        for (int k = 0; seps[i][k] && p < cap - 1; k++) out[p++] = seps[i][k];
+    }
+
+    const char *utc = " UTC";
+    for (int i = 0; utc[i] && p < cap - 1; i++) out[p++] = utc[i];
+    out[p] = '\0';
+}
+
+int x509_rsa_public_key(const struct X509Cert *cert,
+                        const uint8_t **n, uint32_t *n_len,
+                        const uint8_t **e, uint32_t *e_len) {
+    return rsa_public_key(cert, n, n_len, e, e_len);
+}
+
+int x509_ec_public_key(const struct X509Cert *cert, int *curve,
+                       uint8_t qx[48], uint8_t qy[48]) {
+    return ec_public_key(cert, curve, qx, qy);
+}
+
+int x509_cert_info(const struct X509Cert *cert, struct X509Info *out) {
+    if (!cert || !out) return 0;
+    x_memzero(out, (uint32_t)sizeof(*out));
+
+    name_to_string(cert->subject, cert->subject_len,
+                   out->subject, (int)sizeof(out->subject));
+    name_to_string(cert->issuer, cert->issuer_len,
+                   out->issuer, (int)sizeof(out->issuer));
+
+    if (cert->cn && cert->cn_len) {
+        uint32_t n = cert->cn_len;
+        if (n > sizeof(out->common_name) - 1) n = sizeof(out->common_name) - 1;
+        for (uint32_t i = 0; i < n; i++) {
+            char ch = (char)cert->cn[i];
+            if (ch < 32 || ch > 126) ch = '?';
+            out->common_name[i] = ch;
+        }
+        out->common_name[n] = '\0';
+    }
+
+    san_to_string(cert->san, cert->san_len, out->san, (int)sizeof(out->san));
+
+    out->not_before = cert->not_before;
+    out->not_after = cert->not_after;
+    out->key_type = cert->key_type;
+
+    if (cert->key_type == X509_KEY_RSA) {
+        const uint8_t *n = 0;
+        const uint8_t *e = 0;
+        uint32_t n_len = 0;
+        uint32_t e_len = 0;
+        if (rsa_public_key(cert, &n, &n_len, &e, &e_len)) {
+            out->key_bits = (int)(n_len * 8u);
+        }
+    } else if (cert->key_type == X509_KEY_EC) {
+        int curve = 0;
+        uint8_t qx[48];
+        uint8_t qy[48];
+        if (ec_public_key(cert, &curve, qx, qy)) {
+            out->key_bits = curve;
+        }
+    }
+
+    if (cert->subject_len == cert->issuer_len &&
+        cert->subject && cert->issuer &&
+        x_memcmp(cert->subject, cert->issuer, cert->subject_len) == 0) {
+        out->self_signed = 1;
+    }
+
+    sha256_buf(cert->der, cert->der_len, out->fingerprint);
     return 1;
 }

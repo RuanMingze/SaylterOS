@@ -80,10 +80,50 @@ int x509_hostname_match(const struct X509Cert *cert, const char *host);
 /* 当前 UTC 时间（CMOS RTC，秒）。 */
 uint32_t x509_now_unix(void);
 
-/* 签名算法编号（TLS 1.3 signature_scheme）。 */
-#define X509_SIG_RSA_PSS_RSAE_SHA256 0x0804
+/* ============================================================
+ * 证书展示信息（浏览器证书面板使用）
+ * ============================================================ */
+
+#define X509_TEXT_MAX 192
+
+struct X509Info {
+    char subject[X509_TEXT_MAX];
+    char issuer[X509_TEXT_MAX];
+    char common_name[X509_TEXT_MAX];
+    char san[256];
+    uint32_t not_before;
+    uint32_t not_after;
+    int key_type;          /* X509_KEY_* */
+    int key_bits;
+    int self_signed;
+    uint8_t fingerprint[32];   /* SHA-256(DER) */
+};
+
+/* 提取展示字段。成功返回 1。 */
+int x509_cert_info(const struct X509Cert *cert, struct X509Info *out);
+
+/* 取出 RSA 证书公钥（大端 n/e，指向证书内部缓冲）。 */
+int x509_rsa_public_key(const struct X509Cert *cert,
+                        const uint8_t **n, uint32_t *n_len,
+                        const uint8_t **e, uint32_t *e_len);
+
+/* 取出 EC 证书公钥曲线（256/384）与坐标。 */
+int x509_ec_public_key(const struct X509Cert *cert, int *curve,
+                       uint8_t qx[48], uint8_t qy[48]);
+
+/* 把 unix 秒格式化成 "YYYY-MM-DD HH:MM:SS UTC"（cap >= 24）。 */
+void x509_format_time(uint32_t when, char *out, int cap);
+
+/* 签名算法编号（TLS signature_scheme）。 */
+#define X509_SIG_RSA_PKCS1_SHA1      0x0201
+#define X509_SIG_ECDSA_SHA1          0x0203
 #define X509_SIG_RSA_PKCS1_SHA256    0x0401
 #define X509_SIG_ECDSA_P256_SHA256   0x0403
+#define X509_SIG_RSA_PKCS1_SHA384    0x0501
 #define X509_SIG_ECDSA_P384_SHA384   0x0503
+#define X509_SIG_RSA_PKCS1_SHA512    0x0601
+#define X509_SIG_RSA_PSS_RSAE_SHA256 0x0804
+#define X509_SIG_RSA_PSS_RSAE_SHA384 0x0805
+#define X509_SIG_RSA_PSS_RSAE_SHA512 0x0806
 
 #endif /* X509_H */

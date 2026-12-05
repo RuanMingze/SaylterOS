@@ -20,6 +20,10 @@ int ehci_msc_present(void);
 int ehci_msc_read(uint32_t lba, uint8_t *buf);
 int ehci_msc_write(uint32_t lba, const uint8_t *buf);
 
+/* 批量扇区读写（READ(10)/WRITE(10) 多扇区）。 */
+int ehci_msc_read_multi(uint32_t lba, uint32_t count, uint8_t *buf);
+int ehci_msc_write_multi(uint32_t lba, uint32_t count, const uint8_t *buf);
+
 /* SCSI SYNCHRONIZE CACHE(10)：把设备写缓存刷到介质。 */
 int ehci_msc_flush(void);
 
@@ -28,6 +32,9 @@ uint32_t ehci_msc_total_sectors(void);
 void ehci_msc_stats(uint32_t *reads, uint32_t *writes);
 
 const char *ehci_msc_name(void);
+
+/* 打印控制器/端口/legacy hand-off 诊断（systeminfo 使用）。 */
+void ehci_msc_diag(void);
 
 #ifdef __cplusplus
 }

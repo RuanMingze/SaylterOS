@@ -49,7 +49,11 @@ param(
     [int]$HellDiskGB = 512,
     [int]$MemoryMB = 256,
     [int]$Smp = 3,
-    [string]$Image = ''
+    [string]$Image = '',
+    # 硬件加速：默认 TCG（纯软件模拟）。Windows 上可用 whpx（需开启
+    # “Windows 虚拟机监控程序平台”），端口 I/O 与 rep 指令快一个数量级。
+    [ValidateSet('tcg','whpx')]
+    [string]$Accel = 'tcg'
 )
 
 $ErrorActionPreference = 'Stop'

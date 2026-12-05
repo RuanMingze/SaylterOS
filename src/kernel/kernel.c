@@ -10,10 +10,12 @@
 #include "acpi.h"
 #include "acpica_glue.h"
 #include "vbe.h"
+#include "ui.h"
 #include "gpu.h"
 #include "blk.h"
 #include "smp.h"
 #include "debug.h"
+#include "boot_screen.h"
 
 /* linker.ld 定义的 BSS 边界 */
 extern char _bss_start[];
@@ -23,98 +25,114 @@ static void kernel_delay(uint32_t count) {
     while (count--) __asm__ volatile ("nop");
 }
 
-/* PC 蜂鸣器在不少主板上不存在（无蜂鸣器/无源），这里不再依赖声音；
- * 进度改用帧缓冲左下角的彩色方块（debug_progress），屏幕可见即可。 */
-
-static void kernel_print_centered(const char *text, uint16_t row, uint8_t color) {
-    uint16_t len = 0;
-    while (text[len] != '\0') {
-        len++;
-    }
-    uint16_t cols = tty_get_cols();
-    if (row >= tty_get_rows()) return;
-    uint16_t x = (len < cols) ? (uint16_t)((cols - len) / 2) : 0;
-    tty_set_color(color);
-    tty_set_cursor(x, row);
-    /* 整行一次性批量绘制，避免每个字符都做一次帧缓冲回写 */
-    tty_begin_batch();
-    while (*text) {
-        tty_putchar(*text++);
-    }
-    tty_end_batch();
-}
-
-static void kernel_draw_logo(void) {
-    static const char *logo[] = {
-        "  _____              _ _          _____ _____ ______ ",
-        " / ____|            | | |        / ____| ____|  ____|",
-        "| (___   __ _  ___  | | |_ ___  | (___ | |__ | |__   ",
-        " \\___ \\ / _` |/ _ \\ | | __/ _ \\  \\___ \\|  __||  __|  ",
-        " ____) | (_| |  __/ | | || (_) | ____) | |___| |     ",
-        "|_____/ \\__,_|\\___| |_|\\__\\___/ |_____/|_____|_|     ",
-        "  [ SAYLTER OPERATING SYSTEM ] v0.3 Beta2 - TTY Shell   ",
-        NULL
-    };
-
-    /* 整块启动画面按屏幕高度垂直居中 */
-    uint16_t rows = tty_get_rows();
-    uint16_t top = (rows > 18) ? (uint16_t)((rows - 18) / 2) : 1;
-    if (top < 1) top = 1;
-
-    for (int i = 0; logo[i] != NULL; i++) {
-        kernel_print_centered(logo[i], (uint16_t)(top + i), 0x0A);
-    }
-}
-
-static uint16_t kernel_boot_top(void) {
-    uint16_t rows = tty_get_rows();
-    uint16_t top = (rows > 18) ? (uint16_t)((rows - 18) / 2) : 1;
-    if (top < 1) top = 1;
-    return top;
-}
+/* PC 蜂鸣器在不少主板上不存在（无蜂鸣器/无源），这里不再依赖声音。
+ * 启动画面统一为"上方 Logo + 下方旋转圆点"，与 GUI 开机画面同一套视觉。 */
 
 /* ACPI 最小支持（S5 / 电源键）与 AML 解释器初始化。
- * 特意放在启动画面播放期间完成：日志只走 COM1，屏幕上不出现
- * ACPI 初始化信息，启动界面保持干净且不会被日志淹没。 */
+ * 日志只走串口；此时屏幕输出已静音，启动画面保持干净。 */
 static void kernel_boot_acpi(void) {
     (void)acpi_init();
     (void)acpica_init();
 }
 
-static void kernel_loading_anim(void) {
-    static const char frames[] = "/-\\|";
-    uint16_t rows = tty_get_rows();
-    uint16_t cols = tty_get_cols();
-    uint16_t base_row = (uint16_t)(kernel_boot_top() + 9);
-    if (base_row >= rows) base_row = (uint16_t)(rows - 1);
+/* 整数平方根：用于画实心圆/圆环，避免浮点（构建禁用 SSE）。 */
+static int kernel_isqrt(int v) {
+    int r = 0;
+    while ((r + 1) * (r + 1) <= v) r++;
+    return r;
+}
 
-    uint16_t label_x = (cols > 7) ? (uint16_t)((cols - 7) / 2 - 1) : 0;
-    uint16_t spin_x = (uint16_t)(label_x + 8);
+static void kernel_fill_circle(int cx, int cy, int r, uint32_t color) {
+    for (int dy = -r; dy <= r; dy++) {
+        int half = kernel_isqrt(r * r - dy * dy);
+        if (half <= 0) continue;
+        vbe_fill_rect((uint16_t)(cx - half), (uint16_t)(cy + dy),
+                      (uint16_t)(half * 2), 1, color);
+    }
+}
 
-    tty_clear_row(base_row, 0x00);
-    tty_set_cursor(label_x, base_row);
-    tty_set_color(0x0E);
-    printk("BOOTING");
+/* 一帧：黑底 + 居中旋转圆点 + 阶段文字 + 进度条。
+ * 供各个启动阶段复用，避免早期画面停在最后一帧后长时间不再更新。 */
+void boot_screen_stage(const char *label, int percent) {
+    int w = (int)vbe_current.width;
+    int h = (int)vbe_current.height;
+    if (!vbe_is_enabled() || w <= 0 || h <= 0) return;
 
-    for (int i = 0; i < 16; i++) {
-        tty_set_cursor(spin_x, base_row);
-        tty_putchar(frames[i % 4]);
-        kernel_delay(1000000);
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
 
-        /* 第 4 帧后完成 ACPI / AML 初始化：
-         * 初始化耗时被启动动画吸收，用户看到的是持续转圈的启动界面。 */
-        if (i == 3) {
-            kernel_boot_acpi();
-        }
+    vbe_fill_rect(0, 0, (uint16_t)w, (uint16_t)h, 0x000000);
 
-        if (i + 1 < 16) {
-            tty_set_cursor(spin_x, base_row);
-            tty_putchar(' ');
+    static const int dx[8] = { 100, 71, 0, -71, -100, -71, 0, 71 };
+    static const int dy[8] = { 0, 71, 100, 71, 0, -71, -100, -71 };
+    static int spin = 0;
+    int scx = w / 2;
+    int scy = h / 2 - 90;
+    for (int i = 7; i >= 0; i--) {
+        int phase = (spin - i) & 7;
+        if (phase < 0) phase += 8;
+        int level = 245 - phase * 26;
+        if (level < 40) level = 40;
+        uint32_t color = ((uint32_t)level << 16) |
+                         ((uint32_t)level << 8) | (uint32_t)level;
+        kernel_fill_circle(scx + dx[i] * 46 / 100,
+                           scy + dy[i] * 46 / 100, 5, color);
+    }
+    spin++;
+
+    if (label) {
+        int tw = ui_text_width(label);
+        ui_text_transparent(scx - tw / 2, h / 2 - 10, label, 0xB8B8B8);
+    }
+
+    int bw = 520;
+    if (bw > w - 80) bw = w - 80;
+    if (bw < 120) bw = 120;
+    int bx = scx - bw / 2;
+    int by = h / 2 + 60;
+    int bh = 18;
+
+    ui_round_fill((ui_rect){ bx, by, bw, bh }, 9, 0x242424);
+    int fill = bw * percent / 100;
+    if (fill > 0) {
+        ui_round_fill((ui_rect){ bx, by, fill, bh }, 9, 0xE4572E);
+        if (fill > 8) {
+            ui_round_fill((ui_rect){ bx + 3, by + 3, fill - 6, bh / 2 },
+                          4, 0xF06A43);
         }
     }
 
-    tty_clear_row(base_row, 0x00);
-    tty_set_cursor(0, (uint16_t)(base_row + 1));
+    char pct[8];
+    int p = 0;
+    if (percent >= 100) {
+        pct[p++] = '1';
+        pct[p++] = '0';
+        pct[p++] = '0';
+    } else {
+        if (percent >= 10) pct[p++] = (char)('0' + percent / 10);
+        pct[p++] = (char)('0' + percent % 10);
+    }
+    pct[p++] = '%';
+    pct[p] = '\0';
+    int pw = ui_text_width(pct);
+    ui_text_transparent(scx - pw / 2, by + 34, pct, 0xE6E6E6);
+
+    ui_swap();
+
+    /* 疯狂模式：每帧把 LFB 与 backbuffer 缩略图裸写到启动盘。
+     * 未开启 SAYLTER_CRAZY 时这里是空内联，无额外开销。 */
+    debug_crazy_tick();
+}
+
+/* 启动画面 + 在动画期间完成 ACPI/AML 初始化。 */
+static void kernel_splash_run(void) {
+    if (!vbe_is_enabled()) return;
+    for (int i = 0; i < 24; i++) {
+        int pct = 6 + i * 16 / 23;
+        boot_screen_stage("Initializing hardware", pct);
+        if (i == 4) kernel_boot_acpi();
+        kernel_delay(1500000);
+    }
 }
 
 /* 在 asm _start 之前调用，清 BSS — 按指针宽度快速清零
@@ -148,33 +166,23 @@ void kernel_main(void) {
     outb(0x3F8 + 3, 0x03);   /* DLAB off, 8N1 */
     outb(0x3F8 + 1, 0x00);   /* interrupts off */
 
-    /* 真机无蜂鸣器：进度改由帧缓冲左下角的色块表示。
-     * 第 0 块亮起 = 已进入 C 内核并且 vbe_init 完成。 */
+    /* 启动图形栈：VBE → GPU → 文本控制台。
+     * 屏幕输出随后静音，内核日志只走串口，屏幕上只保留图形启动画面。 */
     vbe_init();
-    debug_progress(0);
-    /* GPU 探测必须在 tty 之前：LFB 要先标成写合并，否则后面
-     * 每一次上屏都是逐行 uncached 写。失败不影响启动。 */
     gpu_init();
-    debug_progress(1);
     tty_init();
-    debug_progress(2);
+    tty_set_screen_output(0);
+    boot_screen_stage("Starting SaylterOS", 4);
 
     /* 调试模式：在正常内核启动之前运行早期控制台。
      * 此时 SlyzFS 尚未挂载；用户输入 next 后才继续下面的启动流程。 */
     debug_early_console();
 
-    /* --- 启动动画：C 内核加载中 --- */
-    kernel_draw_logo();
-    kernel_loading_anim();
-
-    /* --- 启动信息 --- */
-    uint16_t info_row = (uint16_t)(kernel_boot_top() + 12);
-    if (info_row >= tty_get_rows()) info_row = (uint16_t)(tty_get_rows() - 1);
-    tty_set_cursor(0, info_row);
-    tty_set_color(0x0F);
-    printk("[KERNEL] SaylterOS C Kernel v0.3 Beta2 booted!\n");
-    printk("[KERNEL] Running in 64-bit long mode\n");
-    printk("[KERNEL] Interrupts enabled (PIC remapped to 0x20)\n");
+    /* --- 早期启动画面：黑底 + 居中旋转进度 ---
+     * 取代 boot/stage2/pm 的 VGA 文字与内核日志；不渲染 Logo。
+     * ACPI/AML 初始化在动画期间完成，之后由 shell_main 恢复
+     * 经典 ASCII banner + 启动信息 + 登录。 */
+    kernel_splash_run();
 
     /* --- 多核 ---
      * 解析 MADT -> 初始化 BSP LAPIC -> INIT-SIPI-SIPI 拉起所有 AP。
@@ -194,6 +202,7 @@ void kernel_main(void) {
     } else {
         printk("[KERNEL] SMP: single-core mode (no MADT or one CPU)\n");
     }
+    boot_screen_stage("Starting processors", 30);
 
     if (vbe_is_enabled()) {
         printk("[KERNEL] VBE %ux%u %ubpp @ phys 0x%x\n",
@@ -213,6 +222,7 @@ void kernel_main(void) {
      * printk（tty 已就绪）。硬件不存在或自测失败时 gpu_start 直接
      * 返回 0，图形栈继续走原来的 CPU 路径。 */
     gpu_start();
+    boot_screen_stage("Initializing graphics", 40);
 
     /* --- 块设备后端：USB xHCI MSC 优先，失败回退 ATA PIO ---
      * 必须在 shell_main 之前完成：SlyzFS、auth、swap 都会在 shell
@@ -220,6 +230,7 @@ void kernel_main(void) {
     blk_init();
     debug_storage_ready();
     printk("[KERNEL] block device: %s\n", blk_backend());
+    boot_screen_stage("Detecting storage", 55);
 
     shell_main();
 

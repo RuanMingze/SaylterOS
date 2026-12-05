@@ -1,0 +1,1562 @@
+/* ============================================================
+ * process.c - 进程、用户地址空间、ring 3 与系统调用
+ * ------------------------------------------------------------
+ * Phase 0/1 的目标不是"给应用加配额"，而是建立硬件边界：
+ *
+ *   1. 每个进程独立 PML4（PML4[0] 共享内核映射，用户窗口在
+ *      PML4[128]，VA 0x0000400000000000）。
+ *   2. GDT 增加用户代码/数据段与 64 位 TSS；TSS.RSP0 指向当前
+ *      进程的内核栈，用户态 int 0x80 / 异常会自动切到内核栈。
+ *   3. IDT 中 int 0x80 的门 DPL=3；其余异常入口换成内核自己的
+ *      桩，能区分 CPL：用户态异常只杀进程，内核异常才蓝屏。
+ *   4. 系统调用参数必须做用户指针校验，内核绝不直接信任用户地址。
+ *
+ * 进入/退出用户态的上下文切换在 usermode.asm：
+ *   process_enter(p)          保存内核栈并 iretq 到 ring 3
+ *   process_abort_to_kernel() 从陷阱帧直接恢复内核栈并返回 process_enter
+ *
+ * 该文件不依赖 memcpy/memset（内核是 -ffreestanding -nostdlib）。
+ * ============================================================ */
+
+#include <stdint.h>
+#include <stddef.h>
+#include "process.h"
+#include "vm.h"
+#include "tty.h"
+#include "bsod.h"
+#include "io.h"
+#include "vbe.h"
+#include "keyboard.h"
+#include "cpu.h"
+#include "smp.h"
+#include "apic.h"
+#include "sysreg.h"
+
+/* ---------- 串口（shell.c 提供） ---------- */
+extern void kserial_puts(const char *s);
+extern void kserial_putchar(char c);
+extern void kserial_hex32(uint32_t v);
+extern void kserial_dec32(uint32_t v);
+
+/* ---------- 内嵌 ring3 演示镜像（build.ps1 objcopy 生成） ---------- */
+extern const unsigned char userdemo_blob[];
+extern const unsigned char userdemo_blob_end[];
+extern const unsigned char schedspin_blob[];
+extern const unsigned char schedspin_blob_end[];
+extern const unsigned char schedtalk_blob[];
+extern const unsigned char schedtalk_blob_end[];
+
+/* ---------- usermode.asm ---------- */
+extern int  process_enter(struct Process *p);
+extern void process_abort_to_kernel(struct Process *p, int status)
+    __attribute__((noreturn));
+extern void isr_sched_timer(void);
+extern void isr_sched_ipi(void);
+extern void isr_tlb_ipi(void);
+extern void isr_ap_wake(void);
+
+/* 返回：目标进程的内核栈帧指针（0 = 原样返回当前上下文）。
+ * 用返回值而不是全局变量传递，SMP 下每颗 CPU 互不干扰。 */
+extern uint64_t sched_timer(struct ExcFrame *f);
+extern uint64_t sched_timer_ipi(struct ExcFrame *f);
+
+#define SCHED_SLICE_TICKS  3      /* ~18.2Hz 下约 165ms 一个时间片 */
+#define PROC_RUN_BUDGET    600    /* 单进程 run 的兜底 tick 预算 */
+
+extern void isr_ex0(void),  isr_ex1(void),  isr_ex2(void),  isr_ex3(void);
+extern void isr_ex4(void),  isr_ex5(void),  isr_ex6(void),  isr_ex7(void);
+extern void isr_ex8(void),  isr_ex9(void),  isr_ex10(void), isr_ex11(void);
+extern void isr_ex12(void), isr_ex13(void), isr_ex14(void), isr_ex15(void);
+extern void isr_ex16(void), isr_ex17(void), isr_ex18(void), isr_ex19(void);
+extern void isr_ex20(void), isr_ex21(void), isr_ex22(void), isr_ex23(void);
+extern void isr_ex24(void), isr_ex25(void), isr_ex26(void), isr_ex27(void);
+extern void isr_ex28(void), isr_ex29(void), isr_ex30(void), isr_ex31(void);
+extern void isr_syscall_entry(void);
+
+/* ============================================================
+ * 状态
+ * ============================================================ */
+
+static struct Process g_procs[PROC_MAX] __attribute__((aligned(16)));
+static uint8_t g_kstacks[PROC_MAX][PROC_KSTACK_SIZE] __attribute__((aligned(16)));
+
+static uint8_t g_gdt[SMP_MAX_CPUS][128] __attribute__((aligned(16)));
+static uint8_t g_idt[256 * 16] __attribute__((aligned(16)));
+
+struct Tss64 {
+    uint32_t reserved0;
+    uint64_t rsp0;
+    uint64_t rsp1;
+    uint64_t rsp2;
+    uint64_t reserved1;
+    uint64_t ist[7];
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iomap_base;
+} __attribute__((packed));
+
+/* 每颗 CPU 一个 TSS：ring3 -> ring0 时 CPU 从自己的 TR 取 RSP0。 */
+static struct Tss64 g_tss[SMP_MAX_CPUS] __attribute__((aligned(16)));
+static int g_gdt_loaded[SMP_MAX_CPUS];
+
+static struct ProcessCrash g_crash;
+static ProcessCrashHandler g_crash_handler;
+static int g_ready;
+
+/* 每核调度状态：current / list / deadline 都是 CPU 私有的。 */
+struct CpuSched {
+    struct Process *current;
+    struct Process **list;
+    int      count;
+    struct Process *owner;   /* 保存内核返回上下文的进程 */
+    uint32_t deadline;
+    int      active;
+    int      queue_mode;     /* 1 = 共享队列模式（每进程跑完为止） */
+    uint32_t tick_budget;
+};
+
+static struct CpuSched g_cpu_sched[SMP_MAX_CPUS];
+
+/* 共享批次（process_run_batch_smp）：BSP 发布，任何 CPU 原子领号。 */
+static volatile int g_batch_active;
+static struct Process **g_batch_list;
+static int g_batch_count;
+static volatile int g_batch_next;
+static volatile int g_batch_done;
+static volatile uint32_t g_batch_budget;
+static uint32_t g_cpu_proc_runs[SMP_MAX_CPUS];
+
+static uint32_t g_timer_ticks;
+static uint32_t g_switches;
+static uint64_t g_uptime_ms;            /* 由 IRQ0 累加的单调毫秒数 */
+
+static int cpu_ix(void) {
+    int c = smp_current_cpu();
+    if (c < 0 || c >= SMP_MAX_CPUS) c = 0;
+    return c;
+}
+
+static struct CpuSched *cpu_sched(void) {
+    return &g_cpu_sched[cpu_ix()];
+}
+
+/* usermode.asm 依赖的偏移必须与结构体一致。 */
+_Static_assert(offsetof(struct Process, kernel_rsp) == 0, "kernel_rsp offset");
+_Static_assert(offsetof(struct Process, cr3) == 8, "cr3 offset");
+_Static_assert(offsetof(struct Process, kernel_cr3) == 16, "kernel_cr3 offset");
+_Static_assert(offsetof(struct Process, user_rip) == 24, "user_rip offset");
+_Static_assert(offsetof(struct Process, user_rsp) == 32, "user_rsp offset");
+_Static_assert(offsetof(struct Process, user_rflags) == 40, "rflags offset");
+_Static_assert(offsetof(struct Process, user_cs) == 48, "user_cs offset");
+_Static_assert(offsetof(struct Process, user_ss) == 56, "user_ss offset");
+_Static_assert(sizeof(struct Tss64) == 104, "Tss64 size");
+
+/* ============================================================
+ * 基础工具
+ * ============================================================ */
+
+static uint64_t proc_read_cr3(void) {
+    uint64_t v;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(v));
+    return v;
+}
+
+static void proc_write_cr3(uint64_t v) {
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(v) : "memory");
+}
+
+static uint64_t proc_read_cr2(void) {
+    uint64_t v;
+    __asm__ volatile ("mov %%cr2, %0" : "=r"(v));
+    return v;
+}
+
+static void proc_memcpy(void *dst, const void *src, uint32_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (uint32_t i = 0; i < n; i++) d[i] = s[i];
+}
+
+static void proc_strcpy(char *dst, const char *src, uint32_t cap) {
+    uint32_t i = 0;
+    if (cap == 0) return;
+    while (src && src[i] && i + 1u < cap) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+/* ============================================================
+ * GDT / TSS
+ * ============================================================ */
+
+static void gdt_write64(uint8_t *gdt, uint32_t index, uint64_t value) {
+    uint8_t *p = gdt + (size_t)index * 8u;
+    for (int i = 0; i < 8; i++) {
+        p[i] = (uint8_t)(value >> (i * 8));
+    }
+}
+
+static void gdt_write_tss(uint8_t *gdt, uint32_t index, uint64_t base, uint32_t limit) {
+    uint8_t *d = gdt + (size_t)index * 8u;
+    d[0] = (uint8_t)(limit & 0xFFu);
+    d[1] = (uint8_t)((limit >> 8) & 0xFFu);
+    d[2] = (uint8_t)(base & 0xFFu);
+    d[3] = (uint8_t)((base >> 8) & 0xFFu);
+    d[4] = (uint8_t)((base >> 16) & 0xFFu);
+    d[5] = 0x89u;                       /* P=1, DPL=0, 64 位可用 TSS */
+    d[6] = (uint8_t)((limit >> 16) & 0x0Fu);
+    d[7] = (uint8_t)((base >> 24) & 0xFFu);
+    d[8] = (uint8_t)((base >> 32) & 0xFFu);
+    d[9] = (uint8_t)((base >> 40) & 0xFFu);
+    d[10] = (uint8_t)((base >> 48) & 0xFFu);
+    d[11] = (uint8_t)((base >> 56) & 0xFFu);
+    d[12] = 0;
+    d[13] = 0;
+    d[14] = 0;
+    d[15] = 0;
+}
+
+/* 为指定 CPU 构造 GDT（TSS 指向该 CPU 的 g_tss[cpu]）。 */
+static void gdt_build(int cpu) {
+    uint8_t *gdt = g_gdt[cpu];
+    gdt_write64(gdt, 0, 0);
+    gdt_write64(gdt, 1, 0x00CF9A000000FFFFull);   /* 0x08 32-bit code */
+    gdt_write64(gdt, 2, 0x00CF92000000FFFFull);   /* 0x10 32-bit data */
+    gdt_write64(gdt, 3, 0x00AF9A000000FFFFull);   /* 0x18 64-bit kernel code */
+    gdt_write64(gdt, 4, 0x00CF92000000FFFFull);   /* 0x20 kernel data */
+    gdt_write64(gdt, 5, 0x00CFF2000000FFFFull);   /* 0x28 user data  DPL3 */
+    gdt_write64(gdt, 6, 0x00AFFA000000FFFFull);   /* 0x30 user code  DPL3 */
+    gdt_write_tss(gdt, 7, (uint64_t)(uintptr_t)&g_tss[cpu], sizeof(struct Tss64) - 1u);
+}
+
+/* 在当前 CPU 上加载 GDT 并（首次）加载 TR。 */
+static void gdt_load(int cpu) {
+    gdt_build(cpu);
+
+    struct {
+        uint16_t limit;
+        uint64_t base;
+    } __attribute__((packed)) gdtr;
+
+    gdtr.limit = 9u * 8u - 1u;               /* 9 个描述符（TSS 占 2 个） */
+    gdtr.base = (uint64_t)(uintptr_t)g_gdt[cpu];
+    __asm__ volatile ("lgdt %0" : : "m"(gdtr) : "memory");
+
+    if (!g_gdt_loaded[cpu]) {
+        uint16_t tss_sel = 0x38;
+        __asm__ volatile ("ltr %0" : : "m"(tss_sel) : "memory");
+        g_gdt_loaded[cpu] = 1;
+    }
+}
+
+static void tss_set_rsp0(uint64_t top) {
+    int cpu = cpu_ix();
+    g_tss[cpu].rsp0 = top;
+}
+
+/* ============================================================
+ * IDT
+ * ============================================================ */
+
+static void idt_set(uint32_t vec, uint64_t handler, uint16_t cs, uint8_t attr) {
+    uint8_t *d = g_idt + (size_t)vec * 16u;
+    d[0] = (uint8_t)(handler & 0xFFu);
+    d[1] = (uint8_t)((handler >> 8) & 0xFFu);
+    d[2] = (uint8_t)(cs & 0xFFu);
+    d[3] = (uint8_t)((cs >> 8) & 0xFFu);
+    d[4] = 0;                               /* IST */
+    d[5] = attr;
+    d[6] = (uint8_t)((handler >> 16) & 0xFFu);
+    d[7] = (uint8_t)((handler >> 24) & 0xFFu);
+    d[8] = (uint8_t)((handler >> 32) & 0xFFu);
+    d[9] = (uint8_t)((handler >> 40) & 0xFFu);
+    d[10] = (uint8_t)((handler >> 48) & 0xFFu);
+    d[11] = (uint8_t)((handler >> 56) & 0xFFu);
+    d[12] = 0;
+    d[13] = 0;
+    d[14] = 0;
+    d[15] = 0;
+}
+
+static void idt_use(void);
+
+static void idt_load(void) {
+    static void (*const handlers[32])(void) = {
+        isr_ex0,  isr_ex1,  isr_ex2,  isr_ex3,  isr_ex4,  isr_ex5,
+        isr_ex6,  isr_ex7,  isr_ex8,  isr_ex9,  isr_ex10, isr_ex11,
+        isr_ex12, isr_ex13, isr_ex14, isr_ex15, isr_ex16, isr_ex17,
+        isr_ex18, isr_ex19, isr_ex20, isr_ex21, isr_ex22, isr_ex23,
+        isr_ex24, isr_ex25, isr_ex26, isr_ex27, isr_ex28, isr_ex29,
+        isr_ex30, isr_ex31
+    };
+
+    /* 先复制 pm.asm 建好的 256 项：定时器/键盘/SCI/spurious/IPI
+     * 等运行时中断保持不变，只替换异常与系统调用。 */
+    const uint8_t *src = (const uint8_t *)(uintptr_t)0x60000u;
+    for (uint32_t i = 0; i < sizeof(g_idt); i++) {
+        g_idt[i] = src[i];
+    }
+
+    for (uint32_t v = 0; v < 32u; v++) {
+        idt_set(v, (uint64_t)(uintptr_t)handlers[v], 0x18, 0x8Eu);
+    }
+    /* IRQ0：换成内核自己的抢占调度入口，保留 PIC 特定 EOI 0x60。 */
+    idt_set(0x20, (uint64_t)(uintptr_t)isr_sched_timer, 0x18, 0x8Eu);
+    /* int 0x80：64 位中断门，DPL=3，允许 ring3 调用 */
+    idt_set(0x80, (uint64_t)(uintptr_t)isr_syscall_entry, 0x18, 0xEEu);
+    /* 跨核 TLB shootdown（0xF1）、AP 抢占（0xF3）与并行池唤醒（0xF0） */
+    idt_set(0xF0, (uint64_t)(uintptr_t)isr_ap_wake, 0x18, 0x8Eu);
+    idt_set(0xF1, (uint64_t)(uintptr_t)isr_tlb_ipi, 0x18, 0x8Eu);
+    idt_set(0xF3, (uint64_t)(uintptr_t)isr_sched_ipi, 0x18, 0x8Eu);
+
+    idt_use();
+}
+
+/* AP 上只需要 lidt；IDT 内容由 BSP 在 process_init 里建好。 */
+static void idt_use(void) {
+    struct {
+        uint16_t limit;
+        uint64_t base;
+    } __attribute__((packed)) idtr;
+
+    idtr.limit = (uint16_t)(sizeof(g_idt) - 1u);
+    idtr.base = (uint64_t)(uintptr_t)g_idt;
+    __asm__ volatile ("lidt %0" : : "m"(idtr) : "memory");
+}
+
+/* ============================================================
+ * 生命周期
+ * ============================================================ */
+
+void process_init(void) {
+    if (g_ready) return;
+
+    for (int i = 0; i < PROC_MAX; i++) {
+        struct Process *p = &g_procs[i];
+        p->kernel_rsp = 0;
+        p->cr3 = 0;
+        p->kernel_cr3 = vm_kernel_pml4_phys();
+        p->user_rip = USER_BASE;
+        p->user_rsp = USER_STACK_TOP;
+        p->user_rflags = 0x202u;
+        p->user_cs = USER_CS_SEL;
+        p->user_ss = USER_SS_SEL;
+        p->kernel_stack_top = (uint64_t)(uintptr_t)&g_kstacks[i][PROC_KSTACK_SIZE];
+        p->pid = i;
+        p->state = PROC_FREE;
+        p->exit_code = 0;
+        p->quota = PROC_QUOTA_DEFAULT;
+        p->used_bytes = 0;
+        p->name[0] = '\0';
+    }
+
+    g_crash.valid = 0;
+
+    __asm__ volatile ("cli");
+    gdt_load(0);
+    idt_load();
+    __asm__ volatile ("sti");
+
+    g_ready = 1;
+    kserial_puts("[PROC] ring3 ready: GDT user segments + TSS + int 0x80\r\n");
+    /* 唤醒 AP 让它们加载自己的 GDT/IDT/TSS，准备参与用户调度。 */
+    smp_wake_aps();
+}
+
+/* AP 侧初始化：加载本核 GDT（含本核 TSS）与共享 IDT。
+ * 由 AP 空闲循环在 g_ready 之后调用。 */
+void process_ap_setup(int cpu) {
+    if (cpu < 0 || cpu >= SMP_MAX_CPUS) return;
+    __asm__ volatile ("cli");
+    gdt_load(cpu);
+    idt_use();
+    __asm__ volatile ("sti");
+    kserial_puts("[PROC] AP");
+    kserial_dec32((uint32_t)cpu);
+    kserial_puts(" ring3 ready\r\n");
+}
+
+int process_ready(void) {
+    return g_ready;
+}
+
+struct Process *process_current(void) {
+    return cpu_sched()->current;
+}
+
+struct Process *process_create(const char *name, uint32_t quota) {
+    if (!g_ready) return 0;
+
+    struct Process *p = 0;
+    for (int i = 0; i < PROC_MAX; i++) {
+        if (g_procs[i].state == PROC_FREE) {
+            p = &g_procs[i];
+            break;
+        }
+    }
+    if (!p) return 0;
+
+    p->pid = (int)(p - g_procs);
+    p->state = PROC_READY;
+    p->exit_code = 0;
+    p->quota = quota ? quota : PROC_QUOTA_DEFAULT;
+    p->used_bytes = 0;
+    p->kernel_rsp = 0;
+    p->kernel_cr3 = vm_kernel_pml4_phys();
+    p->user_rip = USER_BASE;
+    /* -8 模拟"call 压入返回地址"后的栈对齐，符合 SysV/Win64 的
+     * 函数入口约定（rsp % 16 == 8）。 */
+    p->user_rsp = USER_STACK_TOP - 8u;
+    p->user_rflags = 0x202u;
+    p->user_cs = USER_CS_SEL;
+    p->user_ss = USER_SS_SEL;
+    p->fb_va = 0;
+    p->fb_size = 0;
+    p->heap_brk = USER_HEAP_BASE;
+    p->teb_va = 0;
+    p->kernel_stack_top = (uint64_t)(uintptr_t)&g_kstacks[p->pid][PROC_KSTACK_SIZE];
+    proc_strcpy(p->name, name ? name : "process", PROC_NAME_MAX);
+
+    /* 初始用户上下文（首次 iretq 前由 process_enter 使用；之后由
+     * 定时器抢占保存/恢复）。 */
+    uint8_t *ctx = (uint8_t *)&p->ctx;
+    for (uint32_t i = 0; i < sizeof(p->ctx); i++) ctx[i] = 0;
+    p->ctx.rip = p->user_rip;
+    p->ctx.rsp = p->user_rsp;
+    p->ctx.cs = p->user_cs;
+    p->ctx.ss = p->user_ss;
+    p->ctx.rflags = p->user_rflags;
+    p->slice_left = SCHED_SLICE_TICKS;
+    p->need_resched = 0;
+    p->ticks_run = 0;
+    cpu_fpu_init(p->fpu);
+
+    p->cr3 = vm_clone_kernel_pml4();
+    if (!p->cr3) {
+        p->state = PROC_FREE;
+        return 0;
+    }
+
+    /* 映射用户栈。代码/数据由 process_load_image 按需映射。 */
+    uint64_t stack_base = USER_STACK_TOP - USER_STACK_SIZE;
+    for (uint32_t off = 0; off < USER_STACK_SIZE; off += VM_PAGE_SIZE) {
+        uint64_t va = stack_base + off;
+        uint32_t frame = vm_frame_alloc();
+        if (!frame) {
+            process_destroy(p);
+            return 0;
+        }
+        if (!vm_map_page(p->cr3, va, frame,
+                         VM_MAP_PRESENT | VM_MAP_WRITE | VM_MAP_USER)) {
+            vm_frame_free(frame);
+            process_destroy(p);
+            return 0;
+        }
+        p->used_bytes += VM_PAGE_SIZE;
+    }
+
+    return p;
+}
+
+int process_map_page(struct Process *p, uint64_t va) {
+    if (!p || !p->cr3) return 0;
+    if (p->quota && p->used_bytes + VM_PAGE_SIZE > p->quota) {
+        return 0;
+    }
+    uint32_t frame = vm_frame_alloc();
+    if (!frame) return 0;
+    if (!vm_map_page(p->cr3, va, frame,
+                     VM_MAP_PRESENT | VM_MAP_WRITE | VM_MAP_USER)) {
+        vm_frame_free(frame);
+        return 0;
+    }
+    p->used_bytes += VM_PAGE_SIZE;
+    return 1;
+}
+
+int process_load_image(struct Process *p, const void *image, uint32_t len) {
+    if (!p || !image || len == 0) return 0;
+
+    const uint8_t *src = (const uint8_t *)image;
+    uint32_t done = 0;
+
+    while (done < len) {
+        uint64_t va = USER_BASE + done;
+        uint64_t page = va & ~(uint64_t)(VM_PAGE_SIZE - 1u);
+        if (!vm_user_page_present(p->cr3, page)) {
+            if (!process_map_page(p, page)) {
+                return 0;
+            }
+        }
+
+        uint32_t phys = vm_user_phys(p->cr3, va);
+        if (!phys) return 0;
+
+        uint32_t in_page = (uint32_t)(VM_PAGE_SIZE - (va & (VM_PAGE_SIZE - 1u)));
+        uint32_t chunk = len - done;
+        if (chunk > in_page) chunk = in_page;
+
+        proc_memcpy((void *)(uintptr_t)phys, src + done, chunk);
+        done += chunk;
+    }
+    return 1;
+}
+
+/* ============================================================
+ * 抢占式调度
+ * ------------------------------------------------------------
+ * 设计取舍：
+ *   - 定时器只在 CPL=3 时抢占；内核态不抢占，避免在任意内核代码
+ *     上保存上下文。内核仍然是可信的、非抢占的执行环境。
+ *   - 切换时把用户上下文复制到 Process.ctx，再在目标进程的内核栈
+ *     顶部重建 5 个硬件 iret 帧（SS/RSP/RFLAGS/CS/RIP），汇编只
+ *     需要把 rsp 换成新帧并 iretq。
+ *   - 所有用户进程共享同一个"内核返回上下文"（调用 process_enter
+ *     的那条内核栈），因此任何时刻都可以退回内核。
+ * ============================================================ */
+
+static void ctx_from_exc(struct UserContext *c, const struct ExcFrame *f) {
+    c->rax = f->rax; c->rbx = f->rbx; c->rcx = f->rcx; c->rdx = f->rdx;
+    c->rsi = f->rsi; c->rdi = f->rdi; c->rbp = f->rbp;
+    c->r8 = f->r8; c->r9 = f->r9; c->r10 = f->r10; c->r11 = f->r11;
+    c->r12 = f->r12; c->r13 = f->r13; c->r14 = f->r14; c->r15 = f->r15;
+    c->rip = f->rip; c->cs = f->cs; c->rflags = f->rflags;
+    c->rsp = f->rsp; c->ss = f->ss;
+}
+
+static void ctx_from_sys(struct UserContext *c, const struct SysFrame *f) {
+    c->rax = f->rax; c->rbx = f->rbx; c->rcx = f->rcx; c->rdx = f->rdx;
+    c->rsi = f->rsi; c->rdi = f->rdi; c->rbp = f->rbp;
+    c->r8 = f->r8; c->r9 = f->r9; c->r10 = f->r10; c->r11 = f->r11;
+    c->r12 = f->r12; c->r13 = f->r13; c->r14 = f->r14; c->r15 = f->r15;
+    c->rip = f->rip; c->cs = f->cs; c->rflags = f->rflags;
+    c->rsp = f->rsp; c->ss = f->ss;
+}
+
+static struct Process *sched_pick_next(struct CpuSched *cs, struct Process *except) {
+    if (!cs->list || cs->count <= 0) return 0;
+
+    int cur = -1;
+    for (int i = 0; i < cs->count; i++) {
+        if (cs->list[i] == except) { cur = i; break; }
+    }
+
+    for (int step = 1; step <= cs->count; step++) {
+        int idx = (cur + step) % cs->count;
+        struct Process *q = cs->list[idx];
+        if (q && q != except && q->state == PROC_READY) {
+            return q;
+        }
+    }
+    return 0;
+}
+
+/* 在目标进程内核栈上重建完整帧，返回帧指针（0 = 不需要切换）。 */
+static uint64_t sched_switch_to(struct CpuSched *cs, struct Process *next) {
+    struct Process *prev = cs->current;
+    if (prev && prev != next) {
+        cpu_fpu_save(prev->fpu);
+    }
+    cpu_fpu_load(next->fpu);
+
+    next->state = PROC_RUNNING;
+    next->slice_left = SCHED_SLICE_TICKS;
+    next->need_resched = 0;
+    cs->current = next;
+    g_switches++;
+
+    /* 在目标进程的内核栈顶部重建完整帧：
+     *   [rax..r15][vec][err][rip][cs][rflags][rsp][ss]
+     * 汇编 sched_resume_frame 会依次弹出 GPR、丢弃 vec/err 后 iretq。
+     * 只重建 iret 帧是不够的：iretq 不恢复通用寄存器，用户进程的
+     * r12/rcx 等会在每次抢占后丢失。 */
+    uint64_t *sp = (uint64_t *)(uintptr_t)next->kernel_stack_top;
+    *(--sp) = next->ctx.ss;
+    *(--sp) = next->ctx.rsp;
+    *(--sp) = next->ctx.rflags;
+    *(--sp) = next->ctx.cs;
+    *(--sp) = next->ctx.rip;
+    *(--sp) = 0;                 /* err */
+    *(--sp) = 0;                 /* vec */
+    *(--sp) = next->ctx.r15;
+    *(--sp) = next->ctx.r14;
+    *(--sp) = next->ctx.r13;
+    *(--sp) = next->ctx.r12;
+    *(--sp) = next->ctx.r11;
+    *(--sp) = next->ctx.r10;
+    *(--sp) = next->ctx.r9;
+    *(--sp) = next->ctx.r8;
+    *(--sp) = next->ctx.rbp;
+    *(--sp) = next->ctx.rdi;
+    *(--sp) = next->ctx.rsi;
+    *(--sp) = next->ctx.rdx;
+    *(--sp) = next->ctx.rcx;
+    *(--sp) = next->ctx.rbx;
+    *(--sp) = next->ctx.rax;
+
+    tss_set_rsp0(next->kernel_stack_top);
+    proc_write_cr3(next->cr3);
+    cpu_set_gs_base(next->teb_va);
+    return (uint64_t)(uintptr_t)sp;
+}
+
+static void __attribute__((noreturn)) sched_return_to_kernel(struct CpuSched *cs,
+                                                             int status) {
+    struct Process *owner = cs->owner ? cs->owner : cs->current;
+    cs->active = 0;
+    cs->queue_mode = 0;
+    cpu_set_gs_base(0);
+    if (!owner) {
+        bsod(0x00000010u, "scheduler lost kernel context");
+    }
+    process_abort_to_kernel(owner, status);
+    for (;;) {
+        __asm__ volatile ("cli; hlt");
+    }
+}
+
+/* 当前进程退出/崩溃后：切到下一个就绪进程；没有就退回内核。
+ * 发生切换时返回新帧指针，汇编据此换栈。 */
+static uint64_t sched_after_current_stopped(struct CpuSched *cs, int status) {
+    struct Process *p = cs->current;
+    if (p) {
+        if (p->state != PROC_FAULTED) p->state = PROC_EXITED;
+        p->exit_code = status;
+    }
+
+    if (cs->active) {
+        struct Process *next = sched_pick_next(cs, p);
+        if (next) {
+            return sched_switch_to(cs, next);
+        }
+    }
+    sched_return_to_kernel(cs, status);
+}
+
+/* 定时器公共逻辑。from_pic=1 表示 BSP 的 IRQ0，需要 PIC EOI、
+ * 累加系统 uptime，并向 AP 广播抢占 IPI。 */
+static uint64_t sched_tick_common(struct ExcFrame *f, int from_pic) {
+    if (from_pic) {
+        /* IRQ0 特定 EOI：与 pm.asm 的 isr_timer 保持一致。 */
+        outb(0x20, 0x60);
+        g_timer_ticks++;
+        g_uptime_ms += 55;          /* 8253/8254 默认 18.2Hz ≈ 55ms */
+        smp_timer_tick_aps();       /* 让 AP 也按同一频率抢占 */
+    } else {
+        apic_eoi();                 /* AP 收到的是 LAPIC IPI，需要自己的 EOI */
+    }
+
+    /* 内核态不抢占。 */
+    if ((f->cs & 3u) != 3u) {
+        return 0;
+    }
+
+    struct CpuSched *cs = cpu_sched();
+    struct Process *p = cs->current;
+    if (!p) {
+        return 0;
+    }
+
+    ctx_from_exc(&p->ctx, f);
+    p->user_rip = p->ctx.rip;
+    p->user_rsp = p->ctx.rsp;
+    p->user_cs = p->ctx.cs;
+    p->user_ss = p->ctx.ss;
+    p->user_rflags = p->ctx.rflags;
+    p->ticks_run++;
+
+    if (cs->queue_mode) {
+        /* 共享队列模式：一个 CPU 只跑一个进程，预算到了就结束它。 */
+        if (cs->tick_budget && p->ticks_run >= cs->tick_budget) {
+            p->state = PROC_EXITED;
+            p->exit_code = -4;
+            sched_return_to_kernel(cs, -4);
+        }
+        return 0;
+    }
+
+    if (!cs->active) {
+        return 0;
+    }
+
+    if (g_timer_ticks >= cs->deadline) {
+        for (int i = 0; i < cs->count; i++) {
+            struct Process *q = cs->list[i];
+            if (q->state == PROC_RUNNING || q->state == PROC_READY) {
+                q->state = PROC_EXITED;
+                q->exit_code = -4;      /* 时间预算耗尽 */
+            }
+        }
+        sched_return_to_kernel(cs, -4);
+    }
+
+    int expired = 0;
+    if (p->need_resched) {
+        p->need_resched = 0;
+        expired = 1;
+    } else {
+        if (p->slice_left > 0) p->slice_left--;
+        if (p->slice_left == 0) expired = 1;
+    }
+    if (!expired) {
+        return 0;
+    }
+
+    struct Process *next = sched_pick_next(cs, p);
+    if (!next) {
+        p->slice_left = SCHED_SLICE_TICKS;
+        return 0;
+    }
+
+    p->state = PROC_READY;
+    return sched_switch_to(cs, next);
+}
+
+uint64_t sched_timer(struct ExcFrame *f) {
+    return sched_tick_common(f, 1);
+}
+
+uint64_t sched_timer_ipi(struct ExcFrame *f) {
+    return sched_tick_common(f, 0);
+}
+
+int process_run_batch(struct Process **list, int count, uint32_t max_ticks) {
+    if (!g_ready || !list || count <= 0) {
+        return -1;
+    }
+    if (count > PROC_MAX) {
+        count = PROC_MAX;
+    }
+
+    struct CpuSched *cs = cpu_sched();
+    cs->list = list;
+    cs->count = count;
+    cs->owner = list[0];
+    cs->deadline = g_timer_ticks + (max_ticks ? max_ticks : 1u);
+    cs->active = 1;
+    cs->queue_mode = 0;
+
+    for (int i = 0; i < count; i++) {
+        struct Process *p = list[i];
+        p->state = PROC_READY;
+        p->slice_left = SCHED_SLICE_TICKS;
+        p->need_resched = 0;
+        p->ticks_run = 0;
+        /* 首次进入使用 user_* 字段；上下文与之同步，便于抢占后恢复。 */
+        p->ctx.rip = p->user_rip;
+        p->ctx.rsp = p->user_rsp;
+        p->ctx.cs = p->user_cs;
+        p->ctx.ss = p->user_ss;
+        p->ctx.rflags = p->user_rflags;
+    }
+
+    struct Process *first = list[0];
+    first->kernel_cr3 = proc_read_cr3();
+    cs->current = first;
+    first->state = PROC_RUNNING;
+    cpu_fpu_load(first->fpu);
+    tss_set_rsp0(first->kernel_stack_top);
+    cpu_set_gs_base(first->teb_va);
+
+    int status = process_enter(first);
+
+    cpu_set_gs_base(0);
+    cs->current = 0;
+    cs->active = 0;
+    cs->list = 0;
+    cs->count = 0;
+    cs->owner = 0;
+
+    if (first->state == PROC_RUNNING) {
+        first->state = PROC_EXITED;
+        first->exit_code = status;
+    }
+    return status;
+}
+
+uint32_t process_timer_ticks(void) {
+    return g_timer_ticks;
+}
+
+uint32_t process_switches(void) {
+    return g_switches;
+}
+
+int process_run(struct Process *p) {
+    if (!g_ready || !p || p->state != PROC_READY) {
+        return -2;
+    }
+    return process_run_batch(&p, 1, PROC_RUN_BUDGET);
+}
+
+void process_destroy(struct Process *p) {
+    if (!p) return;
+    for (int i = 0; i < SMP_MAX_CPUS; i++) {
+        if (g_cpu_sched[i].current == p) return;
+    }
+
+    if (p->cr3) {
+        /* 进程可能刚在别的 CPU 上退出，其 CR3 仍被该 CPU 缓存。
+         * 先广播 TLB shootdown，确保没有 CPU 再使用即将释放的页表。 */
+        smp_tlb_shootdown();
+        vm_free_user_space(p->cr3);
+        vm_frame_free(p->cr3);
+        p->cr3 = 0;
+    }
+    p->state = PROC_FREE;
+    p->used_bytes = 0;
+    p->fb_va = 0;
+    p->fb_size = 0;
+    p->heap_brk = USER_HEAP_BASE;
+    p->teb_va = 0;
+    p->name[0] = '\0';
+}
+
+void process_dump(void) {
+    printk("PID STATE   USED   QUOTA  NAME\n");
+    static const char *state_name[] = { "free", "ready", "run", "exit", "fault" };
+
+    for (int i = 0; i < PROC_MAX; i++) {
+        struct Process *p = &g_procs[i];
+        if (p->state == PROC_FREE) continue;
+        printk("%d   %s  %u  %u  %s\n",
+               p->pid, state_name[p->state & 7],
+               (unsigned int)p->used_bytes, (unsigned int)p->quota,
+               p->name);
+    }
+}
+
+const struct ProcessCrash *process_last_crash(void) {
+    return &g_crash;
+}
+
+void process_set_crash_handler(ProcessCrashHandler fn) {
+    g_crash_handler = fn;
+}
+
+/* ============================================================
+ * 用户态故障
+ * ============================================================ */
+
+static uint64_t process_user_fault(uint32_t vector, uint64_t err,
+                                   uint64_t rip, uint64_t cr2) {
+    struct CpuSched *cs = cpu_sched();
+    struct Process *p = cs->current;
+
+    g_crash.valid = 1;
+    g_crash.pid = p ? p->pid : -1;
+    g_crash.vector = vector;
+    g_crash.rip = rip;
+    g_crash.cr2 = cr2;
+    g_crash.err = err;
+    proc_strcpy(g_crash.name, p ? p->name : "(kernel)", PROC_NAME_MAX);
+
+    kserial_puts("[PROC] user fault: vec=");
+    kserial_dec32(vector);
+    kserial_puts(" rip=0x");
+    kserial_hex32((uint32_t)rip);
+    kserial_puts(" cr2=0x");
+    kserial_hex32((uint32_t)cr2);
+    kserial_puts(" err=0x");
+    kserial_hex32((uint32_t)err);
+    kserial_puts(" pid=");
+    kserial_dec32((uint32_t)(p ? p->pid : 0));
+    kserial_puts("\r\n");
+
+    if (p) {
+        p->state = PROC_FAULTED;
+        p->exit_code = -1;
+        /* 其余进程继续运行；没有可运行进程时才退回内核。 */
+        return sched_after_current_stopped(cs, -1);
+    }
+
+    /* 没有当前进程却收到用户态异常：内核状态不可信，直接蓝屏。 */
+    bsod(0x0000000Fu, "user fault without current process");
+    return 0;
+}
+
+/* C 侧异常分派：usermode.asm 的 32 个异常桩统一进入这里。
+ * 返回目标进程内核栈帧指针（0 = 修复后 iretq 续跑当前上下文）。 */
+uint64_t exception_dispatch(struct ExcFrame *f) {
+    uint32_t vec = (uint32_t)f->vec;
+    int user = (f->cs & 3u) == 3u;
+    uint64_t cr2 = proc_read_cr2();
+
+    if (user) {
+        /* 用户态异常一律终止当前进程；可能已切到其他进程。 */
+        return process_user_fault(vec, f->err, f->rip, cr2);
+    }
+
+    if (vec == 14) {
+        if (page_fault_handler(cr2, f->err, f->rip)) {
+            return 0;
+        }
+        bsod(0x0000000Eu, "kernel page fault");
+    }
+
+    kserial_puts("[EXC] kernel exception vec=");
+    kserial_dec32(vec);
+    kserial_puts(" rip=0x");
+    kserial_hex32((uint32_t)f->rip);
+    kserial_puts("\r\n");
+    bsod(0x0000000Du, "kernel exception");
+    return 0;
+}
+
+/* ============================================================
+ * 系统调用
+ * ============================================================ */
+
+static int user_range_ok(struct Process *p, uint64_t va, uint64_t len) {
+    if (!p || !p->cr3) return 0;
+    if (va < USER_BASE || va >= USER_LIMIT) return 0;
+    if (len > USER_LIMIT - va) return 0;
+    if (len == 0) return 1;
+
+    uint64_t first = va & ~(uint64_t)(VM_PAGE_SIZE - 1u);
+    uint64_t last = (va + len - 1u) & ~(uint64_t)(VM_PAGE_SIZE - 1u);
+    for (uint64_t a = first; ; a += VM_PAGE_SIZE) {
+        if (!vm_user_page_present(p->cr3, a)) return 0;
+        if (a >= last) break;
+    }
+    return 1;
+}
+
+/* SYS_FB_MAP：把 VBE 帧缓冲映射进当前进程，并返回几何信息。
+ * 这是 ring3 合成器/桌面进程绘制屏幕的唯一入口。
+ * 说明：当前阶段先不做 capability 检查；后续 displayd 会成为唯一
+ * 拥有 fb_map 权限的进程。 */
+static int sys_fb_map(struct Process *p, uint64_t info_va) {
+    if (!p || !vbe_is_enabled()) {
+        return -1;
+    }
+    if (!user_range_ok(p, info_va, sizeof(struct SaylterFbInfo))) {
+        return -1;
+    }
+
+    uint32_t w = vbe_current.width;
+    uint32_t h = vbe_current.height;
+    uint32_t pitch = vbe_current.pitch;
+    uint32_t bpp = vbe_current.bpp;
+    if (!w || !h || !pitch || bpp != 32) {
+        return -1;
+    }
+
+    uint64_t size = (uint64_t)pitch * (uint64_t)h;
+    uint64_t pages = (size + VM_PAGE_SIZE - 1u) / VM_PAGE_SIZE;
+    uint64_t map_size = pages * VM_PAGE_SIZE;
+
+    if (!p->fb_va) {
+        for (uint64_t off = 0; off < map_size; off += VM_PAGE_SIZE) {
+            uint32_t phys = (uint32_t)(vbe_current.framebuffer + (uint32_t)off);
+            if (!vm_map_page(p->cr3, USER_FB_BASE + off, phys,
+                             VM_MAP_PRESENT | VM_MAP_WRITE | VM_MAP_USER |
+                             VM_MAP_PWT | VM_MAP_PCD)) {
+                return -1;
+            }
+        }
+        p->fb_va = USER_FB_BASE;
+        p->fb_size = map_size;
+    }
+
+    volatile struct SaylterFbInfo *info =
+        (volatile struct SaylterFbInfo *)(uintptr_t)info_va;
+    info->va = p->fb_va;
+    info->size = p->fb_size;
+    info->width = w;
+    info->height = h;
+    info->pitch = pitch;
+    info->bpp = bpp;
+    return 0;
+}
+
+static uint64_t sys_write(struct Process *p, uint64_t va, uint64_t len) {
+    if (!user_range_ok(p, va, len)) {
+        return (uint64_t)-1;
+    }
+    const char *s = (const char *)(uintptr_t)va;
+    for (uint64_t i = 0; i < len; i++) {
+        kserial_putchar(s[i]);
+    }
+    tty_write(s, (int)len);
+    return len;
+}
+
+/* 从用户态复制一个 NUL 结尾字符串到内核缓冲。返回长度，-1 = 地址非法。 */
+static int user_copy_str(struct Process *p, uint64_t va, char *out, int cap) {
+    if (!p || cap <= 0) return -1;
+    int i = 0;
+    while (i < cap - 1) {
+        uint64_t a = va + (uint64_t)i;
+        if (a < USER_BASE || a >= USER_LIMIT) return -1;
+        uint32_t phys = vm_user_phys(p->cr3, a);
+        if (!phys) return -1;
+        char c = *(const char *)(uintptr_t)phys;
+        out[i++] = c;
+        if (c == '\0') return i - 1;
+    }
+    out[cap - 1] = '\0';
+    return cap - 1;
+}
+
+/* 把内核缓冲写回用户地址空间。返回 0 = 成功。 */
+static int user_write_buf(struct Process *p, uint64_t va, const char *src, int len) {
+    if (!p || len < 0) return -1;
+    if (!user_range_ok(p, va, (uint64_t)len)) return -1;
+    for (int i = 0; i < len; i++) {
+        uint32_t phys = vm_user_phys(p->cr3, va + (uint64_t)i);
+        if (!phys) return -1;
+        *(char *)(uintptr_t)phys = src[i];
+    }
+    return 0;
+}
+
+uint64_t syscall_dispatch(struct SysFrame *f) {
+    struct CpuSched *cs = cpu_sched();
+    struct Process *p = cs->current;
+    uint64_t nr = f->rax;
+
+    switch (nr) {
+    case SYS_EXIT:
+        if (p) {
+            p->state = PROC_EXITED;
+            p->exit_code = (int)f->rdi;
+            return sched_after_current_stopped(cs, (int)f->rdi);
+        }
+        f->rax = 0;
+        break;
+
+    case SYS_WRITE:
+        f->rax = sys_write(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_GETPID:
+        f->rax = p ? (uint64_t)p->pid : 0;
+        break;
+
+    case SYS_YIELD:
+        f->rax = 0;
+        if (p && cs->active && !cs->queue_mode) {
+            ctx_from_sys(&p->ctx, f);
+            p->user_rip = p->ctx.rip;
+            p->user_rsp = p->ctx.rsp;
+            p->user_cs = p->ctx.cs;
+            p->user_ss = p->ctx.ss;
+            p->user_rflags = p->ctx.rflags;
+            p->need_resched = 1;
+            struct Process *next = sched_pick_next(cs, p);
+            if (next) {
+                p->state = PROC_READY;
+                return sched_switch_to(cs, next);
+            }
+            p->need_resched = 0;
+        }
+        break;
+
+    case SYS_PUTCHAR:
+        if (p) {
+            kserial_putchar((char)(f->rdi & 0xFFu));
+            tty_putchar((char)(f->rdi & 0xFFu));
+        }
+        f->rax = 1;
+        break;
+
+    case SYS_FB_MAP:
+        f->rax = (uint64_t)sys_fb_map(p, f->rdi);
+        break;
+
+    case SYS_INPUT_POLL:
+        f->rax = (uint64_t)(uint8_t)kb_read_char();
+        break;
+
+    case SYS_CPU_FEATURES:
+        f->rax = (uint64_t)cpu_features();
+        break;
+
+    case SYS_UPTIME_MS:
+        f->rax = g_uptime_ms;
+        break;
+
+    case SYS_CFG_SET: {
+        char key[128], value[256];
+        if (!p || user_copy_str(p, f->rdi, key, (int)sizeof(key)) < 0 ||
+            user_copy_str(p, f->rsi, value, (int)sizeof(value)) < 0) {
+            f->rax = (uint64_t)-1;
+            break;
+        }
+        f->rax = (uint64_t)sysreg_set(key, value);
+        break;
+    }
+
+    case SYS_CFG_GET: {
+        char key[128], value[384];
+        if (!p || user_copy_str(p, f->rdi, key, (int)sizeof(key)) < 0) {
+            f->rax = (uint64_t)-1;
+            break;
+        }
+        int n = sysreg_get(key, value, (int)sizeof(value));
+        if (n < 0) {
+            f->rax = (uint64_t)-1;
+            break;
+        }
+        if (user_write_buf(p, f->rsi, value, n + 1) != 0) {
+            f->rax = (uint64_t)-1;
+            break;
+        }
+        f->rax = (uint64_t)n;
+        break;
+    }
+
+    case SYS_PROG_NAME: {
+        if (!p) { f->rax = (uint64_t)-1; break; }
+        int n = 0;
+        while (p->name[n]) n++;
+        if (user_write_buf(p, f->rdi, p->name, n + 1) != 0) {
+            f->rax = (uint64_t)-1;
+            break;
+        }
+        f->rax = (uint64_t)n;
+        break;
+    }
+
+    case SYS_SBRK: {
+        /* 用户堆增长：只允许在 USER_HEAP_BASE..USER_HEAP_LIMIT 之间
+         * 正向扩展；每页来自帧池并按进程配额计费。 */
+        uint64_t delta = f->rdi;
+        if (!p || delta == 0 || delta > (uint64_t)USER_HEAP_LIMIT) {
+            f->rax = (uint64_t)-1;
+            break;
+        }
+        uint64_t old = p->heap_brk;
+        if (old < USER_HEAP_BASE || old > USER_HEAP_LIMIT) old = USER_HEAP_BASE;
+        uint64_t want = old + delta;
+        if (want < old || want > USER_HEAP_LIMIT) {
+            f->rax = (uint64_t)-1;
+            break;
+        }
+        uint64_t start = (old + VM_PAGE_SIZE - 1u) & ~(uint64_t)(VM_PAGE_SIZE - 1u);
+        uint64_t end = (want + VM_PAGE_SIZE - 1u) & ~(uint64_t)(VM_PAGE_SIZE - 1u);
+        int ok = 1;
+        for (uint64_t a = start; a < end; a += VM_PAGE_SIZE) {
+            if (vm_user_page_present(p->cr3, a)) continue;
+            if (!process_map_page(p, a)) { ok = 0; break; }
+        }
+        if (!ok) {
+            f->rax = (uint64_t)-1;
+            break;
+        }
+        p->heap_brk = want;
+        f->rax = old;
+        break;
+    }
+
+    default:
+        f->rax = (uint64_t)-1;
+        break;
+    }
+    return 0;
+}
+
+/* ============================================================
+ * 共享队列（SMP 用户调度）
+ * ------------------------------------------------------------
+ * BSP 发布一批进程；BSP 与所有 AP 通过原子领号各跑一个进程，
+ * 跑完立刻领下一个。每个 CPU 用自己内核栈进入 ring3，
+ * 定时器（BSP IRQ0 广播 0xF3）负责抢占与预算。
+ * ============================================================ */
+
+/* 在当前 CPU 上领一个进程并运行到退出/崩溃/预算耗尽。
+ * 返回 1 = 领到了工作，0 = 队列已空。 */
+static int process_smp_run_one(int cpu) {
+    if (!g_ready || !__atomic_load_n(&g_batch_active, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    int idx = __atomic_fetch_add(&g_batch_next, 1, __ATOMIC_SEQ_CST);
+    if (idx >= g_batch_count) return 0;
+
+    struct Process *p = g_batch_list[idx];
+    if (!p || p->state != PROC_READY) {
+        __atomic_add_fetch(&g_batch_done, 1, __ATOMIC_SEQ_CST);
+        return 1;
+    }
+
+    struct CpuSched *cs = &g_cpu_sched[cpu];
+    cs->current = p;
+    cs->owner = p;
+    cs->queue_mode = 1;
+    cs->tick_budget = g_batch_budget;
+    cs->active = 0;
+    p->state = PROC_RUNNING;
+    p->ticks_run = 0;
+    g_cpu_proc_runs[cpu]++;
+
+    cpu_fpu_load(p->fpu);
+    tss_set_rsp0(p->kernel_stack_top);
+    proc_write_cr3(p->cr3);
+    cpu_set_gs_base(p->teb_va);
+
+    int st = process_enter(p);
+
+    if (p->state == PROC_RUNNING) {
+        p->state = PROC_EXITED;
+        p->exit_code = st;
+    }
+    cs->current = 0;
+    cs->owner = 0;
+    cs->queue_mode = 0;
+    cs->tick_budget = 0;
+    cpu_set_gs_base(0);
+    __atomic_add_fetch(&g_batch_done, 1, __ATOMIC_SEQ_CST);
+    return 1;
+}
+
+/* AP 空闲循环每轮调用：先完成本核 ring3 初始化，再领用户进程。 */
+void process_ap_poll(int cpu) {
+    if (!g_ready) return;
+    static int ap_setup_done[SMP_MAX_CPUS];
+    if (cpu >= 0 && cpu < SMP_MAX_CPUS && !ap_setup_done[cpu]) {
+        process_ap_setup(cpu);
+        ap_setup_done[cpu] = 1;
+    }
+    while (process_smp_run_one(cpu)) { }
+}
+
+/* BSP 发布并参与执行一批进程，直到全部退出/崩溃或超时。 */
+int process_run_batch_smp(struct Process **list, int count, uint32_t max_ticks) {
+    if (!g_ready || !list || count <= 0) return -1;
+    if (count > PROC_MAX) count = PROC_MAX;
+
+    for (int i = 0; i < count; i++) {
+        struct Process *p = list[i];
+        p->state = PROC_READY;
+        p->exit_code = 0;
+        p->ticks_run = 0;
+        p->kernel_cr3 = vm_kernel_pml4_phys();
+        p->ctx.rip = p->user_rip;
+        p->ctx.rsp = p->user_rsp;
+        p->ctx.cs = p->user_cs;
+        p->ctx.ss = p->user_ss;
+        p->ctx.rflags = p->user_rflags;
+    }
+    for (int i = 0; i < SMP_MAX_CPUS; i++) g_cpu_proc_runs[i] = 0;
+
+    g_batch_list = list;
+    g_batch_count = count;
+    g_batch_budget = max_ticks ? max_ticks : 1u;
+    __atomic_store_n(&g_batch_next, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_batch_done, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_batch_active, 1, __ATOMIC_RELEASE);
+
+    smp_wake_aps();          /* 让 AP 从 hlt 醒来参与 */
+
+    uint32_t guard = 0;
+    while (__atomic_load_n(&g_batch_done, __ATOMIC_ACQUIRE) < count) {
+        if (!process_smp_run_one(0)) {
+            __asm__ volatile ("pause");
+            if (++guard > 400000000u) break;
+        } else {
+            guard = 0;
+        }
+    }
+    __atomic_store_n(&g_batch_active, 0, __ATOMIC_RELEASE);
+
+    for (int i = 0; i < count; i++) {
+        struct Process *p = list[i];
+        if (p->state == PROC_RUNNING) {
+            p->state = PROC_EXITED;
+            p->exit_code = -4;
+        }
+    }
+    return (int)__atomic_load_n(&g_batch_done, __ATOMIC_ACQUIRE);
+}
+
+/* ============================================================
+ * 自测与演示
+ * ============================================================ */
+
+int process_selftest(void) {
+    if (!g_ready) {
+        printk("procselftest: process subsystem not initialized\n");
+        return 0;
+    }
+
+    uint32_t total = 0, free_before = 0;
+    vm_frame_stats(&total, &free_before, 0);
+    printk("procselftest: free frames before = %u\n", (unsigned int)free_before);
+
+    struct Process *a = process_create("pt-a", 0);
+    struct Process *b = process_create("pt-b", 0);
+    if (!a || !b) {
+        printk("procselftest: FAIL (process_create)\n");
+        if (a) process_destroy(a);
+        if (b) process_destroy(b);
+        return 0;
+    }
+
+    if (!process_map_page(a, USER_BASE) ||
+        !process_map_page(b, USER_BASE)) {
+        printk("procselftest: FAIL (map page)\n");
+        process_destroy(a);
+        process_destroy(b);
+        return 0;
+    }
+
+    const uint64_t magic_a = 0xAAAAAAAAAAAAAAAAull;
+    const uint64_t magic_b = 0xBBBBBBBBBBBBBBBBull;
+    uint64_t got_a = 0, got_b = 0;
+
+    __asm__ volatile ("cli");
+    uint64_t old_cr3 = proc_read_cr3();
+
+    proc_write_cr3(a->cr3);
+    *(volatile uint64_t *)(uintptr_t)USER_BASE = magic_a;
+    proc_write_cr3(b->cr3);
+    *(volatile uint64_t *)(uintptr_t)USER_BASE = magic_b;
+
+    proc_write_cr3(a->cr3);
+    got_a = *(volatile uint64_t *)(uintptr_t)USER_BASE;
+    proc_write_cr3(b->cr3);
+    got_b = *(volatile uint64_t *)(uintptr_t)USER_BASE;
+
+    proc_write_cr3(old_cr3);
+    __asm__ volatile ("sti");
+
+    int isolated = (got_a == magic_a) && (got_b == magic_b);
+
+    process_destroy(a);
+    process_destroy(b);
+
+    uint32_t free_after = 0;
+    vm_frame_stats(&total, &free_after, 0);
+
+    printk("procselftest: isolation %s (a=0x%x b=0x%x)\n",
+           isolated ? "OK" : "BROKEN",
+           (unsigned int)got_a, (unsigned int)got_b);
+    printk("procselftest: free frames after  = %u\n", (unsigned int)free_after);
+
+    if (!isolated) {
+        printk("procselftest: FAIL (address spaces not isolated)\n");
+        return 0;
+    }
+    if (free_after != free_before) {
+        printk("procselftest: FAIL (frame leak %u -> %u)\n",
+               (unsigned int)free_before, (unsigned int)free_after);
+        return 0;
+    }
+
+    printk("procselftest: PASS\n");
+    return 1;
+}
+
+int process_run_usertest(void) {
+    if (!g_ready) {
+        printk("usertest: process subsystem not initialized\n");
+        return 0;
+    }
+
+    uint32_t len = (uint32_t)(userdemo_blob_end - userdemo_blob);
+
+    /* 崩溃后允许 GUI 弹窗选择"重启 / 关闭"；加一个连续崩溃上限，
+     * 避免用户在弹窗里不断重启一个必然崩溃的程序把系统拖死。 */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        struct Process *p = process_create("usertest", 0);
+        if (!p) {
+            printk("usertest: create failed\n");
+            return 0;
+        }
+        if (!process_load_image(p, userdemo_blob, len)) {
+            printk("usertest: load image failed\n");
+            process_destroy(p);
+            return 0;
+        }
+        p->user_rip = USER_BASE;
+        g_crash.valid = 0;
+
+        printk("usertest: entering ring 3 (%u bytes)\n", (unsigned int)len);
+        int status = process_run(p);
+        int faulted = (p->state == PROC_FAULTED);
+        struct ProcessCrash crash = g_crash;
+        process_destroy(p);
+
+        if (!faulted) {
+            printk("usertest: exited status=%d\n", status);
+            return 1;
+        }
+
+        printk("usertest: process crashed, kernel survived\n");
+        printk("usertest: vector=%u rip=0x%x cr2=0x%x\n",
+               (unsigned int)crash.vector,
+               (unsigned int)crash.rip,
+               (unsigned int)crash.cr2);
+
+        if (!g_crash_handler) {
+            return 1;
+        }
+        int restart = g_crash_handler(&crash);
+        printk("usertest: user chose %s\n", restart ? "restart" : "close");
+        if (!restart) {
+            return 1;
+        }
+    }
+
+    printk("usertest: crash loop guard reached, closing\n");
+    return 1;
+}
+
+static struct Process *sched_make_proc(const char *name,
+                                       const unsigned char *blob,
+                                       const unsigned char *end);
+
+/* ============================================================
+ * SMP 用户调度自测
+ * ------------------------------------------------------------
+ * 4 个进程由 BSP + 所有在线 AP 共同执行： *   2 个打印进程正常退出
+ *   1 个死循环被 tick 预算终止
+ *   1 个野指针崩溃（只杀自己）
+ * 期望：至少 2 颗 CPU 领到进程；崩溃不蓝屏。
+ * ============================================================ */
+int process_smp_selftest(void) {
+    if (!g_ready) {
+        printk("smpusertest: process subsystem not initialized\n");
+        return 0;
+    }
+
+    int online = smp_online_count();
+    struct Process *list[4];
+    list[0] = sched_make_proc("smp-talk1", schedtalk_blob, schedtalk_blob_end);
+    list[1] = sched_make_proc("smp-talk2", schedtalk_blob, schedtalk_blob_end);
+    list[2] = sched_make_proc("smp-spin", schedspin_blob, schedspin_blob_end);
+    list[3] = sched_make_proc("smp-boom", userdemo_blob, userdemo_blob_end);
+    for (int i = 0; i < 4; i++) {
+        if (!list[i]) {
+            printk("smpusertest: create/load failed\n");
+            for (int k = 0; k < 4; k++) if (list[k]) process_destroy(list[k]);
+            return 0;
+        }
+    }
+
+    printk("smpusertest: %d CPU online, 4 processes, budget 140 ticks\n", online);
+
+    uint32_t t0 = process_timer_ticks();
+    uint32_t s0 = process_switches();
+    int done = process_run_batch_smp(list, 4, 140);
+    uint32_t dt = process_timer_ticks() - t0;
+    uint32_t sw = process_switches() - s0;
+
+    int used = 0;
+    for (int i = 0; i < SMP_MAX_CPUS; i++) {
+        if (g_cpu_proc_runs[i]) used++;
+    }
+
+    printk("smpusertest: done=%d ticks=%u switches=%u cpus_used=%d\n",
+           done, (unsigned)dt, (unsigned)sw, used);
+    for (int i = 0; i < SMP_MAX_CPUS; i++) {
+        if (g_cpu_proc_runs[i]) {
+            printk("  cpu%d ran %u process(es)\n",
+                   i, (unsigned)g_cpu_proc_runs[i]);
+        }
+    }
+    printk("  talk1: state=%d exit=%d\n", list[0]->state, list[0]->exit_code);
+    printk("  talk2: state=%d exit=%d\n", list[1]->state, list[1]->exit_code);
+    printk("  spin : state=%d exit=%d\n", list[2]->state, list[2]->exit_code);
+    printk("  boom : state=%d exit=%d\n", list[3]->state, list[3]->exit_code);
+
+    int ok = (list[0]->state == PROC_EXITED && list[0]->exit_code == 0) &&
+             (list[1]->state == PROC_EXITED && list[1]->exit_code == 0) &&
+             (list[2]->state == PROC_EXITED && list[2]->exit_code == -4) &&
+             (list[3]->state == PROC_FAULTED);
+    if (online > 1 && used < 2) {
+        ok = 0;
+        printk("smpusertest: FAIL (only one CPU participated)\n");
+    }
+
+    printk("smpusertest: %s\n", ok ? "PASS" : "FAIL");
+
+    for (int i = 0; i < 4; i++) process_destroy(list[i]);
+    return ok;
+}
+
+/* ============================================================
+ * 抢占式调度自测
+ * ------------------------------------------------------------
+ * 三个进程同时运行：
+ *   spin  死循环（验证不会饿死别人）
+ *   talk  分三次打印后 exit(0)（验证能拿到 CPU 时间片并正常退出）
+ *   boom  打印后野指针崩溃（验证崩溃只影响自己）
+ * 期望：talk 正常退出、boom 为 FAULTED、发生多次切换、spin 被时间预算终止。
+ * ============================================================ */
+
+static struct Process *sched_make_proc(const char *name,
+                                       const unsigned char *blob,
+                                       const unsigned char *end) {
+    struct Process *p = process_create(name, 0);
+    if (!p) return 0;
+    uint32_t len = (uint32_t)(end - blob);
+    if (!process_load_image(p, blob, len)) {
+        process_destroy(p);
+        return 0;
+    }
+    p->user_rip = USER_BASE;
+    return p;
+}
+
+int process_schedtest(void) {
+    if (!g_ready) {
+        printk("schedtest: process subsystem not initialized\n");
+        return 0;
+    }
+
+    struct Process *spin = sched_make_proc("spin", schedspin_blob,
+                                           schedspin_blob_end);
+    struct Process *talk = sched_make_proc("talk", schedtalk_blob,
+                                           schedtalk_blob_end);
+    struct Process *boom = sched_make_proc("boom", userdemo_blob,
+                                           userdemo_blob_end);
+    if (!spin || !talk || !boom) {
+        printk("schedtest: create/load failed\n");
+        if (spin) process_destroy(spin);
+        if (talk) process_destroy(talk);
+        if (boom) process_destroy(boom);
+        return 0;
+    }
+
+    struct Process *list[3];
+    list[0] = spin;
+    list[1] = talk;
+    list[2] = boom;
+
+    uint32_t t0 = process_timer_ticks();
+    uint32_t s0 = process_switches();
+
+    printk("schedtest: spin + talk + boom, budget 150 ticks\n");
+    printk("schedtest: (a spinning app must not starve the others)\n");
+
+    int st = process_run_batch(list, 3, 150);
+
+    uint32_t dt = process_timer_ticks() - t0;
+    uint32_t sw = process_switches() - s0;
+
+    printk("schedtest: returned %d, ticks=%u switches=%u\n",
+           st, (unsigned int)dt, (unsigned int)sw);
+    printk("  spin: state=%d exit=%d ticks=%u\n",
+           spin->state, spin->exit_code, (unsigned int)spin->ticks_run);
+    printk("  talk: state=%d exit=%d ticks=%u\n",
+           talk->state, talk->exit_code, (unsigned int)talk->ticks_run);
+    printk("  boom: state=%d exit=%d ticks=%u\n",
+           boom->state, boom->exit_code, (unsigned int)boom->ticks_run);
+
+    int ok = (talk->state == PROC_EXITED && talk->exit_code == 0) &&
+             (boom->state == PROC_FAULTED) &&
+             (sw > 0) && (dt > 0);
+
+    printk("schedtest: %s\n", ok ? "PASS" : "FAIL");
+
+    process_destroy(spin);
+    process_destroy(talk);
+    process_destroy(boom);
+    return ok;
+}
+
+

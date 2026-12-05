@@ -986,3 +986,211 @@ int vm_selftest(void) {
     printk("pfa: PASS\n");
     return 1;
 }
+
+/* ============================================================
+ * 进程地址空间支持
+ * ------------------------------------------------------------
+ * 用户窗口放在 PML4 索引 128（VA 0x0000400000000000 起 1GB）。
+ * 选择高半区而不是 0x20000000，原因有两个：
+ *   1. 该窗口不覆盖任何内核恒等映射，进程页表可以完全独立；
+ *   2. 内核自己的 PML4 永远不包含该窗口，内核在非进程上下文里
+ *      访问这些地址会直接缺页，避免误用。
+ * PML4[0] 是共享的内核恒等映射，所有进程都直接复用同一份 PDPT，
+ * 因此切换 CR3 后内核代码/堆/中断处理仍然可用。
+ * ============================================================ */
+
+static uint64_t vm_current_cr3(void) {
+    uint64_t cr3;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(cr3));
+    return cr3;
+}
+
+uint32_t vm_frame_alloc(void) {
+    uint32_t f = vm_alloc_frame_raw();
+    if (f) {
+        vm_zero_page(f);
+    }
+    return f;
+}
+
+void vm_frame_free(uint32_t phys) {
+    vm_free_frame_raw(phys);
+}
+
+void vm_zero_frame(uint32_t phys) {
+    vm_zero_page(phys);
+}
+
+uint32_t vm_kernel_pml4_phys(void) {
+    return VM_PML4_PHYS;
+}
+
+uint32_t vm_clone_kernel_pml4(void) {
+    uint32_t frame = vm_frame_alloc();
+    if (!frame) {
+        return 0;
+    }
+
+    uint64_t *dst = (uint64_t *)(uintptr_t)frame;
+    const uint64_t *src = (const uint64_t *)(uintptr_t)VM_PML4_PHYS;
+    for (uint32_t i = 0; i < 512u; i++) {
+        dst[i] = src[i];
+    }
+    return frame;
+}
+
+int vm_map_page(uint64_t pml4_phys, uint64_t va, uint32_t phys, uint64_t flags) {
+    if (!pml4_phys || phys == 0) {
+        return 0;
+    }
+    /* 只支持低半区规范地址；高半区内核地址不允许建立用户映射。 */
+    if ((va >> 47) != 0) {
+        return 0;
+    }
+
+    uint32_t i4 = (uint32_t)((va >> 39) & 0x1FFull);
+    /* PML4[0] 是共享内核映射，绝不能在这里加 U/S=1。 */
+    if (i4 == 0) {
+        return 0;
+    }
+
+    const uint64_t table_flags = VM_PTE_PRESENT | VM_PTE_WRITE | VM_MAP_USER;
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)pml4_phys;
+
+    if ((pml4[i4] & VM_PTE_PRESENT) == 0) {
+        uint32_t f = vm_frame_alloc();
+        if (!f) return 0;
+        pml4[i4] = (uint64_t)f | table_flags;
+    } else if ((pml4[i4] & VM_MAP_USER) == 0) {
+        return 0;
+    }
+
+    uint32_t i3 = (uint32_t)((va >> 30) & 0x1FFull);
+    uint64_t *pdpt = (uint64_t *)(uintptr_t)(pml4[i4] & VM_PTE_ADDR_MASK);
+    if ((pdpt[i3] & VM_PTE_PRESENT) == 0) {
+        uint32_t f = vm_frame_alloc();
+        if (!f) return 0;
+        pdpt[i3] = (uint64_t)f | table_flags;
+    } else if ((pdpt[i3] & VM_MAP_USER) == 0) {
+        return 0;
+    }
+
+    uint32_t i2 = (uint32_t)((va >> 21) & 0x1FFull);
+    uint64_t *pd = (uint64_t *)(uintptr_t)(pdpt[i3] & VM_PTE_ADDR_MASK);
+    if ((pd[i2] & VM_PTE_PRESENT) == 0) {
+        uint32_t f = vm_frame_alloc();
+        if (!f) return 0;
+        pd[i2] = (uint64_t)f | table_flags;
+    } else if (pd[i2] & 0x80ull) {
+        /* 用户窗口不允许 2MB 大页，避免权限位难以回收。 */
+        return 0;
+    } else if ((pd[i2] & VM_MAP_USER) == 0) {
+        return 0;
+    }
+
+    uint32_t i1 = (uint32_t)((va >> 12) & 0x1FFull);
+    uint64_t *pt = (uint64_t *)(uintptr_t)(pd[i2] & VM_PTE_ADDR_MASK);
+    pt[i1] = (uint64_t)phys | flags;
+
+    if (vm_current_cr3() == pml4_phys) {
+        vm_flush_page(va);
+    }
+    return 1;
+}
+
+int vm_user_page_present(uint64_t pml4_phys, uint64_t va) {
+    if (!pml4_phys || (va >> 47) != 0) {
+        return 0;
+    }
+    uint32_t i4 = (uint32_t)((va >> 39) & 0x1FFull);
+    if (i4 == 0) return 0;
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)pml4_phys;
+    if ((pml4[i4] & (VM_PTE_PRESENT | VM_MAP_USER)) !=
+        (VM_PTE_PRESENT | VM_MAP_USER)) {
+        return 0;
+    }
+    uint32_t i3 = (uint32_t)((va >> 30) & 0x1FFull);
+    uint64_t *pdpt = (uint64_t *)(uintptr_t)(pml4[i4] & VM_PTE_ADDR_MASK);
+    if ((pdpt[i3] & VM_PTE_PRESENT) == 0) return 0;
+    uint32_t i2 = (uint32_t)((va >> 21) & 0x1FFull);
+    uint64_t *pd = (uint64_t *)(uintptr_t)(pdpt[i3] & VM_PTE_ADDR_MASK);
+    if (pd[i2] & 0x80ull) {
+        return (pd[i2] & (VM_PTE_PRESENT | VM_MAP_USER)) ==
+               (VM_PTE_PRESENT | VM_MAP_USER);
+    }
+    if ((pd[i2] & VM_PTE_PRESENT) == 0) return 0;
+    uint32_t i1 = (uint32_t)((va >> 12) & 0x1FFull);
+    uint64_t *pt = (uint64_t *)(uintptr_t)(pd[i2] & VM_PTE_ADDR_MASK);
+    return (pt[i1] & (VM_PTE_PRESENT | VM_MAP_USER)) ==
+           (VM_PTE_PRESENT | VM_MAP_USER);
+}
+
+uint32_t vm_user_phys(uint64_t pml4_phys, uint64_t va) {
+    if (!pml4_phys || (va >> 47) != 0) {
+        return 0;
+    }
+    uint32_t i4 = (uint32_t)((va >> 39) & 0x1FFull);
+    if (i4 == 0) return 0;
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)pml4_phys;
+    if ((pml4[i4] & VM_PTE_PRESENT) == 0) return 0;
+    uint32_t i3 = (uint32_t)((va >> 30) & 0x1FFull);
+    uint64_t *pdpt = (uint64_t *)(uintptr_t)(pml4[i4] & VM_PTE_ADDR_MASK);
+    if ((pdpt[i3] & VM_PTE_PRESENT) == 0) return 0;
+    uint32_t i2 = (uint32_t)((va >> 21) & 0x1FFull);
+    uint64_t *pd = (uint64_t *)(uintptr_t)(pdpt[i3] & VM_PTE_ADDR_MASK);
+    if ((pd[i2] & VM_PTE_PRESENT) == 0) return 0;
+    if (pd[i2] & 0x80ull) {
+        return (uint32_t)(pd[i2] & VM_PTE_FRAME_MASK) |
+               (uint32_t)(va & 0x1FFFFFull);
+    }
+    uint32_t i1 = (uint32_t)((va >> 12) & 0x1FFull);
+    uint64_t *pt = (uint64_t *)(uintptr_t)(pd[i2] & VM_PTE_ADDR_MASK);
+    if ((pt[i1] & VM_PTE_PRESENT) == 0) return 0;
+    return (uint32_t)(pt[i1] & VM_PTE_FRAME_MASK) | (uint32_t)(va & 0xFFFull);
+}
+
+void vm_free_user_space(uint64_t pml4_phys) {
+    if (!pml4_phys) {
+        return;
+    }
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)pml4_phys;
+
+    /* 索引 0 是共享内核映射，必须跳过。 */
+    for (uint32_t i4 = 1; i4 < 512u; i4++) {
+        if ((pml4[i4] & VM_PTE_PRESENT) == 0) {
+            continue;
+        }
+        uint32_t pdpt_phys = (uint32_t)(pml4[i4] & VM_PTE_ADDR_MASK);
+        uint64_t *pdpt = (uint64_t *)(uintptr_t)pdpt_phys;
+
+        for (uint32_t i3 = 0; i3 < 512u; i3++) {
+            if ((pdpt[i3] & VM_PTE_PRESENT) == 0) {
+                continue;
+            }
+            uint32_t pd_phys = (uint32_t)(pdpt[i3] & VM_PTE_ADDR_MASK);
+            uint64_t *pd = (uint64_t *)(uintptr_t)pd_phys;
+
+            for (uint32_t i2 = 0; i2 < 512u; i2++) {
+                if ((pd[i2] & VM_PTE_PRESENT) == 0) {
+                    continue;
+                }
+                if (pd[i2] & 0x80ull) {
+                    /* 理论上不会出现；保守释放 2MB 页。 */
+                    vm_free_frame_raw((uint32_t)(pd[i2] & VM_PTE_FRAME_MASK));
+                    continue;
+                }
+                uint32_t pt_phys = (uint32_t)(pd[i2] & VM_PTE_ADDR_MASK);
+                uint64_t *pt = (uint64_t *)(uintptr_t)pt_phys;
+
+                for (uint32_t i1 = 0; i1 < 512u; i1++) {
+                    if (pt[i1] & VM_PTE_PRESENT) {
+                        vm_free_frame_raw((uint32_t)(pt[i1] & VM_PTE_ADDR_MASK));
+                    }
+                }
+                vm_free_frame_raw(pt_phys);
+            }
+            vm_free_frame_raw(pd_phys);
+        }
+        vm_free_frame_raw(pdpt_phys);
+    }
+}

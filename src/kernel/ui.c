@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "vbe.h"
+#include "font_cjk.h"
 #include "unicode.h"
 #include "slyertype.h"
 #include "ui.h"
@@ -343,20 +344,42 @@ static const char *ui_wrap_next(const char *p, int cols, int *out_len)
 {
     const char *start = p;
     const char *last_space = 0;
-    int n = 0;
+    int cells = 0;
+    int chars = 0;
 
-    while (*p && *p != '\n' && n < cols) {
-        if (*p == ' ') last_space = p;
-        p++;
-        n++;
+    /* 按 UTF-8 字符与显示宽度（1 或 2 个 16px 单元格）计数。
+     * 旧实现按字节计数，中文会被提前截断并可能把一个汉字拆成
+     * 半个字节序列，表现为行宽溢出或末尾标点重复。 */
+    while (*p && *p != '\n') {
+        uint32_t cp = 0;
+        int used = utf8_decode((const uint8_t *)p, 4, &cp);
+        if (used <= 0) { p++; continue; }
+
+        int w = utf32_width(cp);
+        if (w <= 0) { p += used; continue; }
+        if (cells + w > cols) break;
+
+        if (cp == ' ') last_space = p;
+        cells += w;
+        chars++;
+        p += used;
     }
 
     if (*p && *p != '\n' && last_space && last_space > start) {
-        *out_len = (int)(last_space - start);
+        int c = 0;
+        const char *q = start;
+        while (q < last_space) {
+            uint32_t cp = 0;
+            int used = utf8_decode((const uint8_t *)q, 4, &cp);
+            if (used <= 0) break;
+            c++;
+            q += used;
+        }
+        *out_len = c;
         return last_space + 1;
     }
 
-    *out_len = n;
+    *out_len = chars;
     if (*p == '\n') p++;
     return p;
 }
@@ -419,35 +442,68 @@ int ui_text_wrap_height(int max_w, int line_h, const char *s, int max_lines)
     return lines * line_h;
 }
 
-/* 2 倍放大标题：每个字形 32×64 像素 */
+/* 2 倍放大标题：ASCII 32×64；汉字 64×64。
+ * 必须按 UTF-8 解码：逐字节画会把一个汉字拆成 3 个乱码字形（"狗啃字"）。 */
 void ui_text_big(int x, int y, const char *s, uint32_t fg)
 {
     extern const uint8_t font16x32[256][32][2];
     int px = x;
+    int i = 0;
 
-    while (*s) {
-        /* 2 倍标题同样走平滑轮廓：单元格 32x64，字号随高度放大。 */
-        if (slyertype_draw_cell_buf(px, y, 32, 64,
-                                    (uint32_t)(uint8_t)(*s), fg)) {
-            px += 32;
-            s++;
+    while (s[i]) {
+        uint32_t cp = 0;
+        int used = utf8_decode((const uint8_t *)s + i, 4, &cp);
+        if (used <= 0) { i++; continue; }
+
+        int w = utf32_width(cp);
+        if (w == 0) { i += used; continue; }
+
+        if (w == 2) {
+            /* 汉字：优先 SlyerType 64×64 平滑字形 */
+            if (!slyertype_draw_cell_buf(px, y, 64, 64, cp, fg)) {
+                int idx = (cp <= 0xFFFFu) ? font_cjk_index((uint16_t)cp) : -1;
+                for (int row = 0; row < 32; row++) {
+                    uint32_t bits;
+                    if (idx >= 0) {
+                        bits = font_cjk_rows[idx][row];
+                    } else {
+                        bits = (row == 0 || row == 31) ? 0xFFFFFFFFu : 0x80000001u;
+                    }
+                    if (!bits) continue;
+                    for (int k = 0; k < 32; k++) {
+                        if (bits & (0x80000000u >> k)) {
+                            vbe_fill_rect((uint16_t)(px + k * 2),
+                                          (uint16_t)(y + row * 2), 2, 2, fg);
+                        }
+                    }
+                }
+            }
+            px += 64;
+            i += used;
             continue;
         }
 
-        const uint8_t (*glyph)[2] = font16x32[(uint8_t)(*s)];
+        /* 2 倍标题同样走平滑轮廓：单元格 32x64，字号随高度放大。 */
+        if (slyertype_draw_cell_buf(px, y, 32, 64, cp, fg)) {
+            px += 32;
+            i += used;
+            continue;
+        }
+
+        const uint8_t (*glyph)[2] = font16x32[(uint8_t)cp];
         for (int row = 0; row < 32; row++) {
             uint8_t left = glyph[row][0];
             uint8_t right = glyph[row][1];
-            for (int i = 0; i < 16; i++) {
-                uint8_t bit = (i < 8) ? (uint8_t)((left >> (7 - i)) & 1u)
-                                      : (uint8_t)((right >> (15 - i)) & 1u);
+            for (int k = 0; k < 16; k++) {
+                uint8_t bit = (k < 8) ? (uint8_t)((left >> (7 - k)) & 1u)
+                                      : (uint8_t)((right >> (15 - k)) & 1u);
                 if (bit) {
-                    vbe_fill_rect((uint16_t)(px + i * 2), (uint16_t)(y + row * 2), 2, 2, fg);
+                    vbe_fill_rect((uint16_t)(px + k * 2), (uint16_t)(y + row * 2), 2, 2, fg);
                 }
             }
         }
         px += 32;
-        s++;
+        i += used;
     }
 }
 

@@ -19,6 +19,7 @@
 
 #include <stdint.h>
 #include "system_cfg.h"
+#include "install_marker.h"
 
 /* ---- SlyzFS 接口（与 shell.c / auth.c 使用同一组 C 入口） ---- */
 extern int   slyzfs_mkdir(const char *path);
@@ -33,6 +34,22 @@ extern int   slyzfs_get_uid(void);
 #define CFG_TZ_MIN    (-12)
 #define CFG_TZ_MAX    14
 #define CFG_PATH_MAX  160
+
+/* 安装器写入的启动模式标记扇区（见 src\boot\installer.asm）。
+ * 只有首次启动、etc\system.cfg 还不存在时才会读它。 */
+#define CFG_BOOTMODE_LBA 8191u
+
+extern int blk_read(uint32_t lba, uint8_t *buf);
+
+static int cfg_bootmode_flag_gui(void) {
+    uint8_t sec[512];
+    if (!blk_read(CFG_BOOTMODE_LBA, sec)) return 0;
+    static const char magic[8] = { 'S','L','Y','B','M','O','D','E' };
+    for (int i = 0; i < 8; i++) {
+        if (sec[i] != (uint8_t)magic[i]) return 0;
+    }
+    return sec[8] == 1;
+}
 
 static int g_boot_gui = 0;
 static int g_timezone = 8;
@@ -53,6 +70,13 @@ static int g_theme = SYSTEM_THEME_DARK_ORANGE;
 /* 界面动画：默认关闭。 */
 static int g_anim = 0;
 static int g_loaded = 0;
+/* etc\system.cfg 是否已经成功写入内存并落盘。首次启动导入用户后，
+ * install_apply_first_boot() 需要它确认配置已经生效再清标记。 */
+static int g_cfg_ready = 0;
+
+int system_cfg_ready(void) {
+    return g_cfg_ready;
+}
 
 /* 最近一次从磁盘读到的原始内容。写回时以它为底稿过滤托管行。 */
 static char g_raw[CFG_MAX_BYTES];
@@ -418,15 +442,36 @@ void system_cfg_init(void) {
 
     if (n < 0) {
         g_raw_len = 0;
+        /* 首次启动：优先使用 GUI 安装向导写入的 SLYSET02 参数，
+         * 其次兼容旧安装器在 BOOT_MODE_LBA 留下的 "SLYBMODE" 标记，
+         * 都没有（开发者直接写镜像）时保持 TTY 默认。 */
+        int def_gui = 0;
+        int def_tz = 8;
+        int def_lang = 1;
+
+        struct InstallMarker im;
+        if (install_marker_setup_present(&im)) {
+            def_gui = im.boot_mode ? 1 : 0;
+            def_tz = im.timezone;
+            def_lang = im.lang ? 1 : 0;
+        } else {
+            def_gui = cfg_bootmode_flag_gui();
+        }
+
+        g_boot_gui = def_gui;
+        g_timezone = def_tz;
+        g_lang = def_lang;
         cfg_copy_str(g_wallpaper, CFG_DEFAULT_WALLPAPER, CFG_PATH_MAX);
         cfg_copy_str(g_avatar, CFG_DEFAULT_AVATAR, CFG_PATH_MAX);
-        if (!cfg_save_state(0, 8, 1, SYSTEM_THEME_DARK_ORANGE, 0,
+        if (!cfg_save_state(def_gui, def_tz, def_lang, SYSTEM_THEME_DARK_ORANGE, 0,
                             CFG_DEFAULT_WALLPAPER, CFG_DEFAULT_AVATAR)) {
             /* 文件系统不可写（未挂载/只读）时保持 TTY 默认模式 */
             g_boot_gui = 0;
             g_timezone = 8;
             g_lang = 1;
             g_theme = SYSTEM_THEME_DARK_ORANGE;
+        } else {
+            g_cfg_ready = 1;
         }
         g_loaded = 1;
         return;
@@ -437,7 +482,26 @@ void system_cfg_init(void) {
     for (int i = 0; i < g_raw_len; i++) g_raw[i] = buf[i];
 
     cfg_parse(buf, n);
+    g_cfg_ready = 1;
+
+    /* 安装后的首次启动：完整系统安装器会整盘复制镜像，目标盘可能
+     * 已经自带 etc\system.cfg。只要 SLYSET02 标记还在，就用安装向导
+     * 的选择覆盖启动模式/时区/语言，避免被镜像里的旧配置顶掉。
+     * 标记随后由 install_apply_first_boot() 清除。 */
+    struct InstallMarker im;
+    if (install_marker_setup_present(&im)) {
+        int gui = im.boot_mode ? 1 : 0;
+        int tz = im.timezone;
+        int lang = im.lang ? 1 : 0;
+        if (!cfg_save_state(gui, tz, lang, g_theme, g_anim,
+                            g_wallpaper, g_avatar)) {
+            /* 落盘失败：保留标记，下次启动还能重试。 */
+            g_cfg_ready = 0;
+        }
+    }
+
     g_loaded = 1;
+    return;
 }
 
 int system_cfg_boot_gui(void) {

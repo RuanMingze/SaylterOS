@@ -19,6 +19,9 @@
 /* 确保 etc 目录与配置文件存在并加载到内存。必须在 SlyzFS 挂载之后调用。 */
 void system_cfg_init(void);
 
+/* etc\system.cfg 是否已经存在并成功写入（首次启动导入用户后清标记前检查）。 */
+int system_cfg_ready(void);
+
 /* 启动模式：1 = GUI 登录/桌面，0 = TTY shell */
 int system_cfg_boot_gui(void);
 

@@ -24,6 +24,11 @@ int usb_msc_present(void);
 int usb_msc_read(uint32_t lba, uint8_t *buf);
 int usb_msc_write(uint32_t lba, const uint8_t *buf);
 
+/* 批量扇区读写：READ(10)/WRITE(10) 一次命令搬多个扇区。
+ * 安装器整盘复制用它们替代逐扇区往返。 */
+int usb_msc_read_multi(uint32_t lba, uint32_t count, uint8_t *buf);
+int usb_msc_write_multi(uint32_t lba, uint32_t count, const uint8_t *buf);
+
 /* SCSI SYNCHRONIZE CACHE(10)：把设备写缓存刷到介质。 */
 int usb_msc_flush(void);
 
@@ -35,6 +40,14 @@ void usb_msc_stats(uint32_t *reads, uint32_t *writes);
 
 /* 设备型号（INQUIRY 的 vendor + product，静态缓冲） */
 const char *usb_msc_name(void);
+
+/* 打印 xHCI/端口/legacy hand-off 诊断。
+ * verbose=0 用于 dbg 控制台（每端口一行，避免刷屏）；
+ * verbose=1 用于 systeminfo（附带实时 USBCMD/USBSTS 与 PortSC 解码）。 */
+void usb_msc_diag(int verbose);
+
+/* 不重启、不 HCRST 重新扫描根端口并尝试枚举（dbg 命令 usbrescan）。 */
+int usb_msc_rescan(void);
 
 /* ---- USB HID 启动键盘（2.4G 无线键盘接收器 / USB 键盘） ----
  * 复用同一个 xHCI 控制器，使用独立槽位与中断 IN 端点。

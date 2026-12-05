@@ -56,4 +56,45 @@ uint32_t vm_swap_slot_capacity(void);
 uint32_t vm_alloc_phys_bytes(uint32_t bytes);
 void     vm_free_phys_bytes(uint32_t phys, uint32_t bytes);
 
+/* ============================================================
+ * 进程地址空间支持（Phase 0）
+ * ------------------------------------------------------------
+ * 每个进程拥有独立 PML4：PML4[0] 共享内核恒等映射（U/S=0），
+ * 用户代码/数据/堆/栈放在独立的高半区窗口（PML4[128] 起），
+ * 页表项 U/S=1。这样用户态无法读写内核页，也看不到其他进程。
+ * 所有页表页与用户页都来自 4KB 帧池，进程销毁时完整回收。
+ * ============================================================ */
+
+#define VM_MAP_PRESENT 0x001ull
+#define VM_MAP_WRITE   0x002ull
+#define VM_MAP_USER    0x004ull
+#define VM_MAP_PWT     0x008ull   /* 写穿透：帧缓冲等 MMIO 映射使用 */
+#define VM_MAP_PCD     0x010ull   /* 禁止缓存 */
+
+/* 从帧池分配/释放单个 4KB 物理帧（返回物理地址，0 = 失败）。 */
+uint32_t vm_frame_alloc(void);
+void     vm_frame_free(uint32_t phys);
+void     vm_zero_frame(uint32_t phys);
+
+/* 引导页表根（0x70000）。 */
+uint32_t vm_kernel_pml4_phys(void);
+
+/* 克隆内核 PML4：新页表共享全部内核映射（含 4GB 恒等映射与按需区），
+ * 用户窗口保持为空。失败返回 0。 */
+uint32_t vm_clone_kernel_pml4(void);
+
+/* 在指定页表中把 va 映射到 phys，按需创建中间页表。
+ * 只允许用户高半区（PML4 索引非 0），拒绝把内核映射改成用户可访问。 */
+int vm_map_page(uint64_t pml4_phys, uint64_t va, uint32_t phys, uint64_t flags);
+
+/* 检查 va 在指定页表中是否已映射且用户可访问。 */
+int vm_user_page_present(uint64_t pml4_phys, uint64_t va);
+
+/* 返回 va 对应的物理帧地址（0 = 未映射）。用于内核查写用户缓冲。 */
+uint32_t vm_user_phys(uint64_t pml4_phys, uint64_t va);
+
+/* 释放一个进程地址空间里的全部用户页与页表页（保留 PML4 自身与
+ * PML4[0] 的共享内核映射）。 */
+void vm_free_user_space(uint64_t pml4_phys);
+
 #endif /* VM_H */

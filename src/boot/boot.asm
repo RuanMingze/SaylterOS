@@ -46,9 +46,6 @@ start:
     mov sp, 0x7C00
     sti
 
-    ; --- 清屏 + 光标归位 ---
-    call clear_screen
-
     ; --- 初始化 COM1 串口 (9600 8N1) ---
     ; Line Control: 0x03 = 8 bits, no parity, 1 stop
     mov dx, COM1 + 3    ; LCR
@@ -106,60 +103,22 @@ start:
     jmp $
 
 ; ============================================================
-; clear_screen : BIOS int 0x10 / AH=0x06 滚屏清屏 + 光标归位
-; ============================================================
-clear_screen:
-    push ax
-    push bx
-    push cx
-    push dx
-    mov ax, 0x0600      ; AH=6 滚屏, AL=0 整个窗口
-    mov bh, 0x07        ; 属性：灰底白字
-    mov cx, 0           ; 左上角 (0, 0)
-    mov dh, 24          ; 右下角 (24, 79) = 25x80
-    mov dl, 79
-    int 0x10
-    ; 光标归位
-    mov ah, 0x02
-    mov bh, 0
-    mov dh, 0
-    mov dl, 0
-    int 0x10
-    pop dx
-    pop cx
-    pop bx
-    pop ax
-    ret
-
-; ============================================================
-; puts : VGA only (BIOS int 0x10)
+; puts : 只写 COM1 串口（VGA 输出已全部移除，避免污染启动画面）
 ; SI = 0 结尾字符串
-; TODO: COM1 发送（需要正确的 MCR + 等待时间）
 ; ============================================================
 puts:
     push ax
-    push bx
     push dx
-    mov ah, 0x0E        ; BIOS 电传打印
-    mov bh, 0
-    mov bl, 0x07        ; 灰底白字
     cld
 .loop:
     lodsb               ; AL = [SI++]
     test al, al
     jz .end
-
-    ; 串口日志：更前置、更详细，方便直接看启动流程
-    push ax
     mov dx, COM1
     out dx, al
-    pop ax
-
-    int 0x10            ; VGA
     jmp .loop
 .end:
     pop dx
-    pop bx
     pop ax
     ret
 

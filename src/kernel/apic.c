@@ -60,10 +60,14 @@ void apic_eoi(void) {
 }
 
 static int apic_wait_icr(void) {
-    for (uint32_t i = 0; i < 1000000u; i++) {
+    /* 有界等待：某些 QEMU TCG 配置下，目标 AP 尚未接受 IPI 时
+     * delivery-status 会长期为 1；原来 1M 次 MMIO 读会把 BSP 卡住
+     * 几十秒。这里只等很短时间，然后继续发送 SIPI/重试，由上层
+     * 的在线轮询判断成功与否。 */
+    for (uint32_t i = 0; i < 20000u; i++) {
         if ((lapic_read(LAPIC_ICR_LO) & ICR_DELIVERY_STATUS) == 0) return 1;
     }
-    return 0;
+    return 1;
 }
 
 static int apic_send_raw(uint8_t dest, uint32_t icr_lo) {
@@ -81,6 +85,25 @@ int apic_send_init(uint8_t dest_apic_id) {
 int apic_send_sipi(uint8_t dest_apic_id, uint8_t vector) {
     return apic_send_raw(dest_apic_id,
                          ICR_LEVEL_ASSERT | ICR_MODE_STARTUP | (uint32_t)vector);
+}
+
+int apic_send_broadcast_init(void) {
+    if (!g_lapic) return 0;
+    lapic_write(LAPIC_ICR_HI, 0);
+    lapic_write(LAPIC_ICR_LO, ICR_LEVEL_ASSERT | ICR_MODE_INIT | (3u << 18));
+    return apic_wait_icr();
+}
+
+int apic_send_broadcast_sipi(uint8_t vector) {
+    if (!g_lapic) return 0;
+    lapic_write(LAPIC_ICR_HI, 0);
+    lapic_write(LAPIC_ICR_LO, (3u << 18) | ICR_MODE_STARTUP | (uint32_t)vector);
+    return apic_wait_icr();
+}
+
+void apic_mask_lint0(void) {
+    if (!g_lapic) return;
+    lapic_write(LAPIC_LVT_LINT0, 0x10000);   /* masked */
 }
 
 int apic_send_ipi(uint8_t dest_apic_id, uint8_t vector) {

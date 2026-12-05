@@ -17,9 +17,14 @@ const char *shell_prompt_text(void);
 int shell_resolve_input(const char *in, char *out, int cap);
 
 /* 非交互模式：GUI 内嵌终端在执行命令前置 1，结束后清 0。
- * 打开后 rm 需要显式 -f、read_yes_no 直接拒绝、nano 转 GUI 编辑器、
- * 需要重新登录或密码输入的命令会被拒绝，避免阻塞图形循环。 */
+ * 打开后 read_yes_no 不再阻塞 TTY（有确认回调时走图形模态框），
+ * nano 转 GUI 编辑器；passwd/su 由图形模态框取输入。 */
 void shell_set_noninteractive(int on);
 int  shell_noninteractive(void);
+
+/* GUI 终端 Y/N 确认回调：设置后 ask / rm 确认改走图形模态框，
+ * 不再从 TTY 键盘阻塞读取。返回 1=yes，0=no。 */
+typedef int (*ShellConfirmFn)(const char *prompt);
+void shell_set_confirm_prompt(ShellConfirmFn fn);
 
 #endif

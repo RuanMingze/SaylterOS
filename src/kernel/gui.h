@@ -12,6 +12,10 @@
  * 重启/关机会直接复位或断电，不会返回。 */
 void gui_main(void);
 
+/* 启动方式：1 = 由 boot.mode=gui 直接启动（Windows 风格开机画面），
+ * 0 = 用户在 TTY 里输入 gui（保留原有进度条启动画面）。 */
+void gui_set_boot_start(int from_boot);
+
 /* 请求下一帧整屏重绘。SLYZ 应用修改壁纸/头像后调用，
  * 否则局部脏矩形重绘只会刷新设置窗口，桌面背景保持旧图。 */
 void gui_request_redraw_all(void);

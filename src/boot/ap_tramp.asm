@@ -33,6 +33,7 @@ global ap_tramp_end
 global ap_tramp_cr3_off
 global ap_tramp_entry_off
 global ap_tramp_stack_off
+global ap_tramp_lock_off
 
 ap_tramp_start:
     ; ---- 数据区（C 侧写入）----
@@ -42,7 +43,9 @@ ap_tramp_cr3_off:
 ap_tramp_entry_off:
     dq 0                               ; 64 位 C 入口
 ap_tramp_stack_off:
-    dq 0                               ; 本核栈顶
+    dq 0                               ; 每核栈区基址（不是栈顶）
+ap_tramp_lock_off:
+    dd 0                               ; 广播启动时的串行化自旋锁
 
 ap_start16:
     cli
@@ -74,6 +77,14 @@ pm32_entry:
     mov ss, ax
     mov fs, ax
     mov gs, ax
+
+    ; 广播 SIPI 会让所有 AP 同时到达这里。16→64 位切换期间
+    ; 共用的 trampoline 数据（CR3/EFER/CR0/GDT）只允许一个 AP
+    ; 进入；用自旋锁串行化，避免并发切换互相踩状态。
+    mov ebx, RUN(ap_tramp_lock_off)
+.lock_wait:
+    lock bts dword [ebx], 0
+    jc .lock_wait
 
     ; CR4.PAE = 1
     mov eax, cr4
@@ -110,7 +121,22 @@ pm64_entry:
     mov fs, ax
     mov gs, ax
 
-    mov rsp, [abs RUN(ap_tramp_stack_off)]
+    ; 广播 SIPI 时所有 AP 同时启动，不能再用一个共享的栈顶。
+    ; 读取本核 LAPIC ID，按 id 选择 g_ap_stacks[id]（每核 16KB）。
+    mov ecx, 0xFEE00020
+    mov eax, [rcx]
+    shr eax, 24
+    cmp eax, 15
+    ja .halt
+    inc eax
+    shl eax, 14                       ; * 16384
+    mov rdx, [abs RUN(ap_tramp_stack_off)]
+    add rdx, rax
+    mov rsp, rdx
+
+    ; 已经切到自己的栈并进入长模式，释放锁让下一个 AP 继续。
+    mov ecx, RUN(ap_tramp_lock_off)
+    mov dword [ecx], 0
 
     mov rax, [abs RUN(ap_tramp_entry_off)]
     call rax

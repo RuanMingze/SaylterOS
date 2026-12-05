@@ -1936,7 +1936,13 @@ static int st_draw(int to_fb, int opaque,
         }
     }
 
-    if (s->w <= 0 || s->h <= 0) return 1;
+    if (s->w <= 0 || s->h <= 0) {
+        /* 空格/制表符本来就没有墨迹，返回成功即可。
+         * 其它字符出现空掩码说明轮廓解析或光栅化失败：必须返回 0，
+         * 让 vbe_fb_draw_char 回退 16x32 点阵。此前这里无条件 return 1，
+         * 造成"绘制成功但屏幕上一个字都没有"的静默空白。 */
+        return (cp == ' ' || cp == '\t') ? 1 : 0;
+    }
 
     int dx = pen_x + s->off_x;
     int dy = baseline + s->off_y;
@@ -1947,7 +1953,11 @@ static int st_draw(int to_fb, int opaque,
     if (dy < y) my0 = y - dy;
     if (dx + s->w > x + cw) mx1 = x + cw - dx;
     if (dy + s->h > y + ch) my1 = y + ch - dy;
-    if (mx1 <= mx0 || my1 <= my0) return 1;
+    if (mx1 <= mx0 || my1 <= my0) {
+        /* 字形被单元格完全裁掉时同样视为"这次没画"，交回上层走点阵，
+         * 避免 pen_x/advance 异常导致的静默空白。 */
+        return (cp == ' ' || cp == '\t') ? 1 : 0;
+    }
 
     const uint8_t *mask = s->mask + (uint32_t)my0 * (uint32_t)s->w + (uint32_t)mx0;
     int w = mx1 - mx0;
@@ -2018,7 +2028,6 @@ static int st_alloc_work(void) {
 }
 
 int slyertype_init_early(void) {
-#if SAYLTER_DEBUG
     extern const unsigned char slyertype_embedded_ttf[];
     extern const unsigned char slyertype_embedded_ttf_end[];
 
@@ -2043,9 +2052,6 @@ int slyertype_init_early(void) {
         }
     }
     return g_ready;
-#else
-    return 0;
-#endif
 }
 
 int slyertype_init(void) {
@@ -2063,20 +2069,17 @@ int slyertype_init(void) {
         return 0;
     }
 
-#if SAYLTER_DEBUG
-    /* 调试模式下拉丁字体已经内嵌，磁盘阶段只补 CJK 面。 */
+    /* 内嵌拉丁字体先就位：全新安装的文件系统为空，没有磁盘 TTF，
+     * 只有内嵌字体才能保证 SlyerType 可用（否则文字退回 16x32 点阵）。 */
     if (g_face_count == 0) (void)slyertype_init_early();
+
+    /* 磁盘字体补充字面：CJK 变量字体提供中文平滑字形；若仍存在
+     * ubuntu-mono.ttf 也允许加载（与内嵌面重复时由引擎去重）。 */
     static const char *candidates[] = {
         "system\\fonts\\noto-sans-sc.ttf",
-        "system\\fonts\\saylter-sans.ttf"
+        "system\\fonts\\saylter-sans.ttf",
+        "system\\fonts\\ubuntu-mono.ttf"
     };
-#else
-    static const char *candidates[] = {
-        "system\\fonts\\ubuntu-mono.ttf",
-        "system\\fonts\\noto-sans-sc.ttf",
-        "system\\fonts\\saylter-sans.ttf"
-    };
-#endif
 
     for (int i = 0; i < (int)(sizeof(candidates) / sizeof(candidates[0])); i++) {
         if (st_load_face(candidates[i])) {

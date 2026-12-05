@@ -139,7 +139,18 @@ static uint32_t g_reads;
 static uint32_t g_writes;
 static uint32_t g_tag;
 static int      g_state;
+static int      g_try_count;         /* 初始化尝试次数（上限 4） */
 static char     g_name[32];
+
+/* ---- 诊断状态（systeminfo 输出，真机排查用） ---- */
+static int      g_diag_phase;        /* 0=未探测 1=就绪 2=init失败 3=无存储 4=无控制器 */
+static int      g_diag_bus = -1;
+static int      g_diag_slot = -1;
+static int      g_diag_fn = -1;
+static uint32_t g_diag_bar;
+static int      g_diag_legacy;       /* 0=无能力 1=已接管/无需 2=BIOS未释放 */
+static uint32_t g_diag_conn;         /* bit p 置位表示端口 p 有设备 */
+static uint32_t g_diag_speed[16];    /* 端口 p 的速度码 */
 
 /* ============================================================
  * 基础工具
@@ -588,45 +599,137 @@ static int scsi_probe(void) {
  * 控制器
  * ============================================================ */
 
+/* ============================================================
+ * EHCI Legacy Support Hand-Off
+ * ------------------------------------------------------------
+ * Legacy BIOS 在把启动权移交给 OS 之后，仍可能通过 USB Legacy
+ * Support 能力把 EHCI 端口保留在自己的 SMM 里：
+ *   - "EHCI Hand-off" 打开时，BIOS 会释放 BIOS-owned semaphore；
+ *   - 关闭时，BIOS 永远不释放，必须由 OS 主动置 OS-owned 并
+ *     等待 BIOS-owned 清零，随后关闭 SMI 使能，否则 BIOS 会在
+ *     后台反复复位/轮询端口，枚举必然失败。
+ *
+ * EECP 链中 Capability ID 1 = USB Legacy Support。
+ * 该能力第一个 DWORD：
+ *   bit 0..7   Capability ID
+ *   bit 8..15  Next EECP（dword 为单位）
+ *   bit 16     BIOS-owned semaphore
+ *   bit 24     OS-owned semaphore
+ * 紧随其后的 DWORD 是 USBLEGCTLSTS，低 16 位是 SMI 使能位，
+ * 高 16 位是 W1C 状态位（不能写 1）。
+ * ============================================================ */
+
+static int ehci_legacy_handoff(uint32_t base) {
+    uint32_t hcc = rd32(base + EHCI_HCCPARAMS);
+    uint32_t eecp = (hcc >> 8) & 0xFFu;
+
+    if (eecp == 0u) {
+        printk("[EHCI] legacy: no EECP (hcc=0x%x)\n", hcc);
+        return 0;
+    }
+
+    uint32_t off = eecp * 4u;
+    for (int guard = 0; guard < 32 && off != 0u; guard++) {
+        uint32_t cap = rd32(base + off);
+        uint32_t id = cap & 0xFFu;
+        uint32_t next = (cap >> 8) & 0xFFu;
+
+        if (id == 1u) {
+            uint32_t v = cap;
+            int bios_owned = (int)((v >> 16) & 1u);
+            int os_owned = (int)((v >> 24) & 1u);
+            int result = 1;
+
+            printk("[EHCI] legacy cap@0x%x bios=%d os=%d\n",
+                   (unsigned int)off, bios_owned, os_owned);
+
+            if (bios_owned) {
+                wr32(base + off, v | (1u << 24));
+                uint64_t start = u_rdtsc();
+                while ((rd32(base + off) & (1u << 16)) != 0u) {
+                    if (u_rdtsc() - start > EHCI_TIMEOUT_INIT) {
+                        /* 与 Linux 一致：BIOS 不释放时仍强制继续。
+                         * 清掉 SMI 使能后绝大多数芯片组可以把端口
+                         * 交还给 OS；若硬件真正用 SMI 拦截 MMIO，
+                         * 后面的 HCRESET 会超时并安全放弃。 */
+                        printk("[EHCI] BIOS handoff timeout, forcing\n");
+                        result = 2;
+                        break;
+                    }
+                }
+                if ((rd32(base + off) & (1u << 16)) == 0u) {
+                    printk("[EHCI] BIOS handoff complete\n");
+                }
+            }
+
+            /* 关闭 SMI 使能：bit 0..15 中除状态位之外全部清零。
+             * 高 16 位是 W1C 状态，原样回写 0 不会误清。 */
+            uint32_t ctl = rd32(base + off + 4u);
+            if ((ctl & 0x0000FFFFu) != 0u) {
+                wr32(base + off + 4u, ctl & ~0x0000FFFFu);
+                printk("[EHCI] SMI disabled (legctlsts=0x%x)\n", ctl);
+            }
+            return result;
+        }
+
+        if (next == 0u) {
+            break;
+        }
+        off = next * 4u;
+    }
+
+    printk("[EHCI] legacy: capability not found\n");
+    return 0;
+}
+
 static int find_ehci(void) {
-    for (uint8_t bus = 0; bus < 4; bus++) {
+    for (uint32_t bus = 0; bus < 256u; bus++) {
         for (uint8_t slot = 0; slot < 32; slot++) {
-            uint32_t id = pci_read32(bus, slot, 0, 0x00);
+            uint32_t id = pci_read32((uint8_t)bus, slot, 0, 0x00);
             if (id == 0xFFFFFFFFu) continue;
 
-            uint8_t header = pci_read8(bus, slot, 0, 0x0E);
+            uint8_t header = pci_read8((uint8_t)bus, slot, 0, 0x0E);
             uint8_t funcs = (header & 0x80u) ? 8u : 1u;
 
             for (uint8_t fn = 0; fn < funcs; fn++) {
-                uint32_t cfg = pci_read32(bus, slot, fn, 0x00);
+                uint32_t cfg = pci_read32((uint8_t)bus, slot, fn, 0x00);
                 if (cfg == 0xFFFFFFFFu) continue;
 
-                uint8_t prog = pci_read8(bus, slot, fn, 0x09);
-                uint8_t sub = pci_read8(bus, slot, fn, 0x0A);
-                uint8_t cls = pci_read8(bus, slot, fn, 0x0B);
+                uint8_t prog = pci_read8((uint8_t)bus, slot, fn, 0x09);
+                uint8_t sub = pci_read8((uint8_t)bus, slot, fn, 0x0A);
+                uint8_t cls = pci_read8((uint8_t)bus, slot, fn, 0x0B);
                 if (cls != 0x0Cu || sub != 0x03u || prog != 0x20u) continue;
 
-                uint32_t lo = pci_read32(bus, slot, fn, 0x10);
-                uint32_t hi = pci_read32(bus, slot, fn, 0x14);
+                uint32_t lo = pci_read32((uint8_t)bus, slot, fn, 0x10);
+                uint32_t hi = pci_read32((uint8_t)bus, slot, fn, 0x14);
                 uint32_t btype = (lo >> 1) & 3u;
                 uint32_t bar = lo & ~0x0Fu;
                 printk("[EHCI] bar_lo=0x%x bar_hi=0x%x type=%u\n",
                        lo, hi, btype);
-                if (lo & 1u) return 0;
+                if (lo & 1u) continue;
                 if (btype == 2u && hi != 0) {
                     printk("[EHCI] BAR above 4GB, unsupported\n");
-                    return 0;
+                    continue;
                 }
-                if (bar == 0) return 0;
+                if (bar == 0) continue;
 
-                uint16_t cmd = pci_read16(bus, slot, fn, 0x04);
-                pci_write16(bus, slot, fn, 0x04, (uint16_t)(cmd | 0x0006u));
+                uint16_t cmd = pci_read16((uint8_t)bus, slot, fn, 0x04);
+                pci_write16((uint8_t)bus, slot, fn, 0x04,
+                            (uint16_t)(cmd | 0x0006u));
 
                 g_base = bar;
                 mark_mmio_uc(g_base, 64u * 1024u);
                 printk("[EHCI] bus=%u slot=%u fn=%u BAR0=0x%x\n",
                        (unsigned int)bus, (unsigned int)slot,
                        (unsigned int)fn, g_base);
+
+                /* 必须在任何操作寄存器访问（HCRESET）之前完成接管，
+                 * 否则 BIOS 的 SMI 处理程序会和我们的复位竞争端口。 */
+                g_diag_legacy = ehci_legacy_handoff(g_base);
+                g_diag_bus = (int)bus;
+                g_diag_slot = (int)slot;
+                g_diag_fn = (int)fn;
+                g_diag_bar = bar;
                 return 1;
             }
         }
@@ -688,6 +791,10 @@ static int controller_init(void) {
     for (uint32_t p = 1; p <= g_ports; p++) {
         uint32_t reg = g_op + EHCI_PORTSC(p);
         uint32_t v = rd32(reg);
+        if (v & EHCI_PORT_CCS) {
+            g_diag_conn |= (1u << p);
+            g_diag_speed[p] = EHCI_PORT_SPEED(v);
+        }
         v &= ~(1u << 13);          /* PO：归 EHCI 所有 */
         v &= ~(EHCI_PORT_CSC | EHCI_PORT_PEC | EHCI_PORT_OCC);
         v |= EHCI_PORT_PP;
@@ -747,11 +854,20 @@ static int port_reset(uint32_t port) {
             g_speed = EHCI_PORT_SPEED(v);
             printk("[EHCI] port%u enabled speed=%u portsc=0x%x\n",
                    port, g_speed, v);
+            /* 真实 EHCI 只调度高速设备；全速设备(0)在多数芯片组上
+             * PE 根本不会置位，会走下面的超时分支。少数实现（含
+             * QEMU）能直接驱动全速设备，这里允许尝试，避免误杀。
+             * 低速设备(1)从不由 EHCI 驱动，必须立即失败。 */
+            if (g_speed == 1u) {
+                printk("[EHCI] port%u low-speed device, "
+                       "companion controller required\n", port);
+                return 0;
+            }
             return 1;
         }
         if (u_rdtsc() - start > EHCI_TIMEOUT_INIT) {
-            printk("[EHCI] port%u not enabled before=0x%x now=0x%x\n",
-                   port, before, v);
+            printk("[EHCI] port%u not enabled before=0x%x now=0x%x po=%u\n",
+                   port, before, v, (unsigned int)((v >> 13) & 1u));
             return 0;
         }
     }
@@ -813,19 +929,10 @@ static int parse_config(uint32_t *mps_in, uint32_t *mps_out,
     return 1;
 }
 
-static int enumerate_device(void) {
-    uint32_t port = 0;
-    for (uint32_t p = 1; p <= g_ports; p++) {
-        uint32_t v = rd32(g_op + EHCI_PORTSC(p));
-        if (v & EHCI_PORT_CCS) {
-            port = p;
-            break;
-        }
-    }
-    if (port == 0) {
-        printk("[EHCI] no device connected\n");
-        return 0;
-    }
+/* 尝试一个根端口。
+ * addr 由调用方分配：每尝试一个端口使用不同地址，避免前一个
+ * 非存储设备仍占用地址 1 时与新设备冲突。 */
+static int try_port(uint32_t port, uint32_t addr) {
     g_port = port;
 
     if (!port_reset(port)) {
@@ -836,45 +943,67 @@ static int enumerate_device(void) {
     g_addr = 0;
     ehci_invalidate_ep_cache();
 
+    /* 先按 8 字节读设备描述符前 8 字节，取得 bMaxPacketSize0。
+     * 高速设备固定 64；全速设备可能是 8/16/32/64，必须在完整
+     * 读取前更新 EP0 包长，否则描述符会截断或超时。 */
+    if (!ehci_control(0x80, 6, 0x0100, 0, g_desc, 8, 1)) {
+        printk("[EHCI] port%u get device header failed\n", port);
+        return 0;
+    }
+    if (g_speed != 2u) {
+        uint32_t mps0 = (uint32_t)g_desc[7];
+        if (mps0 != 8u && mps0 != 16u && mps0 != 32u && mps0 != 64u) {
+            mps0 = 8u;
+        }
+        if (mps0 != g_ep0_mps) {
+            g_ep0_mps = mps0;
+            ehci_invalidate_ep_cache();
+        }
+    }
+
     /* 第一次 GET_DESCRIPTOR：读 18 字节 */
     if (!ehci_control(0x80, 6, 0x0100, 0, g_desc, 18, 1)) {
-        printk("[EHCI] get device descriptor failed\n");
+        printk("[EHCI] port%u get device descriptor failed\n", port);
         return 0;
     }
 
-    printk("[EHCI] device %x:%x\n",
+    printk("[EHCI] port%u device %x:%x\n",
+           port,
            (unsigned int)(g_desc[8] | ((uint32_t)g_desc[9] << 8)),
            (unsigned int)(g_desc[10] | ((uint32_t)g_desc[11] << 8)));
 
-    /* SET_ADDRESS(1) */
-    if (!ehci_control(0x00, 5, 1, 0, 0, 0, 0)) {
-        printk("[EHCI] set address failed\n");
+    /* SET_ADDRESS */
+    if (!ehci_control(0x00, 5, (uint16_t)addr, 0, 0, 0, 0)) {
+        printk("[EHCI] port%u set address %u failed\n", port, addr);
         return 0;
     }
-    g_addr = 1;
+    g_addr = addr;
     ehci_invalidate_ep_cache();
     delay_loops(100000u);
 
     /* 用新地址重新读一次描述符 */
     if (!ehci_control(0x80, 6, 0x0100, 0, g_desc, 18, 1)) {
-        printk("[EHCI] re-read device descriptor failed\n");
+        printk("[EHCI] port%u re-read device descriptor failed\n", port);
+        return 0;
+    }
+
+    /* 先解析配置描述符，确认是 BOT/SCSI 再 SET_CONFIGURATION。
+     * 真机上键盘/鼠标/Hub 经常排在 U 盘前面，如果无条件配置，
+     * 会把它们从启动状态改掉，后续 USB 键盘初始化更困难。 */
+    uint32_t mps_in, mps_out, ep_in, ep_out;
+    if (!parse_config(&mps_in, &mps_out, &ep_in, &ep_out)) {
+        printk("[EHCI] port%u device is not BOT/SCSI, skipped\n", port);
         return 0;
     }
 
     /* SET_CONFIGURATION(1) */
     if (!ehci_control(0x00, 9, 1, 0, 0, 0, 0)) {
-        printk("[EHCI] set configuration failed\n");
+        printk("[EHCI] port%u set configuration failed\n", port);
         return 0;
     }
 
     /* SET_INTERFACE(0) */
     ehci_control(0x01, 11, 0, 0, 0, 0, 0);
-
-    uint32_t mps_in, mps_out, ep_in, ep_out;
-    if (!parse_config(&mps_in, &mps_out, &ep_in, &ep_out)) {
-        printk("[EHCI] no BOT/SCSI interface\n");
-        return 0;
-    }
 
     g_bin_num = ep_in;
     g_bout_num = ep_out;
@@ -932,33 +1061,67 @@ static int enumerate_device(void) {
     return 1;
 }
 
+static int enumerate_device(void) {
+    /* 真机根端口上通常同时插着键盘、鼠标、U 盘，甚至内部 Hub。
+     * 必须遍历全部根端口，跳过非存储设备继续找，不能只试第一个。 */
+    for (uint32_t p = 1; p <= g_ports; p++) {
+        uint32_t v = rd32(g_op + EHCI_PORTSC(p));
+
+        if ((v & EHCI_PORT_CCS) == 0) {
+            continue;
+        }
+
+        printk("[EHCI] root port%u connected portsc=0x%x speed=%u po=%u\n",
+               p, v, (unsigned int)EHCI_PORT_SPEED(v),
+               (unsigned int)((v >> 13) & 1u));
+
+        if (try_port(p, p)) {
+            return 1;
+        }
+        printk("[EHCI] port%u skipped\n", p);
+    }
+
+    printk("[EHCI] no mass-storage device on any root port\n");
+    return 0;
+}
+
 /* ============================================================
  * 对外
  * ============================================================ */
 
 int ehci_msc_init(void) {
     if (g_state == 1) return 1;
-    if (g_state == 2) return 0;
-    g_state = 2;
 
-    if (!find_ehci()) {
+    if (g_try_count >= 4) return 0;
+    g_try_count++;
+
+    /* 失败不能永久锁死：调试模式会在 dbg 控制台阶段先探测一次
+     * （裸写日志需要启动盘），那一轮可能因为 BIOS 仍持有 USB 端口
+     * 而失败。进入正常启动后 BIOS 已释放，必须允许重新探测。 */
+    if (find_ehci()) {
+        g_diag_phase = 2;
+        if (controller_init()) {
+            if (enumerate_device()) {
+                g_state = 1;
+                g_diag_phase = 1;
+                printk("[EHCI] %s, %u sectors (%u MB)\n",
+                       g_name, g_total_sectors,
+                       (unsigned int)(g_total_sectors / 2048u));
+                return 1;
+            }
+            g_diag_phase = 3;
+            printk("[EHCI] no usable mass-storage device\n");
+        } else {
+            g_diag_phase = 2;
+            printk("[EHCI] init failed\n");
+        }
+    } else {
+        g_diag_phase = 4;
         printk("[EHCI] no EHCI controller\n");
-        return 0;
-    }
-    if (!controller_init()) {
-        printk("[EHCI] init failed\n");
-        return 0;
-    }
-    if (!enumerate_device()) {
-        printk("[EHCI] no usable mass-storage device\n");
-        return 0;
     }
 
-    g_state = 1;
-    printk("[EHCI] %s, %u sectors (%u MB)\n",
-           g_name, g_total_sectors,
-           (unsigned int)(g_total_sectors / 2048u));
-    return 1;
+    g_state = 2;
+    return 0;
 }
 
 int ehci_msc_present(void) {
@@ -966,39 +1129,68 @@ int ehci_msc_present(void) {
 }
 
 int ehci_msc_read(uint32_t lba, uint8_t *buf) {
-    if (g_state != 1) return 0;
-
-    uint8_t cb[10];
-    u_memset(cb, 0, sizeof(cb));
-    cb[0] = 0x28;
-    cb[2] = (uint8_t)(lba >> 24);
-    cb[3] = (uint8_t)(lba >> 16);
-    cb[4] = (uint8_t)(lba >> 8);
-    cb[5] = (uint8_t)lba;
-    cb[8] = 1;
-
-    if (!bot_command(cb, 10, g_xfer_buf, 512, 1)) return 0;
-    u_memcpy(buf, g_xfer_buf, 512);
-    g_reads++;
-    return 1;
+    return ehci_msc_read_multi(lba, 1, buf);
 }
 
 int ehci_msc_write(uint32_t lba, const uint8_t *buf) {
+    return ehci_msc_write_multi(lba, 1, buf);
+}
+
+/* 批量读：一条 READ(10) 搬 8 个扇区（4KB，g_xfer_buf 大小）。 */
+int ehci_msc_read_multi(uint32_t lba, uint32_t count, uint8_t *buf) {
     if (g_state != 1) return 0;
 
-    u_memcpy(g_xfer_buf, buf, 512);
+    while (count > 0) {
+        uint32_t n = (count > 8u) ? 8u : count;
+        uint32_t bytes = n * 512u;
 
-    uint8_t cb[10];
-    u_memset(cb, 0, sizeof(cb));
-    cb[0] = 0x2A;
-    cb[2] = (uint8_t)(lba >> 24);
-    cb[3] = (uint8_t)(lba >> 16);
-    cb[4] = (uint8_t)(lba >> 8);
-    cb[5] = (uint8_t)lba;
-    cb[8] = 1;
+        uint8_t cb[10];
+        u_memset(cb, 0, sizeof(cb));
+        cb[0] = 0x28;
+        cb[2] = (uint8_t)(lba >> 24);
+        cb[3] = (uint8_t)(lba >> 16);
+        cb[4] = (uint8_t)(lba >> 8);
+        cb[5] = (uint8_t)lba;
+        cb[7] = (uint8_t)(n >> 8);
+        cb[8] = (uint8_t)n;
 
-    if (!bot_command(cb, 10, g_xfer_buf, 512, 0)) return 0;
-    g_writes++;
+        if (!bot_command(cb, 10, g_xfer_buf, bytes, 1)) return 0;
+        u_memcpy(buf, g_xfer_buf, bytes);
+        g_reads += n;
+
+        lba += n;
+        buf += bytes;
+        count -= n;
+    }
+    return 1;
+}
+
+int ehci_msc_write_multi(uint32_t lba, uint32_t count, const uint8_t *buf) {
+    if (g_state != 1) return 0;
+
+    while (count > 0) {
+        uint32_t n = (count > 8u) ? 8u : count;
+        uint32_t bytes = n * 512u;
+
+        u_memcpy(g_xfer_buf, buf, bytes);
+
+        uint8_t cb[10];
+        u_memset(cb, 0, sizeof(cb));
+        cb[0] = 0x2A;
+        cb[2] = (uint8_t)(lba >> 24);
+        cb[3] = (uint8_t)(lba >> 16);
+        cb[4] = (uint8_t)(lba >> 8);
+        cb[5] = (uint8_t)lba;
+        cb[7] = (uint8_t)(n >> 8);
+        cb[8] = (uint8_t)n;
+
+        if (!bot_command(cb, 10, g_xfer_buf, bytes, 0)) return 0;
+        g_writes += n;
+
+        lba += n;
+        buf += bytes;
+        count -= n;
+    }
     return 1;
 }
 
@@ -1022,4 +1214,48 @@ void ehci_msc_stats(uint32_t *reads, uint32_t *writes) {
 
 const char *ehci_msc_name(void) {
     return g_name;
+}
+
+/* ============================================================
+ * 诊断输出（systeminfo）
+ * ------------------------------------------------------------
+ * 真机没有串口时，用户只能通过系统信息判断 USB 探测停在哪一步：
+ *   - 没找到 EHCI 控制器；
+ *   - 找到控制器但初始化失败；
+ *   - 端口上只有全速/低速设备（需要 UHCI/OHCI companion）；
+ *   - 枚举失败或没有 BOT 设备。
+ * ============================================================ */
+void ehci_msc_diag(void) {
+    if (g_diag_phase == 0) {
+        printk("  EHCI       : not probed\n");
+        return;
+    }
+    if (g_diag_phase == 4) {
+        printk("  EHCI       : no controller\n");
+        return;
+    }
+
+    printk("  EHCI       : %02x:%02x.%x bar=0x%x ports=%u legacy=%s\n",
+           (unsigned int)g_diag_bus, (unsigned int)g_diag_slot,
+           (unsigned int)g_diag_fn, (unsigned int)g_diag_bar,
+           (unsigned int)g_ports,
+           g_diag_legacy == 1 ? "owned" :
+           (g_diag_legacy == 2 ? "BIOS-timeout" : "none"));
+
+    for (uint32_t p = 1; p <= g_ports && p < 16u; p++) {
+        if ((g_diag_conn & (1u << p)) == 0u) {
+            continue;
+        }
+        printk("    port%-2u   : %s\n", (unsigned int)p,
+               g_diag_speed[p] == 2u ? "high-speed" : "full/low-speed");
+    }
+
+    if (g_diag_phase == 1) {
+        printk("    state    : ready, %u sectors\n",
+               (unsigned int)g_total_sectors);
+    } else if (g_diag_phase == 2) {
+        printk("    state    : controller init failed\n");
+    } else {
+        printk("    state    : no BOT/SCSI device\n");
+    }
 }

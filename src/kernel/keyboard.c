@@ -24,6 +24,8 @@
 
 static uint8_t shift_pressed = 0;
 static uint8_t ctrl_pressed = 0;
+/* Alt 只用于 GUI 快捷键（Alt+F4）。两个扫描码入口共用同一状态。 */
+static uint8_t alt_pressed = 0;
 static uint8_t caps_lock = 0;
 static uint8_t num_lock = 0;
 static uint8_t scroll_lock = 0;
@@ -91,6 +93,7 @@ void kb_flush(void) {
     KB_TAIL = KB_HEAD;
     shift_pressed = 0;
     ctrl_pressed = 0;
+    alt_pressed = 0;
     ext_prefix = 0;
 
     if (flags & 0x200u) {
@@ -452,6 +455,8 @@ char kb_read_char(void) {
             ctrl_pressed = 0;
         } else if (code == 0x2A || code == 0x36) {
             shift_pressed = 0;
+        } else if (code == 0x38) {
+            alt_pressed = 0;
         }
         return 0;
     }
@@ -464,6 +469,16 @@ char kb_read_char(void) {
     if (code == 0x2A || code == 0x36) {
         shift_pressed = 1;
         return 0;
+    }
+
+    if (code == 0x38) {
+        alt_pressed = 1;
+        return 0;
+    }
+
+    /* Alt+F4：GUI 专用键码 0xFD（有焦点窗口则关闭，桌面则弹电源菜单） */
+    if (alt_pressed && code == 0x3E) {
+        return (char)0xFD;
     }
 
     /* Ctrl+Space 是输入法的标准切换键；空格不是字母，无法走下面的
@@ -564,6 +579,8 @@ char scancode_to_char(uint8_t sc) {
             ctrl_pressed = 0;
         } else if (code == 0x2A || code == 0x36) {
             shift_pressed = 0;
+        } else if (code == 0x38) {
+            alt_pressed = 0;
         }
         return 0;
     }
@@ -576,6 +593,16 @@ char scancode_to_char(uint8_t sc) {
     if (code == 0x2A || code == 0x36) {
         shift_pressed = 1;
         return 0;
+    }
+
+    if (code == 0x38) {
+        alt_pressed = 1;
+        return 0;
+    }
+
+    /* Alt+F4：GUI 专用键码 0xFD（有焦点窗口则关闭，桌面则弹电源菜单） */
+    if (alt_pressed && code == 0x3E) {
+        return (char)0xFD;
     }
 
     /* Ctrl+Space 是输入法的标准切换键；空格不是字母，无法走下面的

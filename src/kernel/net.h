@@ -113,13 +113,36 @@ int  net_tcp_send(const void *data, uint32_t len, uint32_t timeout_ms);
 int  net_tcp_recv(void *buf, uint32_t buflen, uint32_t timeout_ms);
 void net_tcp_close(void);
 
-/* HTTP GET（GUI 浏览器）。
+/* HTTP/HTTPS GET（GUI 浏览器）。
  * out/cap 是响应体缓冲（建议 >= 64KB），头部会在缓冲内就地前移覆盖。
  * status_out 返回 HTTP 状态码（拿不到时为 0），ctype_out 返回 Content-Type。
- * 返回响应体长度；-1 = URL/连接失败；-2 = 响应头不完整。
- * 只支持 http://，不跟随重定向，不发送 Accept-Encoding（避免 gzip）。 */
+ * 返回响应体长度；< 0 见下面的 NET_HTTP_ERR_*。
+ * 支持 http:// 与 https://；不跟随重定向，不发送 Accept-Encoding。
+ * insecure != 0 时跳过证书验证（“仍然继续”），默认走 net_http_get。 */
+#define NET_HTTP_ERR_CONNECT     (-1)
+#define NET_HTTP_ERR_HEADERS     (-2)
+#define NET_HTTP_ERR_TLS_VERIFY  (-3)
+#define NET_HTTP_ERR_TLS         (-4)
+#define NET_HTTP_ERR_RANGE       (-5)
+
 int net_http_get(const char *url, char *out, int cap, int *status_out,
                  char *ctype_out, int ctype_cap);
+int net_http_get_ex(const char *url, char *out, int cap, int *status_out,
+                    char *ctype_out, int ctype_cap, int insecure);
+
+/* HTTP Range GET。
+ *
+ * 只请求 [offset, offset+len) 这一段，服务器必须返回 206 Partial
+ * Content；返回 200（忽略 Range）时返回 NET_HTTP_ERR_RANGE，调用方
+ * 应判定该镜像源不可按需读取。
+ *
+ * out/cap 同时用于接收响应头与正文，cap 必须至少为 len + 2048。
+ * status_out 返回 HTTP 状态码；total_out 返回 Content-Range 里的
+ * 资源总字节数（拿不到时为 0）。
+ * 返回正文长度；负值见 NET_HTTP_ERR_*。 */
+int net_http_get_range(const char *url, uint32_t offset, uint32_t len,
+                       uint8_t *out, int cap, int *status_out,
+                       uint32_t *total_out, int insecure);
 
 /* ---------- shell 命令入口 ---------- */
 void netcmd_ip(const char *args);

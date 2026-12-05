@@ -32,6 +32,16 @@ start:
 
     mov [boot_drive], dl
 
+%ifdef ISO_BOOT
+    ; El Torito 启动：BIOS 已经把整个引导镜像（本扇区 + 安装器主体）
+    ; 加载到 0x7C00，主体就在 0x7E00，无需再按介质 LBA 读取。
+    xor ax, ax
+    mov ds, ax
+    mov dl, [boot_drive]
+    db 0xEA
+    dw MAIN_ADDR
+    dw 0x0000
+%else
     ; 文本模式 80x25，清屏
     mov ax, 0x0003
     int 0x10
@@ -76,6 +86,7 @@ start:
     db 0xEA
     dw MAIN_ADDR
     dw 0x0000
+%endif
 
 .fail:
     xor ax, ax

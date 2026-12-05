@@ -67,4 +67,21 @@ uint32_t smp_parallel_timeouts(void);
 /* 自检：并行执行 32 个分片并核对结果。返回 1 通过。 */
 int smp_parallel_selftest(void);
 
+/* ============================================================
+ * Phase 10：跨核 IPI（用户调度）
+ * ------------------------------------------------------------
+ *   0xF0  并行池唤醒（既有）
+ *   0xF1  TLB shootdown
+ *   0xF3  AP 抢占 tick（BSP 的 IRQ0 广播）
+ * ============================================================ */
+
+/* 广播 0xF0，唤醒所有 AP 检查共享用户队列。 */
+void smp_wake_aps(void);
+
+/* 广播 0xF3，让 AP 对当前用户进程做一次时间片/预算检查。 */
+void smp_timer_tick_aps(void);
+
+/* 广播 0xF1 并等待所有 AP 确认已刷新 TLB。 */
+void smp_tlb_shootdown(void);
+
 #endif /* SMP_H */

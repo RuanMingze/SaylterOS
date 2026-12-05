@@ -20,6 +20,8 @@
 #include <stddef.h>
 #include "io.h"
 #include "net.h"
+#include "tls.h"
+#include "saylter_version.h"
 
 /* ============================================================
  * 基础工具
@@ -1700,25 +1702,36 @@ void net_poll(void) {
  * HTTP GET（GUI 浏览器使用）
  * ------------------------------------------------------------
  * 约束：
- *   1. 只支持 http://（https 需要 TLS，当前未实现）；
- *   2. 不跟随 3xx 重定向，状态码原样交给调用方显示；
- *   3. 用 HTTP/1.0 请求，避免 chunked 编码——1.0 下服务器要么给
- *      Content-Length，要么直接关连接，两者都能线性读完；
+ *   1. 支持 http:// 与 https://（TLS 由 tls.c 提供）；
+ *   2. 自动跟随 3xx（含 308）最多 HTTP_MAX_HOPS 跳，Location 支持
+ *      绝对地址、协议相对、绝对路径、相对路径四种形式；
+ *   3. 用 HTTP/1.0 请求，但反代仍可能回 chunked，正文会就地解码；
  *   4. 只把响应体拷进调用方缓冲，头部在缓冲内就地前移覆盖。
- * 返回响应体长度；-1 = 参数/连接失败；-2 = 头部不完整。
+ * 返回响应体长度；负值见 NET_HTTP_ERR_*。
  * ============================================================ */
 
 static int http_parse_url(const char *url, char *host, int host_cap,
-                          uint16_t *port, char *path, int path_cap) {
-    if (!url || !host || !port || !path) return 0;
+                          uint16_t *port, char *path, int path_cap,
+                          int *is_tls) {
+    if (!url || !host || !port || !path || !is_tls) return 0;
     if (host_cap < 4 || path_cap < 4) return 0;
 
     const char *p = url;
-    const char *prefix = "http://";
-    for (int i = 0; prefix[i]; i++) {
-        if (p[i] != prefix[i]) return 0;
+    uint16_t def_port = 80;
+
+    if (p[0] == 'h' && p[1] == 't' && p[2] == 't' && p[3] == 'p' &&
+        p[4] == ':' && p[5] == '/' && p[6] == '/') {
+        p += 7;
+        *is_tls = 0;
+        def_port = 80;
+    } else if (p[0] == 'h' && p[1] == 't' && p[2] == 't' && p[3] == 'p' &&
+               p[4] == 's' && p[5] == ':' && p[6] == '/' && p[7] == '/') {
+        p += 8;
+        *is_tls = 1;
+        def_port = 443;
+    } else {
+        return 0;
     }
-    p += 7;
 
     int hi = 0;
     while (*p && *p != ':' && *p != '/' && hi < host_cap - 1) {
@@ -1727,7 +1740,7 @@ static int http_parse_url(const char *url, char *host, int host_cap,
     host[hi] = '\0';
     if (hi == 0) return 0;
 
-    *port = 80;
+    *port = def_port;
     if (*p == ':') {
         p++;
         uint32_t v = 0;
@@ -1764,26 +1777,197 @@ static int http_append(char *buf, int cap, int *pos, const char *s) {
     return 1;
 }
 
-int net_http_get(const char *url, char *out, int cap, int *status_out,
-                 char *ctype_out, int ctype_cap) {
-    if (!url || !out || cap < 2048) return -1;
-    if (status_out) *status_out = 0;
-    if (ctype_out && ctype_cap > 0) ctype_out[0] = '\0';
+/* ============================================================
+ * 重定向与分块传输
+ * ============================================================ */
+
+#define HTTP_MAX_HOPS 5
+
+static int http_copy(char *dst, int cap, const char *src) {
+    int i = 0;
+    while (src[i]) {
+        if (i >= cap - 1) return 0;
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+    return 1;
+}
+
+/* 取头部字段值。只在行首匹配，避免 "X-Foo-Location" 这类误命中；
+ * 名称大小写不敏感。找不到返回 0，并把 dst 清空。 */
+static int http_hdr_value(const char *buf, int hdr_end, const char *name,
+                          char *dst, int cap) {
+    int nlen = 0;
+    while (name[nlen]) nlen++;
+    if (cap > 0) dst[0] = '\0';
+
+    int i = 0;
+    while (i < hdr_end) {
+        int e = i;
+        while (e < hdr_end && buf[e] != '\r' && buf[e] != '\n') e++;
+
+        int k = 0;
+        while (k < nlen && i + k < e) {
+            char a = buf[i + k];
+            char b = name[k];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            k++;
+        }
+        if (k == nlen && i + k < e && buf[i + k] == ':') {
+            int j = i + k + 1;
+            while (j < e && (buf[j] == ' ' || buf[j] == '\t')) j++;
+            int o = 0;
+            while (j < e && o < cap - 1) dst[o++] = buf[j++];
+            dst[o] = '\0';
+            return 1;
+        }
+
+        while (e < hdr_end && buf[e] != '\n') e++;
+        i = e + 1;
+    }
+    return 0;
+}
+
+/* 就地解码 Transfer-Encoding: chunked，返回解码后长度。 */
+static int http_dechunk(char *buf, int len) {
+    int r = 0;
+    int w = 0;
+
+    while (r < len) {
+        uint32_t n = 0;
+        int digits = 0;
+        for (;;) {
+            if (r >= len) break;
+            char c = buf[r];
+            int v;
+            if (c >= '0' && c <= '9') v = c - '0';
+            else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+            else break;
+            n = (n << 4) | (uint32_t)v;
+            digits++;
+            r++;
+        }
+        if (!digits) break;
+
+        /* 跳过分块扩展，吃掉 CRLF */
+        while (r < len && buf[r] != '\n') r++;
+        if (r < len) r++;
+
+        if (n == 0) break;              /* 末块 */
+        if ((uint32_t)(len - r) < n) n = (uint32_t)(len - r);
+        for (uint32_t i = 0; i < n; i++) buf[w++] = buf[r++];
+
+        /* 数据块后面的 CRLF */
+        while (r < len && (buf[r] == '\r' || buf[r] == '\n')) r++;
+    }
+
+    return w;
+}
+
+/* 把 Location 解析成可以再次请求的绝对 URL。支持绝对地址、
+ * 协议相对（//host/path）、绝对路径、相对路径四种形式。 */
+static int http_join(const char *cur, const char *loc, char *dst, int cap) {
+    if (!loc[0]) return 0;
+
+    if (loc[0] == 'h' && loc[1] == 't' && loc[2] == 't' && loc[3] == 'p' &&
+        (loc[4] == ':' || (loc[4] == 's' && loc[5] == ':'))) {
+        return http_copy(dst, cap, loc);
+    }
 
     char host[96];
     char path[256];
     uint16_t port = 80;
-    if (!http_parse_url(url, host, (int)sizeof(host), &port,
-                        path, (int)sizeof(path))) {
-        return -1;
+    int is_tls = 0;
+    if (!http_parse_url(cur, host, (int)sizeof(host), &port,
+                        path, (int)sizeof(path), &is_tls)) {
+        return 0;
     }
 
-    if (!net_ready()) return -1;
+    char buf[512];
+    int p = 0;
+    buf[0] = '\0';
+    if (!http_append(buf, (int)sizeof(buf), &p, is_tls ? "https://" : "http://")) return 0;
+    if (!http_append(buf, (int)sizeof(buf), &p, host)) return 0;
+
+    if (loc[0] == '/' && loc[1] == '/') {
+        if (!http_append(buf, (int)sizeof(buf), &p, loc)) return 0;
+        return http_copy(dst, cap, buf);
+    }
+
+    if (port != (is_tls ? 443u : 80u)) {
+        char num[8];
+        int n = 0;
+        char tmp[8];
+        uint16_t v = port;
+        if (v == 0) tmp[n++] = '0';
+        while (v > 0) {
+            tmp[n++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+        int k = 0;
+        while (n > 0) num[k++] = tmp[--n];
+        num[k] = '\0';
+        if (!http_append(buf, (int)sizeof(buf), &p, ":")) return 0;
+        if (!http_append(buf, (int)sizeof(buf), &p, num)) return 0;
+    }
+
+    if (loc[0] == '/') {
+        if (!http_append(buf, (int)sizeof(buf), &p, loc)) return 0;
+        return http_copy(dst, cap, buf);
+    }
+
+    /* 相对路径：沿用当前路径的目录部分 */
+    int cut = 0;
+    for (int i = 0; path[i]; i++) {
+        if (path[i] == '/') cut = i + 1;
+    }
+    if (cut == 0) cut = 1;
+    char dir[256];
+    int d = 0;
+    for (int i = 0; i < cut && d < (int)sizeof(dir) - 1; i++) dir[d++] = path[i];
+    dir[d] = '\0';
+
+    if (!http_append(buf, (int)sizeof(buf), &p, dir)) return 0;
+    if (!http_append(buf, (int)sizeof(buf), &p, loc)) return 0;
+    return http_copy(dst, cap, buf);
+}
+
+int net_http_get_ex(const char *url, char *out, int cap, int *status_out,
+                    char *ctype_out, int ctype_cap, int insecure) {
+    if (!url || !out || cap < 2048) return NET_HTTP_ERR_CONNECT;
+    if (status_out) *status_out = 0;
+    if (ctype_out && ctype_cap > 0) ctype_out[0] = '\0';
+
+    char cur[512];
+    if (!http_copy(cur, (int)sizeof(cur), url)) return NET_HTTP_ERR_CONNECT;
+
+    for (int hop = 0; hop <= HTTP_MAX_HOPS; hop++) {
+
+    char host[96];
+    char path[256];
+    uint16_t port = 80;
+    int is_tls = 0;
+    if (!http_parse_url(cur, host, (int)sizeof(host), &port,
+                        path, (int)sizeof(path), &is_tls)) {
+        return NET_HTTP_ERR_CONNECT;
+    }
+
+    if (!net_ready()) return NET_HTTP_ERR_CONNECT;
 
     uint32_t ip = 0;
-    if (!net_dns_resolve(host, &ip, 6000u)) return -1;
+    if (!net_dns_resolve(host, &ip, 6000u)) return NET_HTTP_ERR_CONNECT;
 
-    if (net_tcp_connect(ip, port, 6000u) != 0) return -1;
+    if (is_tls) {
+        int rc = tls_connect_addr(host, ip, port, insecure ? 0 : 1);
+        if (rc == TLS_ERR_VERIFY) return NET_HTTP_ERR_TLS_VERIFY;
+        if (rc != TLS_OK) return NET_HTTP_ERR_TLS;
+    } else {
+        if (net_tcp_connect(ip, port, 6000u) != 0) return NET_HTTP_ERR_CONNECT;
+    }
 
     char req[512];
     int rp = 0;
@@ -1794,20 +1978,32 @@ int net_http_get(const char *url, char *out, int cap, int *status_out,
     http_append(req, (int)sizeof(req), &rp, " HTTP/1.0\r\nHost: ");
     http_append(req, (int)sizeof(req), &rp, host);
     http_append(req, (int)sizeof(req), &rp,
-                "\r\nUser-Agent: SaylterOS/0.3-Beta2 (x86_64)\r\n"
+                "\r\nUser-Agent: SaylterOS/" SAYLTER_VERSION " (x86_64)\r\n"
                 "Accept: text/html,application/xhtml+xml,text/plain,*/*\r\n"
                 "Connection: close\r\n\r\n");
 
-    if (net_tcp_send(req, (uint32_t)rp, 4000u) < 0) {
-        net_tcp_close();
-        return -1;
+    if (is_tls) {
+        if (tls_write(req, (uint32_t)rp) != rp) {
+            tls_close();
+            return NET_HTTP_ERR_TLS;
+        }
+    } else {
+        if (net_tcp_send(req, (uint32_t)rp, 4000u) < 0) {
+            net_tcp_close();
+            return NET_HTTP_ERR_CONNECT;
+        }
     }
 
     int total = 0;
     int idle = 0;
 
     while (total < cap - 1) {
-        int n = net_tcp_recv(out + total, (uint32_t)(cap - 1 - total), 600u);
+        int n;
+        if (is_tls) {
+            n = tls_read(out + total, (uint32_t)(cap - 1 - total));
+        } else {
+            n = net_tcp_recv(out + total, (uint32_t)(cap - 1 - total), 600u);
+        }
         if (n > 0) {
             total += n;
             idle = 0;
@@ -1818,10 +2014,12 @@ int net_http_get(const char *url, char *out, int cap, int *status_out,
         if (idle >= 8) break;
     }
 
-    net_tcp_close();
+    if (is_tls) tls_close();
+    else net_tcp_close();
+
     out[total] = '\0';
 
-    if (total <= 0) return -1;
+    if (total <= 0) return NET_HTTP_ERR_CONNECT;
 
     int hdr_end = -1;
     for (int i = 0; i + 3 < total; i++) {
@@ -1831,9 +2029,10 @@ int net_http_get(const char *url, char *out, int cap, int *status_out,
             break;
         }
     }
-    if (hdr_end < 0) return -2;
+    if (hdr_end < 0) return NET_HTTP_ERR_HEADERS;
 
-    if (status_out) {
+    int code = 0;
+    {
         int sp = 0;
         while (sp + 3 < hdr_end &&
                !(out[sp] == 'H' && out[sp + 1] == 'T' &&
@@ -1846,11 +2045,27 @@ int net_http_get(const char *url, char *out, int cap, int *status_out,
             out[q + 1] >= '0' && out[q + 1] <= '9' &&
             out[q + 2] >= '0' && out[q + 2] <= '9' &&
             out[q + 3] >= '0' && out[q + 3] <= '9') {
-            *status_out = (out[q + 1] - '0') * 100 +
-                          (out[q + 2] - '0') * 10 +
-                          (out[q + 3] - '0');
+            code = (out[q + 1] - '0') * 100 +
+                   (out[q + 2] - '0') * 10 +
+                   (out[q + 3] - '0');
         }
     }
+
+    /* 跟随 3xx：浏览器里 no-www -> www 这类跳转必须透明处理，
+     * 否则调用方只能看到一个空响应体。 */
+    if (code >= 300 && code < 400 && hop < HTTP_MAX_HOPS) {
+        char loc[384];
+        if (http_hdr_value(out, hdr_end, "Location", loc, (int)sizeof(loc)) &&
+            loc[0]) {
+            char next[512];
+            if (http_join(cur, loc, next, (int)sizeof(next))) {
+                http_copy(cur, (int)sizeof(cur), next);
+                continue;
+            }
+        }
+    }
+
+    if (status_out) *status_out = code;
 
     if (ctype_out && ctype_cap > 0) {
         for (int i = 0; i + 12 < hdr_end; i++) {
@@ -1876,8 +2091,289 @@ int net_http_get(const char *url, char *out, int cap, int *status_out,
         }
     }
 
+    /* HTTP/1.0 请求也可能被反代强行回 chunked（Cloudflare 就是这样），
+     * 不做解码的话页面正文会从十六进制块长度开始。
+     * 注意必须在头部被正文覆盖之前取这个字段。 */
+    int chunked = 0;
+    {
+        char te[48];
+        if (http_hdr_value(out, hdr_end, "Transfer-Encoding", te, (int)sizeof(te))) {
+            for (int i = 0; te[i]; i++) {
+                if ((te[i] == 'c' || te[i] == 'C') &&
+                    (te[i + 1] == 'h' || te[i + 1] == 'H')) {
+                    chunked = 1;
+                    break;
+                }
+            }
+        }
+    }
+
     int body_len = total - hdr_end;
     for (int i = 0; i < body_len; i++) out[i] = out[hdr_end + i];
     out[body_len] = '\0';
+
+    if (chunked) {
+        body_len = http_dechunk(out, body_len);
+        out[body_len] = '\0';
+    }
+
     return body_len;
+    }
+
+    return NET_HTTP_ERR_CONNECT;
+}
+
+int net_http_get(const char *url, char *out, int cap, int *status_out,
+                 char *ctype_out, int ctype_cap) {
+    return net_http_get_ex(url, out, cap, status_out, ctype_out, ctype_cap, 0);
+}
+
+/* ============================================================
+ * HTTP Range GET（系统文件修复使用）
+ * ------------------------------------------------------------
+ * 与 net_http_get_ex 的区别：
+ *   1. 请求带 Range: bytes=<off>-<end>，只接收这一段；
+ *   2. 服务器必须返回 206；返回 200 表示它忽略了 Range，
+ *      整个资源会从字节 0 开始发，直接报 NET_HTTP_ERR_RANGE；
+ *   3. 从 Content-Range 解析资源总长度，供调用方做容量预检。
+ * ============================================================ */
+
+/* 把 u32 十进制追加到请求缓冲。 */
+static int http_append_u32(char *buf, int cap, int *pos, uint32_t v) {
+    char rev[12];
+    int n = 0;
+    if (v == 0) rev[n++] = '0';
+    while (v > 0) {
+        rev[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    char fwd[12];
+    int k = 0;
+    while (n > 0) fwd[k++] = rev[--n];
+    fwd[k] = '\0';
+    return http_append(buf, cap, pos, fwd);
+}
+
+/* 解析 "bytes <start>-<end>/<total>"。
+ * 成功返回 1；total 可以是 '*'，此时 *total 为 0。 */
+static int http_parse_content_range(const char *s, uint32_t *start,
+                                    uint32_t *end, uint32_t *total) {
+    if (!s || !start || !end || !total) return 0;
+    while (*s == ' ' || *s == '\t') s++;
+    if (!(s[0] == 'b' || s[0] == 'B')) return 0;
+    while (*s && *s != ' ') s++;
+    while (*s == ' ') s++;
+
+    uint32_t a = 0, b = 0, t = 0;
+    int digits = 0;
+    while (*s >= '0' && *s <= '9') {
+        a = a * 10u + (uint32_t)(*s - '0');
+        s++;
+        digits++;
+    }
+    if (digits == 0 || *s != '-') return 0;
+    s++;
+    digits = 0;
+    while (*s >= '0' && *s <= '9') {
+        b = b * 10u + (uint32_t)(*s - '0');
+        s++;
+        digits++;
+    }
+    if (digits == 0) return 0;
+    if (*s == '/') {
+        s++;
+        while (*s >= '0' && *s <= '9') {
+            t = t * 10u + (uint32_t)(*s - '0');
+            s++;
+        }
+    }
+    *start = a;
+    *end = b;
+    *total = t;
+    return 1;
+}
+
+int net_http_get_range(const char *url, uint32_t offset, uint32_t len,
+                       uint8_t *out, int cap, int *status_out,
+                       uint32_t *total_out, int insecure) {
+    if (!url || !out || len == 0) return NET_HTTP_ERR_CONNECT;
+    if (cap < (int)len + 2048) return NET_HTTP_ERR_CONNECT;
+    if (status_out) *status_out = 0;
+    if (total_out) *total_out = 0;
+
+    char cur[512];
+    if (!http_copy(cur, (int)sizeof(cur), url)) return NET_HTTP_ERR_CONNECT;
+
+    for (int hop = 0; hop <= HTTP_MAX_HOPS; hop++) {
+        char host[96];
+        char path[256];
+        uint16_t port = 80;
+        int is_tls = 0;
+        if (!http_parse_url(cur, host, (int)sizeof(host), &port,
+                            path, (int)sizeof(path), &is_tls)) {
+            return NET_HTTP_ERR_CONNECT;
+        }
+        if (!net_ready()) return NET_HTTP_ERR_CONNECT;
+
+        uint32_t ip = 0;
+        if (!net_dns_resolve(host, &ip, 6000u)) return NET_HTTP_ERR_CONNECT;
+
+        if (is_tls) {
+            int rc = tls_connect_addr(host, ip, port, insecure ? 0 : 1);
+            if (rc == TLS_ERR_VERIFY) return NET_HTTP_ERR_TLS_VERIFY;
+            if (rc != TLS_OK) return NET_HTTP_ERR_TLS;
+        } else {
+            if (net_tcp_connect(ip, port, 6000u) != 0) {
+                return NET_HTTP_ERR_CONNECT;
+            }
+        }
+
+        char req[640];
+        int rp = 0;
+        req[0] = '\0';
+        http_append(req, (int)sizeof(req), &rp, "GET ");
+        http_append(req, (int)sizeof(req), &rp, path);
+        http_append(req, (int)sizeof(req), &rp, " HTTP/1.0\r\nHost: ");
+        http_append(req, (int)sizeof(req), &rp, host);
+        http_append(req, (int)sizeof(req), &rp,
+                    "\r\nUser-Agent: SaylterOS/" SAYLTER_VERSION " (x86_64)\r\n"
+                    "Accept: */*\r\nRange: bytes=");
+        http_append_u32(req, (int)sizeof(req), &rp, offset);
+        http_append(req, (int)sizeof(req), &rp, "-");
+        http_append_u32(req, (int)sizeof(req), &rp, offset + len - 1u);
+        http_append(req, (int)sizeof(req), &rp,
+                    "\r\nConnection: close\r\n\r\n");
+
+        if (is_tls) {
+            if (tls_write(req, (uint32_t)rp) != rp) {
+                tls_close();
+                return NET_HTTP_ERR_TLS;
+            }
+        } else {
+            if (net_tcp_send(req, (uint32_t)rp, 4000u) < 0) {
+                net_tcp_close();
+                return NET_HTTP_ERR_CONNECT;
+            }
+        }
+
+        int total = 0;
+        int hdr_end = -1;
+        int code = 0;
+        int chunked = 0;
+        uint32_t res_total = 0;
+        int want = (int)len;
+        int idle = 0;
+
+        while (total < cap - 1) {
+            int n;
+            if (is_tls) {
+                n = tls_read(out + total, (uint32_t)(cap - 1 - total));
+            } else {
+                n = net_tcp_recv(out + total, (uint32_t)(cap - 1 - total), 2000u);
+            }
+
+            if (n > 0) {
+                int old = total;
+                total += n;
+                idle = 0;
+
+                if (hdr_end < 0) {
+                    int start = old - 3;
+                    if (start < 0) start = 0;
+                    for (int i = start; i + 3 < total; i++) {
+                        if (out[i] == '\r' && out[i + 1] == '\n' &&
+                            out[i + 2] == '\r' && out[i + 3] == '\n') {
+                            hdr_end = i + 4;
+                            break;
+                        }
+                    }
+                }
+
+                if (hdr_end > 0) {
+                    int q = 0;
+                    while (q + 3 < hdr_end &&
+                           !(out[q] == 'H' && out[q + 1] == 'T' &&
+                             out[q + 2] == 'T' && out[q + 3] == 'P')) {
+                        q++;
+                    }
+                    while (q < hdr_end && out[q] != ' ') q++;
+                    if (q + 3 < hdr_end &&
+                        out[q + 1] >= '0' && out[q + 1] <= '9' &&
+                        out[q + 2] >= '0' && out[q + 2] <= '9' &&
+                        out[q + 3] >= '0' && out[q + 3] <= '9') {
+                        code = (out[q + 1] - '0') * 100 +
+                               (out[q + 2] - '0') * 10 +
+                               (out[q + 3] - '0');
+                    }
+
+                    char cr[96];
+                    if (http_hdr_value((const char *)out, hdr_end,
+                                       "Content-Range", cr, (int)sizeof(cr)) &&
+                        cr[0]) {
+                        uint32_t cs = 0, ce = 0, ct = 0;
+                        if (http_parse_content_range(cr, &cs, &ce, &ct)) {
+                            res_total = ct;
+                            if (ce >= cs) {
+                                uint32_t span = ce - cs + 1u;
+                                if (span < (uint32_t)want) want = (int)span;
+                            }
+                        }
+                    }
+
+                    char te[48];
+                    if (http_hdr_value((const char *)out, hdr_end,
+                                       "Transfer-Encoding", te,
+                                       (int)sizeof(te))) {
+                        for (int i = 0; te[i]; i++) {
+                            if ((te[i] == 'c' || te[i] == 'C') &&
+                                (te[i + 1] == 'h' || te[i + 1] == 'H')) {
+                                chunked = 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (hdr_end > 0 && total - hdr_end >= want) break;
+                continue;
+            }
+
+            if (n == 0) break;
+            idle++;
+            if (idle >= 5) break;
+        }
+
+        if (is_tls) tls_close();
+        else net_tcp_close();
+
+        if (total <= 0) return NET_HTTP_ERR_CONNECT;
+        if (hdr_end < 0) return NET_HTTP_ERR_HEADERS;
+
+        if (status_out) *status_out = code;
+
+        if (code >= 300 && code < 400 && hop < HTTP_MAX_HOPS) {
+            char loc[384];
+            if (http_hdr_value((const char *)out, hdr_end, "Location", loc,
+                               (int)sizeof(loc)) && loc[0]) {
+                char next[512];
+                if (http_join(cur, loc, next, (int)sizeof(next))) {
+                    http_copy(cur, (int)sizeof(cur), next);
+                    continue;
+                }
+            }
+        }
+
+        if (code == 200) return NET_HTTP_ERR_RANGE;
+        if (code != 206) return NET_HTTP_ERR_HEADERS;
+
+        int body = total - hdr_end;
+        if (body > (int)len) body = (int)len;
+        for (int i = 0; i < body; i++) out[i] = out[hdr_end + i];
+        if (chunked) body = http_dechunk((char *)out, body);
+
+        if (total_out) *total_out = res_total;
+        return body;
+    }
+
+    return NET_HTTP_ERR_CONNECT;
 }

@@ -40,6 +40,8 @@ extern uint32_t gui_system_cpu_permille(void);
 /* gui_core.c 的主题切换与取色（gui_internal.h 属于内核私有头，这里只声明） */
 extern void gui_theme_apply(int id);
 extern uint32_t gui_theme_color(int slot);
+extern int  gui_tb_pos(void);
+extern void gui_taskbar_set_pos(int pos);
 
 /* shell.c 的命令行执行入口：v3 的 os.exec 复用同一套命令解析 */
 extern int shell_exec_line(char *line);
@@ -436,6 +438,11 @@ static int cfg_get_value(const char *key, char *out, int cap) {
         slz_copy(out, system_cfg_anim() ? "on" : "off", cap);
         return 1;
     }
+    if (slz_strlen(key) == 7 && key[0] == 't' && key[1] == 'a') {
+        int pos = gui_tb_pos();
+        slz_copy(out, pos == 1 ? "top" : (pos == 2 ? "left" : "bottom"), cap);
+        return 1;
+    }
     return 0;
 }
 
@@ -481,6 +488,13 @@ static int cfg_set_value(const char *key, const char *value) {
     if (slz_strlen(key) == 4 && key[0] == 'a') {
         if (!system_cfg_set_anim(value[0] == 'o' && value[1] == 'n')) return -1;
         gui_request_redraw_all();
+        return 0;
+    }
+    if (slz_strlen(key) == 7 && key[0] == 't' && key[1] == 'a') {
+        int pos = 0;                    /* bottom */
+        if (value[0] == 't') pos = 1;   /* top */
+        else if (value[0] == 'l') pos = 2;
+        gui_taskbar_set_pos(pos);
         return 0;
     }
     return -1;
@@ -698,12 +712,12 @@ static int gui_sys(struct SlyzVm *vm, uint16_t id,
             return 0;
 
         case SLE_SYS_CFG_KEYS: {
-            static const char *keys[7] = {
+            static const char *keys[8] = {
                 "boot.mode", "lang", "timezone", "theme", "anim",
-                "wallpaper", "avatar"
+                "wallpaper", "avatar", "taskbar"
             };
-            if (!slyz_ret_arr(vm, ret, 7)) return -1;
-            for (int i = 0; i < 7; i++) {
+            if (!slyz_ret_arr(vm, ret, 8)) return -1;
+            for (int i = 0; i < 8; i++) {
                 struct SlyzVal item;
                 if (!slyz_ret_str(vm, &item, keys[i], slz_strlen(keys[i]))) return -1;
                 slyz_arr_set(vm, ret, i, item);
@@ -1254,12 +1268,12 @@ static int slyz3_gui_sys(struct Slyz3Vm *vm, uint16_t id,
             return 0;
 
         case SLE_SYS_CFG_KEYS: {
-            static const char *keys[7] = {
+            static const char *keys[8] = {
                 "boot.mode", "lang", "timezone", "theme", "anim",
-                "wallpaper", "avatar"
+                "wallpaper", "avatar", "taskbar"
             };
-            if (!slyz3_ret_arr(vm, ret, 7)) return -1;
-            for (int i = 0; i < 7; i++) {
+            if (!slyz3_ret_arr(vm, ret, 8)) return -1;
+            for (int i = 0; i < 8; i++) {
                 struct SlyzVal item;
                 if (!slyz3_ret_str(vm, &item, keys[i], slz_strlen(keys[i]))) return -1;
                 slyz3_arr_set(vm, ret, i, item);

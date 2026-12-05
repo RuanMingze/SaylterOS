@@ -24,6 +24,14 @@ int html_render(const char *src, int len, int x, int y, int w, int scroll,
 /* 命中链接：px/py 为屏幕坐标。命中返回 1 并把 href 写进 out。 */
 int html_link_at(int px, int py, char *out, int cap);
 
+/* 命中带 data-js-id 的区域，返回该 id；未命中返回 0。 */
+int html_hot_at(int px, int py);
+
+/* 从页面 <style> 推导页面背景色（html/body/* 规则）。
+ * 返回 1 表示设置了背景；*bg 为颜色，*fg 为显式文字色。 */
+int html_page_background(const char *src, int len, uint32_t *bg,
+                         uint32_t *fg, int *has_fg);
+
 /* 清空链接表（每次重新渲染前自动调用，也可手动调） */
 void html_reset(void);
 

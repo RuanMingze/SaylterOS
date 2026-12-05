@@ -721,10 +721,40 @@ static int load_kernel(EFI_HANDLE image, void **out_base, UINTN *out_size) {
 }
 
 /* ESP 里没有 kernel.bin 时，直接从裸盘 LBA19 读取。
- * 镜像布局由 pm.asm/build.ps1 固定：LBA19 起是内核 flat binary，
- * 最多读到 2MB（远小于内核暂存区上界与 4MB 堆起点）。 */
+ * 镜像布局由 pm.asm/build.ps1 固定：LBA19 起是内核 flat binary。
+ *
+ * build.ps1 会在 MBR 偏移 440 写入 "SLYK" + 内核扇区数（uint16），
+ * 因此这里读真实长度，而不是旧的 2MB 固定上限——内核 .data 位于
+ * 2MB 之后，固定上限会把 .data 截断导致 UEFI 启动黑屏。 */
 #define KERNEL_LBA       19ULL
-#define KERNEL_RAW_BYTES (2ULL * 1024ULL * 1024ULL)
+#define KERNEL_RAW_MAX   (0x2F0000ULL)   /* 0x100000 + 0x2F0000 = 0x3F0000（初始栈顶前） */
+
+static UINT8 g_mbr_buf[4096] __attribute__((aligned(16)));
+
+/* 从 MBR 读出内核字节数；没有签名时退回 2MB。 */
+static UINT64 raw_kernel_bytes(EFI_BLOCK_IO_PROTOCOL *disk, UINT64 best_last) {
+    UINT64 bytes = 0;
+    UINTN bs = disk->Media->BlockSize;
+
+    if (bs >= 512 && bs <= sizeof(g_mbr_buf)) {
+        EFI_STATUS st = disk->ReadBlocks(disk, disk->Media->MediaId, 0,
+                                         bs, g_mbr_buf);
+        if (!EFI_ERROR(st) &&
+            g_mbr_buf[440] == 'S' && g_mbr_buf[441] == 'L' &&
+            g_mbr_buf[442] == 'Y' && g_mbr_buf[443] == 'K') {
+            bytes = (UINT64)g_mbr_buf[444] | ((UINT64)g_mbr_buf[445] << 8);
+            bytes *= 512ULL;
+        }
+    }
+
+    if (bytes == 0) bytes = 2ULL * 1024ULL * 1024ULL;
+    if (bytes > KERNEL_RAW_MAX) bytes = KERNEL_RAW_MAX;
+
+    UINT64 avail = (best_last - KERNEL_LBA + 1) * (UINT64)bs;
+    if (bytes > avail) bytes = avail;
+    bytes &= ~((UINT64)bs - 1);
+    return bytes;
+}
 
 static int load_kernel_raw(void **out_base, UINTN *out_size) {
     EFI_BOOT_SERVICES *bs = g_st->BootServices;
@@ -759,20 +789,26 @@ static int load_kernel_raw(void **out_base, UINTN *out_size) {
         return 0;
     }
 
-    UINT64 bytes = KERNEL_RAW_BYTES;
-    UINT64 avail = (best_last - KERNEL_LBA + 1) * disk->Media->BlockSize;
-    if (bytes > avail) bytes = avail;
-    bytes &= ~((UINT64)disk->Media->BlockSize - 1);
+    UINTN blk = disk->Media->BlockSize;
+    UINT64 bytes = raw_kernel_bytes(disk, best_last);
     if (bytes < 512 * 1024) {
         serial_puts("[UEFI] raw kernel area too small\n");
         return 0;
     }
 
-    st = disk->ReadBlocks(disk, disk->Media->MediaId, KERNEL_LBA, (UINTN)bytes,
-                          (void *)(UINTN)KERNEL_LOAD_ADDR);
-    if (EFI_ERROR(st)) {
-        serial_puts("[UEFI] raw kernel read failed\n");
-        return 0;
+    /* 按 1MB 分块搬：部分固件对单次 ReadBlocks 的缓冲区大小有限制。 */
+    UINT64 done = 0;
+    while (done < bytes) {
+        UINT64 chunk = bytes - done;
+        if (chunk > 1024ULL * 1024ULL) chunk = 1024ULL * 1024ULL;
+        st = disk->ReadBlocks(disk, disk->Media->MediaId,
+                              KERNEL_LBA + done / blk, (UINTN)chunk,
+                              (void *)(UINTN)(KERNEL_LOAD_ADDR + done));
+        if (EFI_ERROR(st)) {
+            serial_puts("[UEFI] raw kernel read failed\n");
+            return 0;
+        }
+        done += chunk;
     }
 
     serial_puts("[UEFI] kernel raw loaded from LBA19, bytes=");

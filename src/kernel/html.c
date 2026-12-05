@@ -112,14 +112,14 @@ static const struct HtmlNamedColor g_named_colors[] = {
 };
 
 /* 返回 1 表示识别成功 */
-static int html_parse_color(const char *v, uint32_t *out) {
-    while (*v == ' ' || *v == '\t') v++;
+static int html_parse_color(const char *v, uint32_t *out) {    while (*v == ' ' || *v == '\t') v++;
 
     if (*v == '#') {
         v++;
         int len = 0;
         while (v[len] && v[len] != ';' && v[len] != ' ' &&
-               v[len] != '\t' && v[len] != '\r' && v[len] != '\n') {
+               v[len] != '\t' && v[len] != '\r' && v[len] != '\n' &&
+               v[len] != ')' && v[len] != ',') {
             len++;
         }
 
@@ -152,6 +152,33 @@ static int html_parse_color(const char *v, uint32_t *out) {
     return 0;
 }
 
+/* 支持 light-dark(亮, 暗)；SaylterOS 使用暗色主题，取第二个值。 */
+static int html_parse_color_ex(const char *v, int len, uint32_t *out) {
+    int i = 0;
+    while (i + 10 <= len && !(v[i] == 'l' && v[i + 1] == 'i' &&
+                              v[i + 2] == 'g' && v[i + 3] == 'h' &&
+                              v[i + 4] == 't')) {
+        i++;
+    }
+    if (i + 10 <= len) {
+        const char *p = v + i;
+        while (i < len && v[i] != '(') i++;
+        if (i < len) {
+            const char *first = v + i + 1;
+            int j = i + 1;
+            while (j < len && v[j] != ',') j++;
+            if (j < len) {
+                const char *second = v + j + 1;
+                if (html_parse_color(second, out)) return 1;
+            }
+            if (html_parse_color(first, out)) return 1;
+        }
+        (void)p;
+        return 0;
+    }
+    return html_parse_color(v, out);
+}
+
 /* ============================================================
  * 样式
  * ============================================================ */
@@ -169,6 +196,8 @@ struct HtmlStyle {
     int      margin_bottom;
     int      indent;
     int      line_h;
+    int      js;             /* 最近的 data-js-id，0 表示无 */
+    int      max_width;      /* 页面正文最大宽度（px），0 = 不限 */
 };
 
 struct HtmlRule {
@@ -192,6 +221,8 @@ static void html_style_clear(struct HtmlStyle *st) {
     st->margin_bottom = 0;
     st->indent = 0;
     st->line_h = HTML_CHAR_H;
+    st->js = 0;
+    st->max_width = 0;
 }
 
 static void html_style_inherit(const struct HtmlStyle *parent, struct HtmlStyle *st) {
@@ -229,15 +260,28 @@ static void html_apply_decls(const char *s, int n, struct HtmlStyle *st) {
         uint32_t color = 0;
 
         if (h_ieq_n(name, name_len, "color")) {
-            if (html_parse_color(val, &color)) {
+            if (html_parse_color_ex(val, val_len, &color)) {
                 st->color = color;
                 st->has_color = 1;
             }
         } else if (h_ieq_n(name, name_len, "background") ||
                    h_ieq_n(name, name_len, "background-color")) {
-            if (html_parse_color(val, &color)) {
+            if (html_parse_color_ex(val, val_len, &color)) {
                 st->bg = color;
                 st->has_bg = 1;
+            }
+        } else if (h_ieq_n(name, name_len, "max-width")) {
+            int px = 0;
+            int digits = 0;
+            const char *p = val;
+            while (*p >= '0' && *p <= '9' && digits < 5) {
+                px = px * 10 + (*p - '0');
+                p++;
+                digits++;
+            }
+            if (digits > 0) {
+                if (*p == 'e') px *= 16;   /* em */
+                st->max_width = px;
             }
         } else if (h_ieq_n(name, name_len, "font-size")) {
             int px = 0;
@@ -474,6 +518,7 @@ struct HtmlCell {
     uint8_t  bold;
     uint8_t  underline;
     int16_t  link;
+    int16_t  js;
 };
 
 struct HtmlLink {
@@ -483,6 +528,15 @@ struct HtmlLink {
     int  x1;
     int  y1;
     char href[128];
+};
+
+struct HtmlHot {
+    int used;
+    int id;
+    int x0;
+    int y0;
+    int x1;
+    int y1;
 };
 
 static struct HtmlCell g_line[HTML_LINE_MAX];
@@ -497,6 +551,10 @@ static struct HtmlLink g_links[HTML_LINKS_MAX];
 static int g_link_count = 0;
 static int g_cur_link = -1;
 
+#define HTML_HOTS_MAX 96
+static struct HtmlHot g_hots[HTML_HOTS_MAX];
+static int g_hot_count = 0;
+
 static int g_draw = 0;
 static int g_x = 0;
 static int g_w = 0;
@@ -510,9 +568,67 @@ static char g_skip_tag[16];
 static int g_list_depth = 0;
 static int g_pending_space = 0;
 
+/* 页面级默认样式（由 <style> 中的 html/body/* 规则推导） */
+static uint32_t g_default_fg = 0x1A2431;
+static uint32_t g_page_bg = 0;
+static int      g_page_bg_set = 0;
+static uint32_t g_page_fg = 0;
+static int      g_page_fg_set = 0;
+static int      g_page_max_w = 0;
+
+static void html_parse_css(const char *src, int len);
+
+static int html_rule_is_page(const char *sel) {
+    return h_ieq(sel, "html") || h_ieq(sel, "body") || h_ieq(sel, "*");
+}
+
+static void html_compute_page_defaults(void) {
+    g_page_bg_set = 0;
+    g_page_fg_set = 0;
+    g_page_max_w = 0;
+
+    for (int i = 0; i < g_rule_count; i++) {
+        if (!html_rule_is_page(g_rules[i].selector)) continue;
+        if (g_rules[i].style.has_bg) {
+            g_page_bg = g_rules[i].style.bg;
+            g_page_bg_set = 1;
+        }
+        if (g_rules[i].style.has_color) {
+            g_page_fg = g_rules[i].style.color;
+            g_page_fg_set = 1;
+        }
+        if (g_rules[i].style.max_width > 0) {
+            g_page_max_w = g_rules[i].style.max_width;
+        }
+    }
+
+    if (g_page_fg_set) {
+        g_default_fg = g_page_fg;
+    } else if (g_page_bg_set) {
+        int r = (int)((g_page_bg >> 16) & 0xFF);
+        int g = (int)((g_page_bg >> 8) & 0xFF);
+        int b = (int)(g_page_bg & 0xFF);
+        g_default_fg = (r + g + b < 384) ? 0xECECEC : 0x1A2431;
+    } else {
+        g_default_fg = 0x1A2431;
+    }
+}
+
+int html_page_background(const char *src, int len, uint32_t *bg,
+                         uint32_t *fg, int *has_fg) {
+    html_reset();
+    html_parse_css(src, len);
+    html_compute_page_defaults();
+    if (bg) *bg = g_page_bg;
+    if (fg) *fg = g_page_fg;
+    if (has_fg) *has_fg = g_page_fg_set;
+    return g_page_bg_set;
+}
+
 void html_reset(void) {
     g_link_count = 0;
     g_cur_link = -1;
+    g_hot_count = 0;
     g_rule_count = 0;
     g_depth = 1;
     html_style_clear(&g_stack[0]);
@@ -584,6 +700,30 @@ static void html_link_extend(int idx, int x, int y, int w, int h) {
     if (y + h > l->y1) l->y1 = y + h;
 }
 
+static void html_hot_extend(int id, int x, int y, int w, int h) {
+    if (id <= 0) return;
+
+    for (int i = 0; i < g_hot_count; i++) {
+        if (g_hots[i].id == id) {
+            struct HtmlHot *r = &g_hots[i];
+            if (x < r->x0) r->x0 = x;
+            if (y < r->y0) r->y0 = y;
+            if (x + w > r->x1) r->x1 = x + w;
+            if (y + h > r->y1) r->y1 = y + h;
+            return;
+        }
+    }
+
+    if (g_hot_count >= HTML_HOTS_MAX) return;
+    struct HtmlHot *r = &g_hots[g_hot_count++];
+    r->used = 1;
+    r->id = id;
+    r->x0 = x;
+    r->y0 = y;
+    r->x1 = x + w;
+    r->y1 = y + h;
+}
+
 static void html_flush_line(void) {
     if (g_line_n > 0) {
         int line_h = g_line_h;
@@ -609,6 +749,9 @@ static void html_flush_line(void) {
             }
             if (g_line[i].link >= 0) {
                 html_link_extend(g_line[i].link, px, y, cw, line_h);
+            }
+            if (g_line[i].js > 0) {
+                html_hot_extend(g_line[i].js, px, y, cw, line_h);
             }
             px += cw;
         }
@@ -643,11 +786,12 @@ static void html_put_char(char c, const struct HtmlStyle *st) {
 
     struct HtmlCell *cell = &g_line[g_line_n];
     cell->ch = c;
-    cell->color = st->has_color ? st->color : 0x1A2431;
+    cell->color = st->has_color ? st->color : g_default_fg;
     cell->scale = (uint8_t)scale;
     cell->bold = (uint8_t)st->bold;
     cell->underline = (uint8_t)st->underline;
     cell->link = (int16_t)g_cur_link;
+    cell->js = (int16_t)st->js;
 
     g_line_n++;
     g_line_w += cw;
@@ -694,6 +838,7 @@ struct HtmlAttrs {
     char style[192];
     char alt[48];
     int  align_set;
+    int  js_id;
 };
 
 static void html_attrs_clear(struct HtmlAttrs *a) {
@@ -703,6 +848,7 @@ static void html_attrs_clear(struct HtmlAttrs *a) {
     a->style[0] = '\0';
     a->alt[0] = '\0';
     a->align_set = 0;
+    a->js_id = 0;
 }
 
 static int html_attr_eq(const char *name, int n, const char *want) {
@@ -784,6 +930,13 @@ static int html_parse_attrs(const char *s, int n, struct HtmlAttrs *a) {
             if (h_icontains_n(val, vlen, "center")) a->align_set = 1;
             else if (h_icontains_n(val, vlen, "right")) a->align_set = 2;
             else a->align_set = 3;
+        } else if (html_attr_eq(name, nl, "data-js-id")) {
+            int v = 0;
+            for (int k = 0; k < vlen && val[k] >= '0' && val[k] <= '9'; k++) {
+                v = v * 10 + (val[k] - '0');
+                if (v > 65000) break;
+            }
+            a->js_id = v;
         }
     }
 
@@ -841,6 +994,8 @@ static void html_start_tag(const char *tag, const struct HtmlAttrs *at) {
     if (at->align_set == 1) st.align = 1;
     else if (at->align_set == 2) st.align = 2;
     else if (at->align_set == 3) st.align = 0;
+
+    if (at->js_id > 0) st.js = at->js_id;
 
     if (html_is_block(tag)) {
         if (g_line_n > 0) html_flush_line();
@@ -1195,11 +1350,19 @@ int html_render(const char *src, int len, int x, int y, int w, int scroll,
 
     html_reset();
     html_parse_css(src, len);
+    html_compute_page_defaults();
+
+    int rx = x;
+    int rw = w;
+    if (g_page_max_w > 0 && g_page_max_w < w) {
+        rx = x + (w - g_page_max_w) / 2;
+        rw = g_page_max_w;
+    }
 
     /* 第一遍：测量 */
     g_draw = 0;
-    g_x = x;
-    g_w = w;
+    g_x = rx;
+    g_w = rw;
     g_cy = y;
     g_max_y = y;
     g_scroll = 0;
@@ -1213,12 +1376,15 @@ int html_render(const char *src, int len, int x, int y, int w, int scroll,
     /* 第二遍：绘制（链接表在绘制时重建） */
     g_link_count = 0;
     g_cur_link = -1;
+    g_hot_count = 0;
     g_draw = 1;
     g_depth = 1;
     html_style_clear(&g_stack[0]);
     g_cy = y;
     g_max_y = y;
     g_scroll = scroll;
+    g_x = rx;
+    g_w = rw;
     g_indent = 0;
     g_pre = 0;
     g_skip = 0;
@@ -1241,6 +1407,17 @@ int html_link_at(int px, int py, char *out, int cap) {
         if (px >= l->x0 && px < l->x1 && py >= l->y0 && py < l->y1) {
             if (out && cap > 0) h_copy(out, l->href, cap);
             return 1;
+        }
+    }
+    return 0;
+}
+
+int html_hot_at(int px, int py) {
+    for (int i = 0; i < g_hot_count; i++) {
+        const struct HtmlHot *r = &g_hots[i];
+        if (!r->used) continue;
+        if (px >= r->x0 && px < r->x1 && py >= r->y0 && py < r->y1) {
+            return r->id;
         }
     }
     return 0;

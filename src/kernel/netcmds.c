@@ -4,7 +4,7 @@
  * curl 是一个完整的 HTTP/1.1 客户端：
  *   - 解析 http://host[:port]/path
  *   - DNS 解析（也接受点分十进制字面量）
- *   - 自定义 User-Agent（-A，默认 SaylterOS/0.3-Beta2 (x86_64)）
+ *   - 自定义 User-Agent（-A，默认 SaylterOS/<版本> (x86_64)）
  *   - 支持 -i(输出响应头) -I(HEAD) -v(过程输出) -s(静默) -m(超时)
  *   - 处理 Content-Length 与 Transfer-Encoding: chunked
  *   - 响应体边收边显示，不整包缓存，避免大页面耗尽内核堆
@@ -17,6 +17,7 @@
 #include "tty.h"
 #include "net.h"
 #include "tls.h"
+#include "saylter_version.h"
 
 /* SlyzFS 写入（curl -o） */
 extern void *slyzfs_open(const char *path, const char *mode);
@@ -562,7 +563,7 @@ void netcmd_curl(const char *args) {
     int verbose = 0;
     int silent = 0;
     int insecure = 0;
-    const char *user_agent = "SaylterOS/0.3-Beta2 (x86_64)";
+    const char *user_agent = "SaylterOS/" SAYLTER_VERSION " (x86_64)";
     uint32_t timeout_ms = 15000;
     const char *url = 0;
     const char *method = 0;
@@ -680,7 +681,10 @@ void netcmd_curl(const char *args) {
             return;
         }
         if (verbose) {
-            printk("* TLS 1.3 connected: TLS_AES_128_GCM_SHA256 / x25519%s\n",
+            const struct TlsInfo *ti = tls_info();
+            printk("* %s connected: %s / x25519%s\n",
+                   ti->version_name ? ti->version_name : "TLS",
+                   ti->cipher_name ? ti->cipher_name : "unknown",
                    insecure ? " (certificate verification skipped)" : "");
             printk("* Connected to %s (%s) port %u\n",
                    parsed.host, ip_text, (unsigned int)parsed.port);

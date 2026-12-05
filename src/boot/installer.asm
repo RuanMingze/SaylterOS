@@ -44,6 +44,9 @@ BUF_SEG         equ 0x0500
 VERIFY_SEG      equ 0x0750
 STACK_TOP       equ 0x4C00
 FS_HEAD_LBA     equ 8192
+; 启动模式标记扇区：紧挨着文件系统头之前，安装器写入，内核首次启动时
+; 读出来决定生成的 system.cfg 是 boot.mode=gui 还是 tty。
+BOOT_MODE_LBA   equ 8191
 FS_HEAD_SECTORS equ 16
 
 ATTR_TITLE      equ 0x1F
@@ -83,6 +86,7 @@ main:
     cmp byte [confirm], 0
     je .aborted
 
+    call prompt_mode
     call install_phase
     cmp byte [io_result], 0
     jne .write_fail
@@ -93,11 +97,16 @@ main:
 
     call zero_fs_header
     cmp byte [io_result], 0
-    jne .write_fail
+    jne .zero_fail
 
-    call flush_disk
+    call write_boot_mode
     cmp byte [io_result], 0
-    jne .write_fail
+    jne .bootmode_fail
+
+    ; FLUSH CACHE 只是持久化优化：数据已经通过 PIO 写入，部分
+    ; 控制器/虚拟机会把 0xE7 回成 ERR 或迟迟不撤 BSY。这里调用但
+    ; 不把失败当成安装失败，否则会误报 "cache flush failed"。
+    call flush_disk
 
     call draw_done
     call wait_key
@@ -138,6 +147,22 @@ main:
     mov dl, 2
     mov bl, ATTR_ERR
     mov cx, msg_write_fail_end - msg_write_fail
+    call print_at
+    jmp .halt
+.zero_fail:
+    mov si, msg_zero_fail
+    mov dh, 18
+    mov dl, 2
+    mov bl, ATTR_ERR
+    mov cx, msg_zero_fail_end - msg_zero_fail
+    call print_at
+    jmp .halt
+.bootmode_fail:
+    mov si, msg_bootmode_fail
+    mov dh, 18
+    mov dl, 2
+    mov bl, ATTR_ERR
+    mov cx, msg_bootmode_fail_end - msg_bootmode_fail
     call print_at
     jmp .halt
 .verify_fail:
@@ -541,6 +566,30 @@ detect_ata:
     mov byte [io_result], 1
     ret
 
+; ata_wait_not_busy: 只等 BSY 清除，忽略 ERR。
+; 发起新命令前不能用 ata_wait_bsy：ERR 是上一条命令的遗留状态，
+; 会被误判成本次失败（实测导致模式标记写入被跳过）。
+ata_wait_not_busy:
+    push ax
+    push cx
+    push dx
+    mov cx, 0
+.loop:
+    mov dx, 0x1F7
+    in al, dx
+    test al, 0x80
+    jz .ok
+    loop .loop
+    mov byte [io_result], 1
+    jmp .out
+.ok:
+    mov byte [io_result], 0
+.out:
+    pop dx
+    pop cx
+    pop ax
+    ret
+
 ; ata_wait_bsy: 结果写 io_result（同时检查 ERR，避免写失败被当成成功）
 ata_wait_bsy:
     push ax
@@ -645,7 +694,7 @@ ata_write_sector:
     push dx
     push si
 
-    call ata_wait_bsy
+    call ata_wait_not_busy
     cmp byte [io_result], 0
     jne .out
 
@@ -685,7 +734,7 @@ ata_read_sector:
     push dx
     push di
 
-    call ata_wait_bsy
+    call ata_wait_not_busy
     cmp byte [io_result], 0
     jne .out
 
@@ -718,7 +767,7 @@ ata_read_sector:
     ret
 
 flush_disk:
-    call ata_wait_bsy
+    call ata_wait_not_busy
     cmp byte [io_result], 0
     jne .out
     mov dx, 0x1F7
@@ -1069,16 +1118,16 @@ zero_fs_header:
 
     mov word [written2], 0
 .loop:
-    mov ax, FS_HEAD_LBA
-    add ax, [written2]
-
     push ds
     mov bx, VERIFY_SEG
     mov ds, bx
     xor si, si
+    ; DS 已切到 VERIFY_SEG，[written2] 必须走 CS 段（安装器 CS=0、
+    ; 数据在 0x7E00 之后的物理地址），否则会从校验缓冲读到垃圾值，
+    ; 算错 LBA 直接写坏/写失败。
     xor eax, eax
     mov ax, FS_HEAD_LBA
-    add ax, [written2]
+    add ax, [cs:written2]
     call ata_write_sector
     pop ds
 
@@ -1165,6 +1214,95 @@ draw_progress:
     pop cx
     pop bx
     pop ax
+    ret
+
+; ============================================================
+; 启动模式选择
+; ------------------------------------------------------------
+; 结果写到目标盘 BOOT_MODE_LBA（8191）：8 字节 magic + 1 字节模式。
+; 内核首次启动生成 system.cfg 时会读它决定 boot.mode。
+; ============================================================
+prompt_mode:
+    call clear_line16
+    mov si, msg_mode
+    mov dh, 16
+    mov dl, 2
+    mov bl, ATTR_LABEL
+    mov cx, msg_mode_end - msg_mode
+    call print_at
+
+    mov ah, 0x00
+    int 0x16
+    cmp al, '1'
+    je .gui
+    mov byte [boot_mode], 0
+    mov si, msg_mode_tty
+    jmp .show
+.gui:
+    mov byte [boot_mode], 1
+    mov si, msg_mode_gui
+.show:
+    call clear_line16
+    mov si, msg_mode_show
+    mov dh, 16
+    mov dl, 2
+    mov bl, ATTR_OK
+    mov cx, msg_mode_show_end - msg_mode_show
+    call print_at
+
+    mov si, msg_mode_gui
+    cmp byte [boot_mode], 0
+    je .label
+    mov si, msg_mode_gui
+    jmp .print
+.label:
+    mov si, msg_mode_tty
+.print:
+    mov dh, 16
+    mov dl, 16
+    mov bl, ATTR_OK
+    mov cx, msg_mode_gui_end - msg_mode_gui
+    call print_at
+    ret
+
+; 用空格覆盖第 16 行：确认提示、模式提示共用这一行，
+; 不先清掉就会残留上一次的 "abort" 之类文字。
+clear_line16:
+    mov si, msg_blank
+    mov dh, 16
+    xor dl, dl
+    mov bl, ATTR_LABEL
+    mov cx, msg_blank_end - msg_blank
+    call print_at
+    ret
+
+; 复用 VERIFY_SEG 作为 512 字节暂存区，避免再占一份静态缓冲。
+write_boot_mode:
+    push es
+    push ds
+
+    mov ax, VERIFY_SEG
+    mov es, ax
+    xor di, di
+    xor ax, ax
+    mov cx, 256
+    cld
+    rep stosw
+
+    mov si, bootmagic
+    xor di, di
+    mov cx, 9
+    cld
+    rep movsb
+
+    mov ax, VERIFY_SEG
+    mov ds, ax
+    xor si, si
+    mov eax, BOOT_MODE_LBA
+    call ata_write_sector
+
+    pop ds
+    pop es
     ret
 
 ; ============================================================
@@ -1411,6 +1549,10 @@ msg_aborted:    db 'Installation aborted by user.'
 msg_aborted_end:
 msg_write_fail: db 'ERROR: disk write failed.'
 msg_write_fail_end:
+msg_zero_fail:  db 'ERROR: filesystem header clear failed.'
+msg_zero_fail_end:
+msg_bootmode_fail: db 'ERROR: startup mode marker write failed.'
+msg_bootmode_fail_end:
 msg_verify_fail: db 'ERROR: verification failed.'
 msg_verify_fail_end:
 msg_floppy_fail: db 'ERROR: floppy read failed.'
@@ -1419,5 +1561,20 @@ msg_disk_read_fail: db 'ERROR: disk read failed during verify.'
 msg_disk_read_fail_end:
 msg_mismatch:   db 'ERROR: sector mismatch during verify.'
 msg_mismatch_end:
+
+msg_mode:       db 'Startup mode:  [1] GUI    [2] TTY'
+msg_mode_end:
+msg_mode_show:  db 'Startup mode: '
+msg_mode_show_end:
+msg_mode_gui:   db 'GUI selected    '
+msg_mode_gui_end:
+msg_mode_tty:   db 'TTY selected    '
+msg_mode_tty_end:
+msg_blank:      times 79 db ' '
+msg_blank_end:
+
+; 写在 BOOT_MODE_LBA 的启动模式标记（与 boot_mode 相邻，共 9 字节）
+bootmagic:      db 'SLYBMODE'
+boot_mode:      db 0
 
 times 8192 - ($ - $$) db 0

@@ -165,9 +165,10 @@ void gui_toast_render(void) {
     int tw = ui_text_width(g_toast);
     int w = tw + 40;
     int h = 48;
-    if (w > gW - GUI_TASKBAR_W - 32) w = gW - GUI_TASKBAR_W - 32;
-    int x = GUI_TASKBAR_W + (gW - GUI_TASKBAR_W - w) / 2;
-    int y = gH - h - 28;
+    int ww = gui_work_right() - gui_work_left();
+    if (w > ww - 32) w = ww - 32;
+    int x = gui_work_left() + (ww - w) / 2;
+    int y = gui_work_bottom() - h - 28;
 
     ui_shadow((ui_rect){ x, y, w, h }, 14, 8);
     ui_round_panel((ui_rect){ x, y, w, h }, 14, C_ACCENT, C_TIP_BG);
@@ -425,12 +426,14 @@ static ui_rect dlg_card(void) {
     ui_rect c;
     c.w = 700;
     c.h = 540;
-    int avail_w = gW - GUI_TASKBAR_W - 24;
-    int avail_h = gH - 24;
+    int wl = gui_work_left(), wt = gui_work_top();
+    int ww = gui_work_right() - wl, wh = gui_work_bottom() - wt;
+    int avail_w = ww - 24;
+    int avail_h = wh - 24;
     if (c.w > avail_w) c.w = avail_w;
     if (c.h > avail_h) c.h = avail_h;
-    c.x = GUI_TASKBAR_W + (gW - GUI_TASKBAR_W - c.w) / 2;
-    c.y = (gH - c.h) / 2;
+    c.x = wl + (ww - c.w) / 2;
+    c.y = wt + (wh - c.h) / 2;
     return c;
 }
 

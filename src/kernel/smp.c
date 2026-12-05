@@ -20,6 +20,8 @@
 #include "tty.h"
 #include "io.h"
 #include "net.h"
+#include "cpu.h"
+#include "process.h"
 
 /* 串口诊断（shell.c 实现）：并行池自检结果必须能在 headless 启动时观测 */
 extern void kserial_puts(const char *s);
@@ -59,6 +61,7 @@ extern uint8_t  ap_tramp_end[];
 extern uint32_t ap_tramp_cr3_off;
 extern uint64_t ap_tramp_entry_off;
 extern uint64_t ap_tramp_stack_off;
+extern uint32_t ap_tramp_lock_off;
 
 /* ============================================================
  * 自旋锁
@@ -205,10 +208,12 @@ static void smp_fill_trampoline(uint64_t entry, uint64_t stack_top) {
     uint32_t off_cr3 = smp_tramp_off((uintptr_t)&ap_tramp_cr3_off);
     uint32_t off_entry = smp_tramp_off((uintptr_t)&ap_tramp_entry_off);
     uint32_t off_stack = smp_tramp_off((uintptr_t)&ap_tramp_stack_off);
+    uint32_t off_lock = smp_tramp_off((uintptr_t)&ap_tramp_lock_off);
 
     *(volatile uint32_t *)(uintptr_t)(SMP_TRAMP_BASE + off_cr3) = (uint32_t)cr3;
     *(volatile uint64_t *)(uintptr_t)(SMP_TRAMP_BASE + off_entry) = entry;
     *(volatile uint64_t *)(uintptr_t)(SMP_TRAMP_BASE + off_stack) = stack_top;
+    *(volatile uint32_t *)(uintptr_t)(SMP_TRAMP_BASE + off_lock) = 0;
 }
 
 /* ============================================================
@@ -396,12 +401,21 @@ static void smp_load_idt(void) {
 
 static void smp_ap_entry(void) {
     smp_load_idt();
+    /* 每颗 AP 也要打开 OSFXSR/OSXMMEXCPT，否则 AP 上运行的用户程序
+     * 一旦执行 SSE 指令就会 #UD。 */
+    cpu_enable_sse_ap();
 
     if (!apic_init(g_lapic_phys)) {
+        kserial_puts("[AP] apic_init FAILED\r\n");
         for (;;) {
             __asm__ volatile ("cli; hlt");
         }
     }
+
+    /* 8259 的 IRQ0 只允许 BSP 接收。AP 若也把 LINT0 设成 ExtINT，
+     * 会把定时器中断抢走；而 AP 仍用引导期 IDT，tick 不会进入
+     * sched_timer，表现为用户死循环进程永远不被抢占。 */
+    apic_mask_lint0();
 
     uint8_t id = apic_local_id();
     int my_index = 0;
@@ -418,6 +432,10 @@ static void smp_ap_entry(void) {
      * cli 期间检查 epoch，再 sti;hlt 原子睡眠，避免丢唤醒。 */
     uint32_t seen = __atomic_load_n(&g_work_epoch, __ATOMIC_ACQUIRE);
     for (;;) {
+        /* Phase 10：完成本核 ring3 初始化并领取共享用户进程。
+         * 用户进程会在这里跑到退出/崩溃/预算耗尽，再回来继续等并行任务。 */
+        process_ap_poll(my_index);
+
         uint32_t cur = 0;
 
         __asm__ volatile ("cli" ::: "memory");
@@ -449,40 +467,6 @@ static void smp_ap_entry(void) {
 
         __atomic_add_fetch(&g_work_done, 1, __ATOMIC_SEQ_CST);
     }
-}
-
-/* ============================================================
- * 启动单个 AP
- * ============================================================ */
-
-static int smp_boot_ap(int idx) {
-    uint8_t id = g_cpus[idx].apic_id;
-    uint8_t vector = (uint8_t)(SMP_TRAMP_BASE >> 12);
-
-    smp_fill_trampoline((uint64_t)(uintptr_t)smp_ap_entry,
-                        (uint64_t)(uintptr_t)&g_ap_stacks[idx][SMP_STACK_SIZE]);
-
-    /* INIT-SIPI-SIPI 序列在虚拟机上偶发丢失（尤其是核数多、
-     * 首次 SIPI 与 AP 上电时序重叠时）。标准做法是重试整条序列，
-     * 这里最多 3 轮，每轮之间留足 20ms。 */
-    for (int attempt = 0; attempt < 4; attempt++) {
-        if (!apic_send_init(id)) continue;
-        smp_delay_ms(50);
-
-        if (!apic_send_sipi(id, vector)) continue;
-        smp_delay_ms(10);
-
-        if (!apic_send_sipi(id, vector)) continue;
-
-        for (int t = 0; t < 600; t++) {
-            if (__atomic_load_n(&g_cpus[idx].online, __ATOMIC_ACQUIRE)) return 1;
-            smp_delay_ms(1);
-        }
-
-        smp_delay_ms(40);
-    }
-
-    return 0;
 }
 
 /* ============================================================
@@ -529,6 +513,59 @@ uint32_t smp_lapic_base(void) {
     return g_lapic_phys;
 }
 
+/* ============================================================
+ * Phase 10：跨核 IPI
+ * ============================================================ */
+
+static volatile uint32_t g_tlb_acks;
+
+/* 0xF0 唤醒 IPI 的 C 侧：只负责 EOI，工作由 AP 空闲循环轮询。 */
+void smp_ap_wake_handler(void) {
+    apic_eoi();
+}
+
+/* AP 侧 TLB shootdown 处理：重载 CR3 丢弃全部非全局 TLB 项。 */
+void smp_tlb_ipi_handler(void) {
+    uint64_t cr3;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(cr3));
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(cr3) : "memory");
+    apic_eoi();
+    __atomic_add_fetch(&g_tlb_acks, 1, __ATOMIC_SEQ_CST);
+}
+
+static int smp_ipi_all_except_self(uint8_t vector) {
+    int self = smp_current_cpu();
+    int sent = 0;
+    for (int i = 0; i < g_cpu_count; i++) {
+        if (i == self) continue;
+        if (!__atomic_load_n(&g_cpus[i].online, __ATOMIC_ACQUIRE)) continue;
+        if (apic_send_ipi(g_cpus[i].apic_id, vector)) sent++;
+    }
+    return sent;
+}
+
+void smp_wake_aps(void) {
+    if (g_cpu_count <= 1) return;
+    smp_ipi_all_except_self(SMP_IPI_VECTOR);
+}
+
+void smp_timer_tick_aps(void) {
+    if (g_cpu_count <= 1) return;
+    smp_ipi_all_except_self(0xF3u);
+}
+
+void smp_tlb_shootdown(void) {
+    if (g_cpu_count <= 1) return;
+
+    __atomic_store_n(&g_tlb_acks, 0, __ATOMIC_SEQ_CST);
+    int targets = smp_ipi_all_except_self(0xF1u);
+    uint32_t spin = 0;
+    while (__atomic_load_n(&g_tlb_acks, __ATOMIC_ACQUIRE) < (uint32_t)targets) {
+        __asm__ volatile ("pause");
+        if (++spin > 4000000u) break;     /* 有界等待，绝不挂死 */
+    }
+}
+
 void smp_dump(void) {
     if (g_cpu_count == 0) {
         printk("SMP: MADT not found, running single-core\n");
@@ -540,13 +577,15 @@ void smp_dump(void) {
 
     int self = smp_current_cpu();
     for (int i = 0; i < g_cpu_count; i++) {
-        printk("  cpu%d  apic_id=%u  %s%s\n",
+        printk("  cpu%d  apic_id=%u  %s  work=%u%s\n",
                i, (unsigned)g_cpus[i].apic_id,
-               g_cpus[i].online ? "online" : "offline",
+               g_cpus[i].online ? "online " : "offline",
+               (unsigned)smp_cpu_work_units(i),
                (i == self) ? "  <- current" : "");
     }
 
     printk("  local APIC: 0x%x\n", (unsigned)g_lapic_phys);
+    printk("  SSE level : %s\n", cpu_sse_name());
 
     for (int i = 0; i < g_ioapic_count; i++) {
         printk("  ioapic%d  id=%u  addr=0x%x  gsi_base=%u\n",
@@ -598,13 +637,46 @@ int smp_init(void) {
         return 1;
     }
 
+    kserial_puts("[SMP] MADT cpus=");
+    kserial_dec32((uint32_t)g_cpu_count);
+    for (int i = 0; i < g_cpu_count; i++) {
+        kserial_puts(" id=");
+        kserial_dec32(g_cpus[i].apic_id);
+    }
+    kserial_puts("\r\n");
+
     smp_copy_trampoline();
+    /* 广播前必须填好共享 trampoline 数据：CR3、C 入口、每核栈区基址、
+     * 自旋锁。旧的逐 AP 路径是在 smp_boot_ap 里填的，广播路径漏了
+     * 这一步的话 AP 会带着 CR3=0 进入长模式并 triple fault。 */
+    smp_fill_trampoline((uint64_t)(uintptr_t)smp_ap_entry,
+                        (uint64_t)(uintptr_t)&g_ap_stacks[0][0]);
+
+    /* 广播启动所有 AP：
+     * QEMU TCG 下"定向 SIPI 到某个 APIC ID"（实测 2/4）会让 ICR 的
+     * delivery-status 长期不清，AP 永远不启动；all-excluding-self
+     * 广播是可靠的。所有 AP 同时进入 trampoline，64 位阶段按自己的
+     * LAPIC ID 从 g_ap_stacks 里选独立栈。 */
+    apic_send_broadcast_init();
+    smp_delay_ms(50);
+    apic_send_broadcast_sipi(0x07);
+
+    {
+        int expected = g_cpu_count - 1;
+        for (int t = 0; t < 2000; t++) {
+            if (__atomic_load_n(&g_online_count, __ATOMIC_ACQUIRE) - 1 >= expected) {
+                break;
+            }
+            smp_delay_ms(1);
+        }
+    }
 
     for (int i = 0; i < g_cpu_count; i++) {
         if (i == bsp) continue;
-        int ok = smp_boot_ap(i);
         printk("[SMP] ap%d apic_id=%u %s\n",
-               i, (unsigned)g_cpus[i].apic_id, ok ? "online" : "timeout");
+               i, (unsigned)g_cpus[i].apic_id,
+               __atomic_load_n(&g_cpus[i].online, __ATOMIC_ACQUIRE)
+                   ? "online" : "timeout");
     }
 
     /* 工作池自检：真的把分片分给 AP 执行并核对结果。
@@ -619,10 +691,12 @@ int smp_init(void) {
         kserial_puts(ok ? "READY" : "FAILED");
         kserial_puts(" timeouts=");
         kserial_dec32(g_parallel_timeouts);
-        kserial_puts(" units0=");
-        kserial_dec32(smp_cpu_work_units(g_bsp_index));
-        kserial_puts(" units1=");
-        kserial_dec32(smp_cpu_work_units(g_bsp_index == 0 ? 1 : 0));
+        for (int i = 0; i < g_cpu_count; i++) {
+            kserial_puts(" units");
+            kserial_dec32((uint32_t)i);
+            kserial_puts("=");
+            kserial_dec32(smp_cpu_work_units(i));
+        }
         kserial_puts("\r\n");
     }
 

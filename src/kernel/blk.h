@@ -31,6 +31,10 @@ int blk_present(void);
 int blk_read(uint32_t lba, uint8_t *buf);
 int blk_write(uint32_t lba, const uint8_t *buf);
 
+/* 批量写：ATA 走多扇区 PIO，USB 走多扇区 WRITE(10)，其它后端逐扇区。
+ * 疯狂模式的帧转储一次要写几十 KB，必须避免逐扇区命令握手。 */
+int blk_write_multi(uint32_t lba, uint32_t count, const uint8_t *buf);
+
 /* 批量读：ATA 后端优先走总线主控 DMA（大幅减少 PIO 端口访问），
  * 其它后端或 DMA 不可用时逐扇区回退。成功返回 1。 */
 int blk_read_multi(uint32_t lba, uint32_t count, uint8_t *buf);

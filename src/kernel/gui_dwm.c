@@ -83,13 +83,15 @@ ui_rect win_default_rect(int id) {
         r.h = 640;
     }
 
-    int avail_w = gW - GUI_TASKBAR_W - 80;
-    int avail_h = gH - 120;
+    int wl = gui_work_left(), wt = gui_work_top();
+    int ww = gui_work_right() - wl, wh = gui_work_bottom() - wt;
+    int avail_w = ww - 80;
+    int avail_h = wh - 80;
     if (r.w > avail_w) r.w = avail_w;
     if (r.h > avail_h) r.h = avail_h;
 
-    r.x = GUI_TASKBAR_W + (gW - GUI_TASKBAR_W - r.w) / 2;
-    r.y = (gH - r.h) / 2;
+    r.x = wl + (ww - r.w) / 2;
+    r.y = wt + (wh - r.h) / 2;
     return r;
 }
 
@@ -113,8 +115,10 @@ void win_open(int id) {
 void gui_slyz_resize_window(int win, int w, int h) {
     if (win < 0 || win >= GUI_WIN_MAX) return;
 
-    int avail_w = gW - GUI_TASKBAR_W - 24;
-    int avail_h = gH - 24;
+    int wl = gui_work_left(), wt = gui_work_top();
+    int ww = gui_work_right() - wl, wh = gui_work_bottom() - wt;
+    int avail_w = ww - 24;
+    int avail_h = wh - 24;
     if (w < 240) w = 240;
     if (h < 160) h = 160;
     if (w + 20 > avail_w) w = avail_w - 20;
@@ -123,10 +127,10 @@ void gui_slyz_resize_window(int win, int w, int h) {
     ui_rect r;
     r.w = w + 20;
     r.h = h + 66;
-    r.x = GUI_TASKBAR_W + (gW - GUI_TASKBAR_W - r.w) / 2;
-    r.y = (gH - r.h) / 2;
-    if (r.x < GUI_TASKBAR_W + 4) r.x = GUI_TASKBAR_W + 4;
-    if (r.y < 4) r.y = 4;
+    r.x = wl + (ww - r.w) / 2;
+    r.y = wt + (wh - r.h) / 2;
+    if (r.x < wl + 4) r.x = wl + 4;
+    if (r.y < wt + 4) r.y = wt + 4;
 
     if (!g_wins[win].open) {
         g_wins[win].open = 1;
@@ -295,10 +299,11 @@ void win_restore_from_min(int id) {
 
 static ui_rect win_max_rect(void) {
     ui_rect r;
-    r.x = GUI_TASKBAR_W + 8;
-    r.y = 8;
-    r.w = gW - GUI_TASKBAR_W - 16;
-    r.h = gH - 16;
+    int wl = gui_work_left(), wt = gui_work_top();
+    r.x = wl + 8;
+    r.y = wt + 8;
+    r.w = gui_work_right() - wl - 16;
+    r.h = gui_work_bottom() - wt - 16;
     return r;
 }
 
@@ -507,7 +512,6 @@ static int gui_window_zorder(int *order) {
 
 void gui_desktop_render(void) {
     gui_background();
-    gui_clock_badge();
 
     /* 桌面图标位于窗口之下：窗口是前景应用，绝不能被子图标盖住。
      * 顺序必须与 gui_render_dirty_surfaces 完全一致，否则全屏刷新与
@@ -547,6 +551,10 @@ void gui_desktop_render(void) {
     /* 模态对话框与底部提示永远在最上层 */
     gui_dialog_render();
     gui_toast_render();
+    /* 内核电源菜单（Alt+F4）：整屏重绘路径也要画 */
+    gui_kpower_menu_render();
+    /* GUI 终端模态输入框 */
+    gui_modal_render();
 }
 
 /* ============================================================
@@ -571,9 +579,51 @@ int g_dirty_count = 0;
 int g_dirty_full = 0;
 int g_redraw_all_pending = 0;
 
+/* ---- 仅上屏矩形 ----
+ * 拖动窗口时新位置的像素是直接从旧位置搬过来的，不能再走"背景 →
+ * 窗口"的重绘流程（会把搬好的像素盖掉）。这里单独记一组只 blit
+ * 上屏、不参与场景重绘的矩形。 */
+#define GUI_SWAP_EXTRA_MAX 8
+static ui_rect g_swap_extra[GUI_SWAP_EXTRA_MAX];
+static int g_swap_extra_count = 0;
+
+void gui_present_extra_add(int x, int y, int w, int h) {
+    if (g_dirty_full || w <= 0 || h <= 0) return;
+
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > gW) w = gW - x;
+    if (y + h > gH) h = gH - y;
+    if (w <= 0 || h <= 0) return;
+
+    ui_rect r = { x, y, w, h };
+
+    /* 与已有矩形相交就合并，减少重复 blit */
+    for (int i = 0; i < g_swap_extra_count; i++) {
+        ui_rect *e = &g_swap_extra[i];
+        if (r.x + r.w < e->x || e->x + e->w < r.x ||
+            r.y + r.h < e->y || e->y + e->h < r.y) {
+            continue;
+        }
+        int x0 = r.x < e->x ? r.x : e->x;
+        int y0 = r.y < e->y ? r.y : e->y;
+        int x1 = r.x + r.w > e->x + e->w ? r.x + r.w : e->x + e->w;
+        int y1 = r.y + r.h > e->y + e->h ? r.y + r.h : e->y + e->h;
+        e->x = x0;
+        e->y = y0;
+        e->w = x1 - x0;
+        e->h = y1 - y0;
+        return;
+    }
+
+    if (g_swap_extra_count >= GUI_SWAP_EXTRA_MAX) return;
+    g_swap_extra[g_swap_extra_count++] = r;
+}
+
 void dirty_reset(void) {
     g_dirty_count = 0;
     g_dirty_full = 0;
+    g_swap_extra_count = 0;
 }
 
 /* 应用通过 cfg.set 改了壁纸/头像后调用：下一帧丢弃局部脏矩形，
@@ -646,6 +696,42 @@ void dirty_add_rect(const ui_rect *r) {
 
 void dirty_add_padded(const ui_rect *r, int pad) {
     dirty_add(r->x - pad, r->y - pad, r->w + pad * 2, r->h + pad * 2);
+}
+
+/* 标脏 old 中不与 keep 重叠的部分（拖动时只擦窗口让出来的旧区域）。
+ * 把它拆成"上/下/左/右"四条带，避免把已搬好的新窗口像素盖掉。 */
+void dirty_add_rect_sub(const ui_rect *o, const ui_rect *keep) {
+    int ox0 = o->x, oy0 = o->y;
+    int ox1 = o->x + o->w, oy1 = o->y + o->h;
+    int kx0 = keep->x, ky0 = keep->y;
+    int kx1 = keep->x + keep->w, ky1 = keep->y + keep->h;
+
+    /* 完全不相交：整块都要重绘 */
+    if (kx1 <= ox0 || kx0 >= ox1 || ky1 <= oy0 || ky0 >= oy1) {
+        dirty_add_rect(o);
+        return;
+    }
+
+    /* 上方条带 */
+    if (ky0 > oy0) {
+        dirty_add(ox0, oy0, ox1 - ox0, ky0 - oy0);
+    }
+    /* 下方条带 */
+    if (ky1 < oy1) {
+        dirty_add(ox0, ky1, ox1 - ox0, oy1 - ky1);
+    }
+
+    /* 中间高度带的左右两条 */
+    int my0 = ky0 > oy0 ? ky0 : oy0;
+    int my1 = ky1 < oy1 ? ky1 : oy1;
+    if (my1 > my0) {
+        if (kx0 > ox0) {
+            dirty_add(ox0, my0, kx0 - ox0, my1 - my0);
+        }
+        if (kx1 < ox1) {
+            dirty_add(kx1, my0, ox1 - kx1, my1 - my0);
+        }
+    }
 }
 
 /* 多个矩形互相重叠时反复合并，减少渲染与上屏次数 */
@@ -728,8 +814,12 @@ void dirty_surface_at(int x, int y) {
             return;
         }
     }
-    if (x < GUI_TASKBAR_W) {
-        dirty_add(0, 0, GUI_TASKBAR_W, gH);
+    if (gui_in_taskbar(x, y)) {
+        if (gui_tb_pos() == GUI_TB_LEFT) {
+            dirty_add(0, 0, GUI_TASKBAR_W, gH);
+        } else {
+            dirty_add(0, gui_taskbar_bar_y(), gW, GUI_TASKBAR_H);
+        }
         return;
     }
 
@@ -740,7 +830,9 @@ void dirty_surface_at(int x, int y) {
     }
 
     /* 桌面空白：中央那块空桌面提示可能被点亮 */
-    dirty_add(GUI_TASKBAR_W, gH / 2 - 100, gW - GUI_TASKBAR_W, 160);
+    dirty_add(gui_work_left(), gui_work_top() +
+              (gui_work_bottom() - gui_work_top()) / 2 - 100,
+              gui_work_right() - gui_work_left(), 160);
 }
 
 /* 当前裁剪矩形与给定包围盒是否相交 */
@@ -782,6 +874,14 @@ void dirty_swap_all(int old_cx, int old_cy) {
                       (uint16_t)r.w, (uint16_t)r.h);
     }
 
+    /* 拖动时新位置的像素由搬移产生，没有对应脏矩形，单独上屏 */
+    for (int i = 0; i < g_swap_extra_count; i++) {
+        vbe_swap_rect((uint16_t)g_swap_extra[i].x,
+                      (uint16_t)g_swap_extra[i].y,
+                      (uint16_t)g_swap_extra[i].w,
+                      (uint16_t)g_swap_extra[i].h);
+    }
+
     vbe_swap_rect((uint16_t)g_mx, (uint16_t)g_my,
                   GUI_CURSOR_W, GUI_CURSOR_H);
 }
@@ -797,9 +897,6 @@ void gui_render_dirty_surfaces(void) {
 
         gui_background();
         gui_desk_render();
-
-        ui_rect badge = { gW - 116, 16, 100, 44 };
-        if (gui_clip_hit(&badge)) gui_clock_badge();
 
         for (int k = 0; k < n; k++) {
             ui_rect box = g_wins[order[k]].r;
@@ -820,7 +917,9 @@ void gui_render_dirty_surfaces(void) {
             if (under) gui_anim_end(gui_anim_alpha(t0, 170));
         }
 
-        ui_rect tb = { 0, 0, GUI_TASKBAR_W, gH };
+        ui_rect tb = (gui_tb_pos() == GUI_TB_LEFT)
+                         ? (ui_rect){ 0, 0, GUI_TASKBAR_W, gH }
+                         : (ui_rect){ 0, gui_taskbar_bar_y(), gW, GUI_TASKBAR_H };
         if (gui_clip_hit(&tb)) gui_taskbar_render();
 
         if (g_search_open) {
@@ -862,6 +961,8 @@ void gui_render_dirty_surfaces(void) {
         /* 模态对话框/提示覆盖包括候选窗在内的一切 */
         gui_dialog_render();
         gui_toast_render();
+        /* 电源菜单是最顶层的内核覆盖层（Alt+F4 在桌面触发） */
+        gui_kpower_menu_render();
 
         vbe_clear_clip();
     }
@@ -1082,4 +1183,159 @@ void gui_present_dirty(void) {
     g_perf_blit_us = t2 - t1;
     g_perf_dirty_px = px;
     pf_account(0, px);
+}
+
+/* ---- 拖动窗口快速路径 ----
+ * 窗口内容在拖动过程中不变，直接把上一帧画好的窗口（含阴影）
+ * 从旧位置搬到新位置，只重绘让出来的旧背景。nx/ny 由调用方完成
+ * 边界钳制。 */
+void gui_drag_apply(int id, int nx, int ny) {
+    if (id < 0 || id >= GUI_WIN_MAX || !g_wins[id].open) return;
+
+    ui_rect *r = &g_wins[id].r;
+    int dx = nx - r->x;
+    int dy = ny - r->y;
+    if (dx == 0 && dy == 0) return;
+
+    int pad = GUI_SHADOW_PAD;
+    ui_rect oldp = { r->x - pad, r->y - pad, r->w + pad * 2, r->h + pad * 2 };
+    ui_rect newp = { nx - pad, ny - pad, r->w + pad * 2, r->h + pad * 2 };
+
+    /* 光标像素不能跟着窗口搬走，否则新位置会留下残影 */
+    gui_cursor_erase();
+
+    vbe_back_blit_move(oldp.x, oldp.y, oldp.w, oldp.h, dx, dy);
+    r->x = nx;
+    r->y = ny;
+
+    /* 旧位置与新位置不重叠的部分需要恢复背景；
+     * 新位置整块只上屏，不走场景重绘。 */
+    dirty_add_rect_sub(&oldp, &newp);
+    gui_present_extra_add(newp.x, newp.y, newp.w, newp.h);
+}
+
+/* 拖动基准：模拟窗口连续右移，每步走真实的拖动快速路径。
+ * 用于量化拖动优化前后的帧耗时。 */
+void gui_bench_drag(int n) {
+    extern void printk(const char *fmt, ...);
+    if (n < 1) n = 1;
+
+    int id = -1;
+    for (int i = 0; i < GUI_WIN_MAX; i++) {
+        if (g_wins[i].open && !g_wins[i].minimized) { id = i; break; }
+    }
+    if (id < 0) {
+        printk("dragbench: no open window\n");
+        return;
+    }
+
+    ui_rect *r = &g_wins[id].r;
+    int right = gui_work_right() - 4;
+    int left = gui_work_left();
+    int dir = 8;
+    uint32_t sum = 0, mn = 0xFFFFFFFFu, mx = 0;
+    uint32_t render_sum = 0, blit_sum = 0;
+    int steps = 0;
+
+    for (int k = 0; k < n; k++) {
+        int nx = r->x + dir;
+        if (nx + r->w > right) {
+            dir = -8;
+            nx = r->x + dir;
+        }
+        if (nx < left) {
+            dir = 8;
+            nx = r->x + dir;
+        }
+        int dx = nx - r->x;
+        if (dx == 0) continue;
+
+        dirty_reset();
+        uint32_t t0 = net_now_us();
+        gui_drag_apply(id, nx, r->y);
+        dirty_compact();
+        gui_present_dirty();
+        uint32_t d = net_now_us() - t0;
+
+        sum += d;
+        render_sum += g_perf_render_us;
+        blit_sum += g_perf_blit_us;
+        if (d < mn) mn = d;
+        if (d > mx) mx = d;
+        steps++;
+    }
+
+    if (steps == 0) {
+        printk("dragbench: no movement\n");
+        return;
+    }
+
+    uint32_t avg = sum / (uint32_t)steps;
+    uint32_t render_avg = render_sum / (uint32_t)steps;
+    uint32_t blit_avg = blit_sum / (uint32_t)steps;
+    printk("dragbench: %d steps avg=%uus min=%uus max=%uus "
+           "render=%uus blit=%uus win=%dx%d\n",
+           steps, (unsigned)avg, (unsigned)mn, (unsigned)mx,
+           (unsigned)render_avg, (unsigned)blit_avg,
+           (int)r->w, (int)r->h);
+
+    extern void kserial_puts(const char *s);
+    extern void kserial_dec32(uint32_t v);
+    kserial_puts("[DRAGBENCH] avg=");
+    kserial_dec32(avg);
+    kserial_puts("us min=");
+    kserial_dec32(mn);
+    kserial_puts("us max=");
+    kserial_dec32(mx);
+    kserial_puts("us render=");
+    kserial_dec32(render_avg);
+    kserial_puts("us blit=");
+    kserial_dec32(blit_avg);
+    kserial_puts("us\r\n");
+}
+
+/* 窗口重绘基准：把一个已打开窗口的区域反复重绘 + 上屏。
+ * 拖动窗口每步走的就是这条路径，用它可以在同一环境下对比
+ * 平滑字形 / 点阵字形，不受宿主负载波动影响。 */
+void gui_bench_win_redraw(int n) {
+    extern void printk(const char *fmt, ...);
+    if (n < 1) n = 1;
+
+    int id = -1;
+    for (int i = 0; i < GUI_WIN_MAX; i++) {
+        if (g_wins[i].open && !g_wins[i].minimized) { id = i; break; }
+    }
+    if (id < 0) {
+        printk("winbench: no open window\n");
+        return;
+    }
+
+    ui_rect r = g_wins[id].r;
+    uint32_t sum = 0, mn = 0xFFFFFFFFu, mx = 0;
+
+    for (int k = 0; k < n; k++) {
+        dirty_reset();
+        dirty_add_rect(&r);
+        uint32_t t0 = net_now_us();
+        gui_present_dirty();
+        uint32_t d = net_now_us() - t0;
+        sum += d;
+        if (d < mn) mn = d;
+        if (d > mx) mx = d;
+    }
+
+    uint32_t avg = sum / (uint32_t)n;
+    printk("winbench: %d redraws avg=%uus min=%uus max=%uus win=%dx%d\n",
+           n, (unsigned)avg, (unsigned)mn, (unsigned)mx, (int)r.w, (int)r.h);
+
+    /* GUI 终端会接管 printk，串口另发一份便于自动化读取。 */
+    extern void kserial_puts(const char *s);
+    extern void kserial_dec32(uint32_t v);
+    kserial_puts("[WINBENCH] avg=");
+    kserial_dec32(avg);
+    kserial_puts("us min=");
+    kserial_dec32(mn);
+    kserial_puts("us max=");
+    kserial_dec32(mx);
+    kserial_puts("us\r\n");
 }

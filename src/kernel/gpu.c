@@ -748,10 +748,12 @@ int gpu_init(void) {
         return 0;
     }
 
-    /* ---- PCI 扫描：bus0 上找 Intel 显示控制器 ---- */
+    /* ---- PCI 扫描：优先找受支持的 Intel 显示控制器；同时记录
+     * NVIDIA 等其它显示设备，便于 systeminfo 显示，但不尝试加速。 ---- */
     uint8_t found_slot = 0xFF, found_func = 0xFF;
     uint16_t found_dev = 0;
     uint16_t found_vendor = 0;
+    uint16_t other_vendor = 0, other_dev = 0;
 
     for (uint8_t slot = 0; slot < 32 && found_slot == 0xFF; slot++) {
         uint32_t id = pci_read32(0, slot, 0, 0x00);
@@ -768,7 +770,15 @@ int gpu_init(void) {
             uint16_t vendor = (uint16_t)(cfg & 0xFFFFu);
             uint16_t device = (uint16_t)(cfg >> 16);
             uint8_t cls = pci_read8(0, slot, fn, 0x0B);
-            if (vendor != INTEL_VENDOR || cls != PCI_CLASS_DISPLAY) {
+            if (cls != PCI_CLASS_DISPLAY) {
+                continue;
+            }
+            if (vendor != INTEL_VENDOR) {
+                /* NVIDIA（10DE）等：只做显示识别，没有 2D 后端。 */
+                if (!other_dev) {
+                    other_vendor = vendor;
+                    other_dev = device;
+                }
                 continue;
             }
             if (gpu_name_for(device) == 0) {
@@ -786,7 +796,17 @@ int gpu_init(void) {
     }
 
     if (found_slot == 0xFF) {
-        kserial_puts("[gpu] no Intel display controller on bus 0\n");
+        if (other_dev) {
+            g_info.vendor = other_vendor;
+            g_info.device = other_dev;
+            g_info.present = 0;
+            g_info.ready = 0;
+            kserial_puts("[gpu] display device ");
+            kserial_hex32(((uint32_t)other_vendor << 16) | other_dev);
+            kserial_puts(" (no 2D backend, using VBE framebuffer)\n");
+        } else {
+            kserial_puts("[gpu] no Intel display controller on bus 0\n");
+        }
         return 0;
     }
 
@@ -1020,6 +1040,14 @@ void gpu_get_info(gpu_info_t *out) {
 }
 
 const char *gpu_type_name(void) {
+    if (g_info.vendor == 0x10DEu) {
+        switch (g_info.device) {
+        case 0x134Du: return "NVIDIA GeForce 940MX (display only)";
+        case 0x1340u: return "NVIDIA GeForce 940M (display only)";
+        case 0x104Au: return "NVIDIA GeForce GT 610 (display only)";
+        default:      return "NVIDIA display device (display only)";
+        }
+    }
     const char *name = gpu_name_for(g_info.device);
     return name ? name : "Intel Graphics";
 }

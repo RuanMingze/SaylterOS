@@ -31,6 +31,10 @@ void vbe_swap(void);
 /* 脏矩形：只 blit (x,y) 起 w×h 区域到 LFB */
 void vbe_swap_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
 
+/* backbuffer 内搬移矩形 (dx,dy)，支持重叠。拖动窗口时直接复用的
+ * 上一帧像素，省掉整窗重绘。 */
+void vbe_back_blit_move(int x, int y, int w, int h, int dx, int dy);
+
 /* 全局裁剪：设置后所有绘制原语只写该矩形内的像素。
  * GUI 局部重绘用它渲染整棵场景树，再配合 vbe_swap_rect 上屏。 */
 void vbe_set_clip(int x, int y, int w, int h);
@@ -80,6 +84,10 @@ void vbe_fill_rect_rows(uint16_t x, uint16_t w, uint16_t y0, uint16_t y1,
 /* 光标双缓冲：保存/恢复矩形像素到内存 buf */
 void vbe_save_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint32_t *buf);
 void vbe_restore_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint32_t *buf);
+
+/* 文本平滑字形开关：关闭后终端/编辑器使用 16×32 点阵（更快）。 */
+void vbe_set_smooth_text(int on);
+int  vbe_smooth_text(void);
 
 /* 16×32 字符绘制 */
 void vbe_draw_char(uint16_t cx, uint16_t cy, char c, uint32_t fg, uint32_t bg);
