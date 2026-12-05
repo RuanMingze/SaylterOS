@@ -1,0 +1,109 @@
+name: 缺陷报告
+description: 报告可复现的崩溃、黑屏、功能异常或数据问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢报告问题。提交前请先搜索已有 Issue，并阅读 Wiki 的「故障排查」与「FAQ」。
+
+        **重要：请只在虚拟机中测试。** 当前版本可能自动格式化目标盘，不要在实体机或真实硬盘上做破坏性操作。
+        安全漏洞不要在这里公开，请按仓库的 SECURITY.md 使用私密报告。
+
+  - type: dropdown
+    id: edition
+    attributes:
+      label: 版本
+      description: 在系统里执行 version 命令，或在下载页确认版本号。
+      options:
+        - Home 0.3 RC（0.3-RC-home）
+        - Mini 0.3 RC（0.3-RC-mini）
+        - 其他版本或自己构建
+    validations:
+      required: true
+
+  - type: dropdown
+    id: environment_type
+    attributes:
+      label: 运行环境
+      options:
+        - QEMU 虚拟机
+        - 实体机
+        - 两者都能复现
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境信息
+      description: Windows 版本、QEMU 版本、内存、CPU 核数、是否开启虚拟化、BIOS 还是 UEFI。
+      placeholder: |
+        Windows 11 23H2
+        QEMU 9.2.0
+        虚拟机内存 512 MB，3 核，WHPX 已开启
+        BIOS 启动
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: 启动命令
+      description: 完整粘贴启动 QEMU 的命令；如果使用项目脚本，写明脚本名和参数。
+      render: shell
+      placeholder: qemu-system-x86_64.exe -machine pc -cpu qemu64 -smp 3 -m 512 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 从启动开始，按顺序写出每一步操作。
+      placeholder: |
+        1. 启动虚拟机
+        2. 登录 root
+        3. 输入 bootmode gui 并回车
+        4. 执行 reboot
+        5. 出现……
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+      description: 你原本认为应该发生什么。
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+      description: 包括报错原文、蓝屏文字、黑屏、卡住的位置、是否还能操作。
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与截图
+      description: 可以粘贴串口日志、截图，或把文件拖进输入框。使用 run-ide.ps1 时，日志通常在 build\serial-run.log。
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已经搜索过现有 Issue，没有找到相同问题
+          required: true
+        - label: 我已经阅读 Wiki 的「故障排查」和「FAQ」
+          required: true
+        - label: 我确认公开内容中没有密码、密钥、真实硬盘路径或他人隐私
+          required: true

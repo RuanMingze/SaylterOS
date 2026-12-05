@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 无障碍反馈（可以用任何语言或语音）
+    url: https://github.com/RuanMingze/SaylterOS/issues/new?template=accessibility_report.yml
+    about: 不需要懂技术，可以只发一句话、一段语音，或让身边的人代提交
+  - name: 使用手册（Wiki）
+    url: https://github.com/RuanMingze/SaylterOS/wiki
+    about: 安装 QEMU、开启虚拟化、启动系统、首次登录与常见问题
+  - name: 私密报告安全问题
+    url: https://github.com/RuanMingze/SaylterOS/security/advisories/new
+    about: 请不要在公开 Issue 中披露未修复漏洞的细节

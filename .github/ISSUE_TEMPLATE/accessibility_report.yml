@@ -1,0 +1,35 @@
+name: 无障碍反馈
+description: 用一句话说明哪里卡住了；可以用任何语言，也可以只发语音或视频
+title: "[a11y] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        不需要懂技术，不需要先搜索旧 Issue，也不需要填写版本号或日志。
+        可以使用中文、英文或你的母语；说不清文字时，把语音、录屏或截图直接拖进下面的输入框即可。
+        如果连这个表单都不想填，也可以直接新建普通 Issue，标题写一句话。
+
+  - type: textarea
+    id: barrier
+    attributes:
+      label: 哪一步卡住了
+      description: 一句话即可，例如“无法用键盘关闭设置窗口”。
+      placeholder: 我做不到……
+    validations:
+      required: true
+
+  - type: textarea
+    id: goal
+    attributes:
+      label: 你当时想完成什么（可选）
+      description: 不写也可以。
+    validations:
+      required: false
+
+  - type: textarea
+    id: media
+    attributes:
+      label: 语音、视频、截图或联系方式（可选）
+      description: 把文件拖进这个框即可；也可以留下愿意被联系的方式，或写“请通过代提交人联系”。
+    validations:
+      required: false
