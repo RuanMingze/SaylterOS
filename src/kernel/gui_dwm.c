@@ -1,6 +1,7 @@
 /* gui_dwm.c - window manager / compositor: z-order, focus, drag, resize, decorations, damage merge, present. */
 
 #include "gui_internal.h"
+#include "gui_osk.h"
 #include "net.h"
 
 /* ---- 呈现性能计数（串口诊断用，见 gui.c 主循环） ---- */
@@ -46,6 +47,16 @@ ui_rect g_resize_start;
 int g_resize_mx0 = 0;
 int g_resize_my0 = 0;
 ui_rect win_default_rect(int id) {
+#ifdef SAYLTER_MINI
+    /* Mini：所有窗口都是整屏，没有可拖动/缩放的装饰边框。 */
+    (void)id;
+    ui_rect full;
+    full.x = 0;
+    full.y = 0;
+    full.w = gW;
+    full.h = gH;
+    return full;
+#endif
     ui_rect r;
 
     if (id == WIN_FILES) {
@@ -75,6 +86,9 @@ ui_rect win_default_rect(int id) {
     } else if (id == WIN_MEDIA) {
         r.w = 600;
         r.h = 540;
+    } else if (id == WIN_FRUN) {
+        r.w = 900;
+        r.h = 640;
     } else if (id == WIN_EXTERNAL) {
         r.w = g_ext_space_w + 20;
         r.h = g_ext_space_h + 66;
@@ -113,6 +127,13 @@ void win_open(int id) {
  * 不同应用的布局差异很大（计算器 420x560、任务管理器 1040x700），
  * 统一用 640x640 会让文字越界。外框 = 内容 + 左右 10px、上下 56+10px。 */
 void gui_slyz_resize_window(int win, int w, int h) {
+#ifdef SAYLTER_MINI
+    /* Mini 窗口固定全屏，忽略应用请求的尺寸。 */
+    (void)win;
+    (void)w;
+    (void)h;
+    return;
+#endif
     if (win < 0 || win >= GUI_WIN_MAX) return;
 
     int wl = gui_work_left(), wt = gui_work_top();
@@ -148,6 +169,43 @@ void gui_slyz_resize_window(int win, int w, int h) {
 void win_focus(int id) {
     g_wins[id].z = ++g_z_counter;
     g_focus = id;
+}
+
+/* Mini 没有任务栏，Alt+Tab 在已打开的全屏窗口之间循环切换。
+ * 按 z 顺序找到当前焦点，再切到它下面一个窗口并把该窗口置顶。 */
+void gui_alt_tab(void) {
+    int order[GUI_WIN_MAX];
+    int n = 0;
+
+    for (int i = 0; i < GUI_WIN_MAX; i++) {
+        if (g_wins[i].open && !g_wins[i].minimized) order[n++] = i;
+    }
+    if (n <= 1) return;
+
+    for (int i = 1; i < n; i++) {
+        int v = order[i];
+        int j = i - 1;
+        while (j >= 0 && g_wins[order[j]].z > g_wins[v].z) {
+            order[j + 1] = order[j];
+            j--;
+        }
+        order[j + 1] = v;
+    }
+
+    int cur = -1;
+    for (int i = 0; i < n; i++) {
+        if (order[i] == g_focus) cur = i;
+    }
+
+    int next;
+    if (cur < 0) {
+        next = order[n - 1];
+    } else {
+        next = order[(cur - 1 + n) % n];
+    }
+
+    win_focus(next);
+    dirty_all();
 }
 
 void win_close(int id) {
@@ -285,6 +343,11 @@ int gui_ext_draw_cell(int x, int y, int cw, int ch,
 /* 最小化：保留 open 与内容，只从桌面与命中测试里移除；
  * 任务栏的窗口按钮仍然可点，点一下还原。 */
 void win_minimize(int id) {
+#ifdef SAYLTER_MINI
+    /* Mini 没有任务栏，最小化后无法还原，因此直接忽略。 */
+    (void)id;
+    return;
+#endif
     g_wins[id].minimized = 1;
     if (g_focus == id) g_focus = -1;
     if (g_dragging == id) g_dragging = -1;
@@ -308,6 +371,11 @@ static ui_rect win_max_rect(void) {
 }
 
 void win_toggle_max(int id) {
+#ifdef SAYLTER_MINI
+    /* 窗口本来就是全屏，最大化/还原没有意义。 */
+    (void)id;
+    return;
+#endif
     struct GuiWindow *w = &g_wins[id];
 
     if (w->maximized) {
@@ -324,6 +392,10 @@ void win_toggle_max(int id) {
 }
 
 ui_rect win_content_rect(const ui_rect *r) {
+#ifdef SAYLTER_MINI
+    /* 无标题栏：内容区就是整个窗口。 */
+    return *r;
+#endif
     ui_rect c;
     c.x = r->x + 10;
     c.y = r->y + 56;
@@ -401,6 +473,12 @@ int win_topmost_at(int x, int y) {
     return best;
 }
 void gui_window_frame(int id, const ui_theme *t) {
+#ifdef SAYLTER_MINI
+    /* Mini：没有阴影、圆角、标题栏和窗口按钮，内容直接铺满整屏。 */
+    ui_rect full = g_wins[id].r;
+    gui_app_content_render(id, t, full);
+    return;
+#endif
     ui_rect r = g_wins[id].r;
 
     ui_shadow(r, 16, 10);
@@ -430,6 +508,8 @@ void gui_window_frame(int id, const ui_theme *t) {
         icon_calc(ix, iy, 24, C_ACCENT3);
     } else if (id == WIN_MEDIA) {
         icon_chart(ix, iy, 24, C_ACCENT3);
+    } else if (id == WIN_FRUN) {
+        icon_globe(ix, iy, 24, C_ACCENT3);
     } else if (id == WIN_EXTERNAL) {
         icon_editor(ix, iy, 24, C_ACCENT3);
     } else {
@@ -446,7 +526,8 @@ void gui_window_frame(int id, const ui_theme *t) {
                              id == WIN_SLYZ ? "Slyz App" :
                              id == WIN_TASKMGR ? "Task Manager" :
                              id == WIN_CALC ? "Calculator" :
-                             id == WIN_MEDIA ? "Media Player" : "Settings";
+                             id == WIN_MEDIA ? "Media Player" :
+                             id == WIN_FRUN ? "SlyzFRun" : "Settings";
     ui_text_transparent(r.x + 54, r.y + 10, title_text, C_TEXT);
 
     ui_rect cr = win_close_rect(&r);
@@ -547,6 +628,9 @@ void gui_desktop_render(void) {
     if (g_time_menu) gui_time_menu_render();
     if (g_tb_overflow) gui_tb_overflow_render();
     if (g_tb_menu) gui_tb_menu_render();
+
+    /* 屏幕键盘：窗口之上、对话框之下（Mini 才有实际内容）。 */
+    gui_osk_render();
 
     /* 模态对话框与底部提示永远在最上层 */
     gui_dialog_render();
@@ -814,6 +898,23 @@ void dirty_surface_at(int x, int y) {
             return;
         }
     }
+
+    /* 屏幕键盘的把手与面板在窗口之上。 */
+    {
+        ui_rect h = gui_osk_handle_rect();
+        if (g_point_in(&h, x, y)) {
+            dirty_add_rect(&h);
+            return;
+        }
+        if (gui_osk_visible()) {
+            ui_rect p = gui_osk_panel_rect();
+            if (g_point_in(&p, x, y)) {
+                dirty_add_rect(&p);
+                return;
+            }
+        }
+    }
+
     if (gui_in_taskbar(x, y)) {
         if (gui_tb_pos() == GUI_TB_LEFT) {
             dirty_add(0, 0, GUI_TASKBAR_W, gH);
@@ -951,6 +1052,16 @@ void gui_render_dirty_surfaces(void) {
             if (gui_clip_hit(&p)) gui_tb_menu_render();
         }
 
+        /* 屏幕键盘覆盖层：与全屏渲染保持同一层级顺序。 */
+        if (gui_osk_visible()) {
+            ui_rect p = gui_osk_panel_rect();
+            ui_rect h = gui_osk_handle_rect();
+            if (gui_clip_hit(&p) || gui_clip_hit(&h)) gui_osk_render();
+        } else {
+            ui_rect h = gui_osk_handle_rect();
+            if (gui_clip_hit(&h)) gui_osk_render();
+        }
+
         /* 输入法候选窗永远画在最上层 */
         if (gui_ime_active()) {
             ui_rect ip = gui_ime_rect();
@@ -969,6 +1080,13 @@ void gui_render_dirty_surfaces(void) {
 }
 
 void gui_window_click(int id, int x, int y) {
+#ifdef SAYLTER_MINI
+    /* Mini：窗口没有标题栏与按钮，点击全部交给应用内容区。 */
+    win_focus(id);
+    ui_rect full = g_wins[id].r;
+    gui_app_content_click(id, full, x, y);
+    return;
+#endif
     ui_rect r = g_wins[id].r;
 
     ui_rect close_r = win_close_rect(&r);

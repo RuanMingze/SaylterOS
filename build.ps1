@@ -1,6 +1,7 @@
 ﻿param(
     [switch]$Debug,
     [switch]$Crazy,
+    [switch]$Mini,
     [int]$ImageSizeGB = 0,
     [string]$ImagePath = '',
     [switch]$LegacyInstaller
@@ -40,6 +41,13 @@ if ($Debug) {
 }
 if ($Crazy) {
     $dbgDefine += ' -DSAYLTER_CRAZY=1'
+}
+# SaylterOS-Mini：嵌入式版本。免登录、无任务栏/壁纸、窗口强制全屏
+# 且不绘制标题栏。镜像单独输出到 build\saylter-mini.img，不覆盖主线。
+if ($Mini) {
+    $dbgDefine += ' -DSAYLTER_MINI=1'
+    Write-Host '===== MINI EDITION =====' -ForegroundColor Cyan
+    Write-Host '  fullscreen windows, no taskbar, auto-login' -ForegroundColor Cyan
 }
 
 $cf = '-ffreestanding -m64 -mabi=ms -nostdlib -nostartfiles -fno-builtin -O0 ' +
@@ -152,7 +160,7 @@ $IDE_SECTORS   = 262144
 if ($ImageSizeGB -gt 0) {
     $IDE_SECTORS = [int64]$ImageSizeGB * 2097152
 }
-$ideImg = if ($ImagePath -ne '') { $ImagePath } else { "$bld\saylter-ide.img" }
+$ideImg = if ($ImagePath -ne '') { $ImagePath } elseif ($Mini) { "$bld\saylter-mini.img" } else { "$bld\saylter-ide.img" }
 
 $KERNEL_BASE   = 0x100000     # linker.ld 的加载地址（1MB，64KB 对齐）
 $LOAD_END_MAX  = 0x3F0000     # 0x3FF000 是内核初始栈顶，镜像不能顶到栈
@@ -483,7 +491,7 @@ foreach ($f in @('kernel','shell')) {
 Build-CFile "$bld\vbe.o" "src\kernel\vbe.c" $cfVbeFastSseArgs 'vbe'
 # gui.c 是整套图形会话（启动页/登录/桌面/文件管理器/编辑器），
 # 绘制循环在 -O2 下才不至于让打字与窗口拖动明显掉帧。
-foreach ($f in @('gui_core','gui_dwm','gui_taskbar','gui_dialog','gui','gui_install')) {
+foreach ($f in @('gui_core','gui_dwm','gui_taskbar','gui_dialog','gui_osk','gui','gui_install')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfVbeFastArgs $f
 }
 
@@ -562,7 +570,7 @@ $elfLinkArgs = @('-m64', '-mabi=ms', '-nostdlib', '-nostartfiles', '-static', '-
                  '-Wl,--build-id=none', '-Wl,-z,max-page-size=0x1000')
 & $x64gcc @elfLinkArgs -o "$bld\kernel.elf" `
     "$bld\entry64.o" "$bld\tty.o" "$bld\keyboard.o" "$bld\mouse.o" `
-    "$bld\vbe.o" "$bld\shell.o" "$bld\font16x32.o" "$bld\kernel.o" "$bld\reboot.o" "$bld\editor.o" "$bld\ui.o" "$bld\html.o" "$bld\image.o" "$bld\inflate.o" "$bld\png_dec.o" "$bld\jpeg_dec.o" "$bld\svg_dec.o" "$bld\audio.o" "$bld\crypto.o" "$bld\x509.o" "$bld\tls.o" "$bld\slys.o" "$bld\slyz3_tty.o" "$bld\gui_core.o" "$bld\gui_dwm.o" "$bld\gui_taskbar.o" "$bld\gui_dialog.o" "$bld\gui.o" "$bld\gui_slyz.o" "$bld\acpi.o" `
+    "$bld\vbe.o" "$bld\shell.o" "$bld\font16x32.o" "$bld\kernel.o" "$bld\reboot.o" "$bld\editor.o" "$bld\ui.o" "$bld\html.o" "$bld\image.o" "$bld\inflate.o" "$bld\png_dec.o" "$bld\jpeg_dec.o" "$bld\svg_dec.o" "$bld\audio.o" "$bld\crypto.o" "$bld\x509.o" "$bld\tls.o" "$bld\slys.o" "$bld\slyz3_tty.o" "$bld\gui_core.o" "$bld\gui_dwm.o" "$bld\gui_taskbar.o" "$bld\gui_dialog.o" "$bld\gui_osk.o" "$bld\gui.o" "$bld\gui_slyz.o" "$bld\acpi.o" `
     "$bld\apic.o" "$bld\smp.o" "$bld\ap_tramp.o" `
     "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\task.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" `
     "$bld\unicode.o" "$bld\ime.o" "$bld\ime_pinyin.o" "$bld\ime_words.o" "$bld\font_cjk.o" "$bld\slyertype.o" "$bld\debug.o" `    "$bld\net.o" "$bld\netcmds.o" "$bld\system_cfg.o" "$bld\lang.o" `

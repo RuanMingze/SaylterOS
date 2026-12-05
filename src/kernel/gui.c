@@ -50,6 +50,7 @@
 #include "tls.h"
 #include "js.h"
 #include "gui_internal.h"
+#include "gui_osk.h"
 #include "saylter_version.h"
 
 /* 界面文案统一走语言包：LTR("Files") 在当前语言为中文时返回"文件"，
@@ -5665,6 +5666,33 @@ static int      g_desk_input_len = 0;
 static uint32_t g_desk_click_ms = 0;
 int      g_desk_click_idx = -1;
 
+#ifdef SAYLTER_MINI
+/* Mini 没有任务栏与搜索面板：桌面左侧的固定应用快捷方式就是
+ * 唯一启动器。窗口关闭后回到桌面，点击图标重新打开。 */
+struct MiniShortcut {
+    int         win;
+    const char *label;
+};
+
+static const struct MiniShortcut g_mini_shortcuts[] = {
+    { WIN_FRUN,     "SlyzFRun" },
+    { WIN_TERM,     "Terminal" },
+    { WIN_FILES,    "Files" },
+};
+
+#define MINI_SHORTCUT_COUNT \
+    ((int)(sizeof(g_mini_shortcuts) / sizeof(g_mini_shortcuts[0])))
+
+static ui_rect mini_shortcut_rect(int index) {
+    ui_rect r;
+    r.x = 40;
+    r.y = 56 + index * 112;
+    r.w = 120;
+    r.h = 96;
+    return r;
+}
+#endif
+
 /* ============================================================
  * 内核电源菜单（桌面按 Alt+F4 触发）
  * ------------------------------------------------------------
@@ -5951,6 +5979,17 @@ static void desk_prompt_commit(void) {
 }
 
 static void gui_desk_click(int x, int y) {
+#ifdef SAYLTER_MINI
+    /* 先命中桌面固定快捷方式。 */
+    for (int i = 0; i < MINI_SHORTCUT_COUNT; i++) {
+        ui_rect r = mini_shortcut_rect(i);
+        if (g_point_in(&r, x, y)) {
+            win_open(g_mini_shortcuts[i].win);
+            dirty_all();
+            return;
+        }
+    }
+#endif
     if (g_desk_prompt) {
         ui_rect c = desk_prompt_card();
         ui_rect ok = { c.x + 24, c.y + 128, 180, 46 };
@@ -6159,12 +6198,44 @@ void gui_desk_render(void) {
     }
 
     if (g_desk_count == 0) {
+#ifndef SAYLTER_MINI
         int cx = gui_work_left() +
                  (gui_work_right() - gui_work_left()) / 2;
         int cy = gui_work_top() +
                  (gui_work_bottom() - gui_work_top()) / 2 - 40;
         gui_text_center("Empty home directory", cx, cy, C_DIM);
+#endif
     }
+
+#ifdef SAYLTER_MINI
+    /* 固定应用快捷方式：绘制在桌面左侧，窗口关闭后仍可重新启动应用。 */
+    for (int i = 0; i < MINI_SHORTCUT_COUNT; i++) {
+        ui_rect r = mini_shortcut_rect(i);
+        int hover = g_point_in(&r, g_mx, g_my);
+
+        ui_round_panel(r, 14, C_BORDER, hover ? C_HOVER : C_PANEL2);
+
+        int icon = GUI_DESK_ICON;
+        int ix = r.x + (r.w - icon) / 2;
+        int iy = r.y + 8;
+        int win = g_mini_shortcuts[i].win;
+
+        if (win == WIN_FRUN) {
+            icon_globe(ix, iy, icon, C_ACCENT);
+        } else if (win == WIN_FILES) {
+            icon_folder(ix, iy, icon, C_WARN);
+        } else if (win == WIN_TERM) {
+            icon_terminal(ix, iy, icon, C_ACCENT3);
+        } else if (win == WIN_EDITOR) {
+            icon_file(ix, iy, icon, C_ACCENT3);
+        } else {
+            icon_settings(ix, iy, icon, C_ACCENT2);
+        }
+
+        gui_text_center(g_mini_shortcuts[i].label, r.x + r.w / 2,
+                        r.y + 62, C_TEXT);
+    }
+#endif
 
     if (g_desk_menu) gui_desk_menu_render();
     if (g_desk_prompt) gui_desk_prompt_render();
@@ -6441,6 +6512,895 @@ static int gui_app_open_path(const char *path) {
 
     if (!gui_app_start(win, path)) return -1;
     return win;
+}
+
+/* ============================================================
+ * SlyzFRun：从厂商服务器获取应用清单并下载运行 .slyz
+ * ------------------------------------------------------------
+ * 设备侧只依赖一个静态 HTTPS 清单：
+ *   <base>/index.json  ->  { "format":1, "apps":[ {...} ] }
+ * 每个应用条目给出 id/name/version/size/url；点击条目先下载到
+ * system\apps\<id>.slyz，校验 SLYZ 魔数后立即全屏运行。
+ *
+ * 网络是同步轮询实现，请求期间界面会暂停；因此在发起请求前先把
+ * "Fetching/Downloading" 状态刷到屏幕上，避免用户以为设备死机。
+ *
+ * 边界（有意保留，便于后续扩展）：
+ *   - 单文件上限 256KB（嵌入式应用远小于此）；
+ *   - 只解析本清单格式，不支持嵌套属性走查之外的任意 JSON 语义；
+ *   - 不做断点续传与签名校验（服务器为可信厂商源）。
+ * ============================================================ */
+
+#define FRUN_URL_MAX   224
+#define FRUN_ID_MAX    40
+#define FRUN_NAME_MAX  64
+#define FRUN_VER_MAX   16
+#define FRUN_APP_URL   192
+#define FRUN_MAX_APPS  24
+#define FRUN_BUF_SIZE  (256 * 1024)
+#define FRUN_DEFAULT_URL \
+    "https://saylter-storage.ruanftrix.cn/apps/index.json"
+
+struct FrunApp {
+    char id[FRUN_ID_MAX];
+    char name[FRUN_NAME_MAX];
+    char version[FRUN_VER_MAX];
+    char url[FRUN_APP_URL];
+    int  size;
+};
+
+static char     g_frun_url[FRUN_URL_MAX] = FRUN_DEFAULT_URL;
+static int      g_frun_url_len = 0;
+static int      g_frun_edit = 1;
+static int      g_frun_sel = -1;
+static int      g_frun_scroll = 0;
+static int      g_frun_busy = 0;
+static int      g_frun_inited = 0;
+static char     g_frun_status[128] = "Ready";
+static struct FrunApp g_frun_apps[FRUN_MAX_APPS];
+static int      g_frun_count = 0;
+static uint8_t  g_frun_buf[FRUN_BUF_SIZE];
+
+static void frun_init(void) {
+    if (g_frun_inited) return;
+    g_frun_inited = 1;
+    g_frun_url_len = g_strlen(g_frun_url);
+}
+
+/* 同步请求前主动刷一帧，让状态行先可见。 */
+static void frun_flush(void) {
+    dirty_all();
+    gui_present_all();
+}
+
+static void frun_status_set(const char *s) {
+    g_copy(g_frun_status, s, (int)sizeof(g_frun_status));
+}
+
+static void frun_status_id(const char *prefix, const char *id) {
+    int n = g_strlen(prefix);
+    g_copy(g_frun_status, prefix, (int)sizeof(g_frun_status));
+    if (n < (int)sizeof(g_frun_status) - 1) {
+        g_copy(g_frun_status + n, id, (int)sizeof(g_frun_status) - n);
+    }
+}
+
+static const char *frun_http_error(int rc) {
+    if (rc == NET_HTTP_ERR_CONNECT) return "connect failed";
+    if (rc == NET_HTTP_ERR_HEADERS) return "bad response headers";
+    if (rc == NET_HTTP_ERR_TLS_VERIFY) return "TLS verify failed";
+    if (rc == NET_HTTP_ERR_TLS) return "TLS handshake failed";
+    if (rc == NET_HTTP_ERR_RANGE) return "server ignored range request";
+    return "network error";
+}
+
+/* ---------------- JSON：只覆盖清单格式所需的子集 ---------------- */
+
+static int frun_jws(const char *s, int n, int i) {
+    while (i < n) {
+        char c = s[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') i++;
+        else break;
+    }
+    return i;
+}
+
+static int frun_jhex4(const char *s, int n, int i) {
+    int v = 0;
+
+    if (i + 4 > n) return -1;
+    for (int k = 0; k < 4; k++) {
+        char c = s[i + k];
+        int d;
+
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return -1;
+        v = (v << 4) | d;
+    }
+    return v;
+}
+
+/* 解析一个 JSON 字符串。out 可以为 0（只跳读）。 */
+static int frun_jstring(const char *s, int n, int *pi, char *out, int cap) {
+    int i = frun_jws(s, n, *pi);
+    int o = 0;
+
+    if (i >= n || s[i] != '"') return 0;
+    i++;
+
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i++];
+
+        if (c == '"') {
+            if (cap > 0) out[o] = '\0';
+            *pi = i;
+            return 1;
+        }
+
+        if (c == '\\') {
+            char e;
+            char ch = 0;
+
+            if (i >= n) return 0;
+            e = s[i++];
+            if (e == '"' || e == '\\' || e == '/') ch = e;
+            else if (e == 'b') ch = '\b';
+            else if (e == 'f') ch = '\f';
+            else if (e == 'n') ch = '\n';
+            else if (e == 'r') ch = '\r';
+            else if (e == 't') ch = '\t';
+            else if (e == 'u') {
+                int u = frun_jhex4(s, n, i);
+                if (u < 0) return 0;
+                i += 4;
+                ch = (u > 0 && u < 128) ? (char)u : '?';
+            } else {
+                return 0;
+            }
+
+            if (cap > 0 && o < cap - 1) out[o++] = ch;
+            continue;
+        }
+
+        if (cap > 0 && o < cap - 1) out[o++] = (char)c;
+    }
+    return 0;
+}
+
+/* 跳过任意 JSON 值（对象/数组/字符串/数字/字面量）。 */
+static int frun_jskip(const char *s, int n, int *pi) {
+    int i = frun_jws(s, n, *pi);
+
+    if (i >= n) return 0;
+
+    if (s[i] == '"') return frun_jstring(s, n, pi, 0, 0);
+
+    if (s[i] == '{' || s[i] == '[') {
+        int depth = 0;
+
+        while (i < n) {
+            char c = s[i];
+
+            if (c == '"') {
+                if (!frun_jstring(s, n, &i, 0, 0)) return 0;
+                continue;
+            }
+            if (c == '{' || c == '[') depth++;
+            else if (c == '}' || c == ']') {
+                depth--;
+                i++;
+                if (depth == 0) {
+                    *pi = i;
+                    return 1;
+                }
+                continue;
+            }
+            i++;
+        }
+        return 0;
+    }
+
+    {
+        int start = i;
+
+        while (i < n) {
+            char c = s[i];
+            if (c == ',' || c == '}' || c == ']' || c == ' ' ||
+                c == '\t' || c == '\r' || c == '\n') {
+                break;
+            }
+            i++;
+        }
+        *pi = i;
+        return i > start;
+    }
+}
+
+static int frun_jint(const char *s, int n, int *pi, int *out) {
+    int i = frun_jws(s, n, *pi);
+    int any = 0;
+    int v = 0;
+
+    while (i < n && s[i] >= '0' && s[i] <= '9') {
+        if (v < 200000000) v = v * 10 + (s[i] - '0');
+        i++;
+        any = 1;
+    }
+    if (!any) return 0;
+
+    *out = v;
+    *pi = i;
+    return 1;
+}
+
+static int frun_japp(const char *s, int n, int *pi, struct FrunApp *a) {
+    int i = frun_jws(s, n, *pi);
+    char key[32];
+
+    if (i >= n || s[i] != '{') return 0;
+    i++;
+
+    a->id[0] = '\0';
+    a->name[0] = '\0';
+    a->version[0] = '\0';
+    a->url[0] = '\0';
+    a->size = 0;
+
+    i = frun_jws(s, n, i);
+    if (i < n && s[i] == '}') {
+        *pi = i + 1;
+        return 1;
+    }
+
+    for (;;) {
+        if (!frun_jstring(s, n, &i, key, (int)sizeof(key))) return 0;
+
+        i = frun_jws(s, n, i);
+        if (i >= n || s[i] != ':') return 0;
+        i++;
+
+        if (g_strcmp(key, "id") == 0) {
+            if (!frun_jstring(s, n, &i, a->id, (int)sizeof(a->id))) return 0;
+        } else if (g_strcmp(key, "name") == 0) {
+            if (!frun_jstring(s, n, &i, a->name, (int)sizeof(a->name))) return 0;
+        } else if (g_strcmp(key, "version") == 0) {
+            if (!frun_jstring(s, n, &i, a->version,
+                              (int)sizeof(a->version))) return 0;
+        } else if (g_strcmp(key, "url") == 0) {
+            if (!frun_jstring(s, n, &i, a->url, (int)sizeof(a->url))) return 0;
+        } else if (g_strcmp(key, "size") == 0) {
+            if (!frun_jint(s, n, &i, &a->size)) return 0;
+        } else {
+            if (!frun_jskip(s, n, &i)) return 0;
+        }
+
+        i = frun_jws(s, n, i);
+        if (i >= n) return 0;
+
+        if (s[i] == ',') { i++; continue; }
+        if (s[i] == '}') { *pi = i + 1; return 1; }
+        return 0;
+    }
+}
+
+static int frun_jindex(const char *s, int n) {
+    int i = 0;
+    char key[24];
+    int saw_apps = 0;
+
+    g_frun_count = 0;
+    g_frun_sel = -1;
+    g_frun_scroll = 0;
+
+    i = frun_jws(s, n, i);
+    if (i >= n || s[i] != '{') return 0;
+    i++;
+
+    i = frun_jws(s, n, i);
+    if (i < n && s[i] == '}') return 0;
+
+    for (;;) {
+        if (!frun_jstring(s, n, &i, key, (int)sizeof(key))) return 0;
+
+        i = frun_jws(s, n, i);
+        if (i >= n || s[i] != ':') return 0;
+        i++;
+
+        if (g_strcmp(key, "apps") == 0) {
+            i = frun_jws(s, n, i);
+            if (i >= n || s[i] != '[') return 0;
+            i++;
+            saw_apps = 1;
+
+            i = frun_jws(s, n, i);
+            if (i < n && s[i] == ']') {
+                i++;
+            } else {
+                for (;;) {
+                    struct FrunApp tmp;
+
+                    if (!frun_japp(s, n, &i, &tmp)) return 0;
+
+                    if (tmp.id[0] && tmp.url[0] &&
+                        g_frun_count < FRUN_MAX_APPS) {
+                        g_frun_apps[g_frun_count++] = tmp;
+                    }
+
+                    i = frun_jws(s, n, i);
+                    if (i < n && s[i] == ',') { i++; continue; }
+                    if (i < n && s[i] == ']') { i++; break; }
+                    return 0;
+                }
+            }
+        } else {
+            if (!frun_jskip(s, n, &i)) return 0;
+        }
+
+        i = frun_jws(s, n, i);
+        if (i >= n) return 0;
+
+        if (s[i] == ',') { i++; continue; }
+        if (s[i] == '}') return saw_apps;
+        return 0;
+    }
+}
+
+/* ---------------- 下载与运行 ---------------- */
+
+static int frun_char_ok(char c) {
+    if (c >= 'a' && c <= 'z') return 1;
+    if (c >= 'A' && c <= 'Z') return 1;
+    if (c >= '0' && c <= '9') return 1;
+    return c == '.' || c == '-' || c == '_';
+}
+
+static int frun_id_ok(const char *id) {
+    int n = 0;
+
+    if (!id[0]) return 0;
+    while (id[n]) {
+        if (!frun_char_ok(id[n])) return 0;
+        n++;
+        if (n >= FRUN_ID_MAX - 1) return 0;
+    }
+    return 1;
+}
+
+/* 把清单里的相对地址解析成绝对地址：
+ *   - 已是 http(s):// 直接使用；
+ *   - /path 取清单 URL 的 scheme://host；
+ *   - 其它相对路径按清单 URL 所在目录拼接。 */
+static void frun_resolve(const char *base, const char *rel, char *out, int cap) {
+    int i = 0;
+
+    if ((rel[0] == 'h' || rel[0] == 'H') &&
+        (rel[1] == 't' || rel[1] == 'T')) {
+        g_copy(out, rel, cap);
+        return;
+    }
+
+    if (rel[0] == '/') {
+        const char *p = base;
+        while (*p && *p != ':') p++;
+        if (*p == ':' && p[1] == '/' && p[2] == '/') {
+            p += 3;
+            while (*p && *p != '/') p++;
+            i = (int)(p - base);
+            g_copy(out, base, cap);
+            if (i < cap - 1) g_copy(out + i, rel, cap - i);
+            return;
+        }
+        g_copy(out, rel, cap);
+        return;
+    }
+
+    {
+        const char *slash = 0;
+        for (const char *p = base; *p; p++) {
+            if (*p == '/') slash = p;
+        }
+        if (!slash) {
+            g_copy(out, rel, cap);
+            return;
+        }
+        i = (int)(slash - base) + 1;
+        g_copy(out, base, cap);
+        if (i < cap - 1) g_copy(out + i, rel, cap - i);
+    }
+}
+
+static int frun_write_file(const char *path, const uint8_t *data, int n) {
+    void *fh = slyzfs_open(path, "w");
+    int off = 0;
+
+    if (!fh) return 0;
+
+    while (off < n) {
+        int w = slyzfs_write(fh, data + off, n - off);
+        if (w <= 0) break;
+        off += w;
+    }
+    slyzfs_close(fh);
+    return off == n;
+}
+
+static void frun_fetch(void) {
+    int status = 0;
+    int n;
+    char code[12];
+
+    if (g_frun_busy) return;
+    frun_init();
+
+    if (!g_frun_url[0]) {
+        frun_status_set("Error: index URL is empty");
+        dirty_all();
+        return;
+    }
+
+    g_frun_busy = 1;
+    g_frun_edit = 0;
+    frun_status_set("Fetching index...");
+    frun_flush();
+
+    n = net_http_get(g_frun_url, (char *)g_frun_buf, FRUN_BUF_SIZE - 1,
+                     &status, 0, 0);
+
+    if (n <= 0) {
+        g_frun_busy = 0;
+        frun_status_set(frun_http_error(n));
+        dirty_all();
+        return;
+    }
+
+    g_frun_buf[n] = '\0';
+
+    if (status != 200) {
+        g_utoa((uint32_t)status, code);
+        g_copy(g_frun_status, "HTTP ", (int)sizeof(g_frun_status));
+        g_copy(g_frun_status + 5, code,
+               (int)sizeof(g_frun_status) - 5);
+        g_frun_busy = 0;
+        dirty_all();
+        return;
+    }
+
+    if (!frun_jindex((const char *)g_frun_buf, n)) {
+        g_frun_busy = 0;
+        frun_status_set("Error: invalid index.json");
+        dirty_all();
+        return;
+    }
+
+    g_frun_busy = 0;
+    g_utoa((uint32_t)g_frun_count, code);
+    g_copy(g_frun_status, code, (int)sizeof(g_frun_status));
+    {
+        int l = g_strlen(g_frun_status);
+        g_copy(g_frun_status + l, " app(s) available",
+               (int)sizeof(g_frun_status) - l);
+    }
+    dirty_all();
+}
+
+static void frun_run(int idx) {
+    struct FrunApp *a;
+    char url[FRUN_APP_URL + FRUN_URL_MAX];
+    char path[96];
+    char code[12];
+    int status = 0;
+    int n;
+    int win;
+    int l;
+
+    if (g_frun_busy) return;
+    if (idx < 0 || idx >= g_frun_count) return;
+
+    a = &g_frun_apps[idx];
+
+    if (!frun_id_ok(a->id)) {
+        frun_status_set("Error: invalid app id");
+        dirty_all();
+        return;
+    }
+
+    frun_resolve(g_frun_url, a->url, url, (int)sizeof(url));
+
+    g_frun_busy = 1;
+    frun_status_id("Downloading ", a->id);
+    l = g_strlen(g_frun_status);
+    if (l < (int)sizeof(g_frun_status) - 4) {
+        g_copy(g_frun_status + l, "...", (int)sizeof(g_frun_status) - l);
+    }
+    frun_flush();
+
+    n = net_http_get(url, (char *)g_frun_buf, FRUN_BUF_SIZE - 1,
+                     &status, 0, 0);
+
+    if (n <= 0) {
+        g_frun_busy = 0;
+        frun_status_set(frun_http_error(n));
+        dirty_all();
+        return;
+    }
+
+    if (status != 200) {
+        g_utoa((uint32_t)status, code);
+        g_copy(g_frun_status, "HTTP ", (int)sizeof(g_frun_status));
+        g_copy(g_frun_status + 5, code,
+               (int)sizeof(g_frun_status) - 5);
+        g_frun_busy = 0;
+        dirty_all();
+        return;
+    }
+
+    if (n == FRUN_BUF_SIZE - 1) {
+        g_frun_busy = 0;
+        frun_status_set("Error: app exceeds 256 KB");
+        dirty_all();
+        return;
+    }
+
+    /* 清单声明了大小时做一次硬校验，避免半截文件被当成可执行程序。 */
+    if (a->size > 0 && a->size != n) {
+        g_frun_busy = 0;
+        frun_status_set("Error: size mismatch");
+        dirty_all();
+        return;
+    }
+
+    g_copy(path, "system\\apps\\", (int)sizeof(path));
+    {
+        int pl = g_strlen(path);
+        g_copy(path + pl, a->id, (int)sizeof(path) - pl);
+        pl = g_strlen(path);
+        g_copy(path + pl, ".slyz", (int)sizeof(path) - pl);
+    }
+
+    if (!frun_write_file(path, g_frun_buf, n)) {
+        (void)slyzfs_remove(path);
+        g_frun_busy = 0;
+        frun_status_set("Error: write failed (disk full?)");
+        dirty_all();
+        return;
+    }
+
+    if (!gui_slyz_is_program(path)) {
+        (void)slyzfs_remove(path);
+        g_frun_busy = 0;
+        frun_status_set("Error: downloaded file is not a Slyz program");
+        dirty_all();
+        return;
+    }
+
+    win = gui_app_open_path(path);
+    g_frun_busy = 0;
+
+    if (win < 0) {
+        frun_status_set("Error: Slyz runtime rejected the app");
+        dirty_all();
+        return;
+    }
+
+    frun_status_id("Running ", a->id);
+    win_open(win);
+    g_focus = win;
+    dirty_all();
+}
+
+/* ---------------- 界面 ---------------- */
+
+static ui_rect frun_url_rect(const ui_rect *c) {
+    ui_rect r;
+    r.x = c->x + 24;
+    r.y = c->y + 92;
+    r.w = c->w - 48 - 140;
+    r.h = 46;
+    return r;
+}
+
+static ui_rect frun_fetch_rect(const ui_rect *c) {
+    ui_rect r;
+    r.x = c->x + c->w - 24 - 128;
+    r.y = c->y + 92;
+    r.w = 128;
+    r.h = 46;
+    return r;
+}
+
+static ui_rect frun_list_rect(const ui_rect *c) {
+    ui_rect r;
+    r.x = c->x + 24;
+    r.y = c->y + 182;
+    r.w = c->w - 48;
+    r.h = c->h - 182 - 16;
+    return r;
+}
+
+#define FRUN_ROW_H 56
+
+static int frun_visible_rows(const ui_rect *c) {
+    ui_rect l = frun_list_rect(c);
+    int bottom = l.y + l.h;
+
+    if (gui_osk_visible()) {
+        ui_rect op = gui_osk_panel_rect();
+        if (op.y > l.y && op.y < bottom) bottom = op.y - 8;
+    }
+
+    if (bottom <= l.y) return 0;
+    return (bottom - l.y) / FRUN_ROW_H;
+}
+
+static ui_rect frun_row_rect(const ui_rect *c, int visible_index) {
+    ui_rect l = frun_list_rect(c);
+    ui_rect r;
+    r.x = l.x;
+    r.y = l.y + visible_index * FRUN_ROW_H;
+    r.w = l.w;
+    r.h = FRUN_ROW_H - 6;
+    return r;
+}
+
+static void frun_size_text(int size, char *out, int cap) {
+    char num[16];
+
+    if (size <= 0) {
+        g_copy(out, "-", cap);
+        return;
+    }
+    if (size < 1024) {
+        g_utoa((uint32_t)size, num);
+        g_copy(out, num, cap);
+        {
+            int l = g_strlen(out);
+            g_copy(out + l, " B", cap - l);
+        }
+        return;
+    }
+
+    /* 保留一位小数，避免 4354 字节显示成笼统的 4 KB。 */
+    {
+        int kb10 = (size * 10 + 512) / 1024;
+        char dec[4];
+
+        dec[0] = '.';
+        dec[1] = (char)('0' + (kb10 % 10));
+        dec[2] = '\0';
+
+        g_utoa((uint32_t)(kb10 / 10), num);
+        g_copy(out, num, cap);
+        {
+            int l = g_strlen(out);
+            g_copy(out + l, dec, cap - l);
+            l = g_strlen(out);
+            g_copy(out + l, " KB", cap - l);
+        }
+    }
+}
+
+static void frun_draw_url(const ui_rect *f) {
+    int maxc = f->w / 16 - 2;
+    const char *s = g_frun_url;
+    char tail[64];
+    int n = g_frun_url_len;
+
+    if (maxc < 4) maxc = 4;
+    if (maxc > (int)sizeof(tail) - 2) maxc = (int)sizeof(tail) - 2;
+
+    if (n > maxc) {
+        s = g_frun_url + (n - maxc);
+        tail[0] = '<';
+        g_copy(tail + 1, s, maxc + 1);
+        s = tail;
+    }
+
+    gui_text_n(f->x + 12, f->y + 7, s, maxc + 1, C_TEXT);
+
+    if (g_frun_edit) {
+        int len = g_strlen(s);
+        ui_text_transparent(f->x + 12 + len * 16, f->y + 7, "|", C_ACCENT);
+    }
+}
+
+static void gui_frun_render(const ui_theme *t, ui_rect c) {
+    ui_rect url;
+    ui_rect fetch;
+    ui_rect list;
+    int vis;
+    int hot_fetch;
+
+    (void)t;
+    frun_init();
+
+    vbe_fill_rect((uint16_t)c.x, (uint16_t)c.y, (uint16_t)c.w,
+                  (uint16_t)c.h, C_BG);
+
+    ui_text_transparent(c.x + 24, c.y + 18, "SlyzFRun", C_TEXT);
+    ui_text_transparent(c.x + 24, c.y + 56,
+                        "fetch and run Slyz apps from a vendor server", C_DIM);
+
+    url = frun_url_rect(&c);
+    fetch = frun_fetch_rect(&c);
+
+    ui_round_panel(url, 10, g_frun_edit ? C_ACCENT : C_BORDER, C_PANEL);
+    frun_draw_url(&url);
+
+    hot_fetch = g_point_in(&fetch, g_mx, g_my);
+    gui_button(fetch, "Fetch", hot_fetch, 1);
+
+    if (g_frun_busy) {
+        gui_text_center(g_frun_status, c.x + c.w / 2, c.y + 150, C_ACCENT);
+    } else {
+        uint32_t sc = (g_frun_status[0] == 'E') ? C_ERR : C_DIM;
+        ui_text_transparent(c.x + 24, c.y + 146, g_frun_status, sc);
+    }
+
+    list = frun_list_rect(&c);
+    vis = frun_visible_rows(&c);
+
+    if (g_frun_count == 0) {
+        if (!g_frun_busy) {
+            gui_text_center("No apps loaded. Press Fetch to read index.json.",
+                            c.x + c.w / 2, list.y + 40, C_DIM);
+        }
+        return;
+    }
+
+    if (g_frun_scroll > g_frun_count - 1) {
+        g_frun_scroll = g_frun_count - 1;
+    }
+    if (g_frun_scroll < 0) g_frun_scroll = 0;
+
+    for (int i = 0; i < vis; i++) {
+        int idx = g_frun_scroll + i;
+        ui_rect row;
+        char size_text[16];
+        char idx_text[8];
+        int hot;
+        uint32_t fg;
+
+        if (idx >= g_frun_count) break;
+
+        row = frun_row_rect(&c, i);
+        hot = g_point_in(&row, g_mx, g_my);
+        hunt_add(row);
+
+        if (idx == g_frun_sel) {
+            ui_round_fill(row, 10, C_SEL);
+            fg = 0xFFFFFF;
+        } else if (hot) {
+            ui_round_fill(row, 10, C_HOVER);
+            fg = C_TEXT;
+        } else {
+            ui_round_fill(row, 10, C_PANEL2);
+            fg = C_TEXT;
+        }
+
+        g_utoa((uint32_t)(idx + 1), idx_text);
+        gui_text_n(row.x + 14, row.y + 6, idx_text, 3, C_DIM);
+
+        if (g_frun_apps[idx].name[0]) {
+            gui_text_n(row.x + 52, row.y + 6, g_frun_apps[idx].name,
+                       (row.w - 300) / 16, fg);
+        } else {
+            gui_text_n(row.x + 52, row.y + 6, g_frun_apps[idx].id,
+                       (row.w - 300) / 16, fg);
+        }
+
+        if (g_frun_apps[idx].version[0]) {
+            char ver[24];
+            g_copy(ver, "v", (int)sizeof(ver));
+            g_copy(ver + 1, g_frun_apps[idx].version, (int)sizeof(ver) - 1);
+            ui_text_transparent(row.x + row.w - 232, row.y + 6, ver, C_DIM);
+        }
+
+        frun_size_text(g_frun_apps[idx].size, size_text,
+                       (int)sizeof(size_text));
+        ui_text_transparent(row.x + row.w - 120, row.y + 6, size_text, C_DIM);
+    }
+}
+
+static void gui_frun_click(ui_rect c, int x, int y) {
+    ui_rect url;
+    ui_rect fetch;
+    int vis;
+
+    frun_init();
+
+    url = frun_url_rect(&c);
+    fetch = frun_fetch_rect(&c);
+
+    if (g_point_in(&url, x, y)) {
+        g_frun_edit = 1;
+        dirty_window(WIN_FRUN);
+        return;
+    }
+
+    if (g_point_in(&fetch, x, y)) {
+        frun_fetch();
+        return;
+    }
+
+    vis = frun_visible_rows(&c);
+    for (int i = 0; i < vis; i++) {
+        int idx = g_frun_scroll + i;
+        ui_rect row = frun_row_rect(&c, i);
+
+        if (idx >= g_frun_count) break;
+        if (!g_point_in(&row, x, y)) continue;
+
+        g_frun_sel = idx;
+        frun_run(idx);
+        return;
+    }
+
+    g_frun_edit = 0;
+    dirty_window(WIN_FRUN);
+}
+
+static void gui_frun_key(char key) {
+    frun_init();
+
+    if (key == 27) {
+        g_frun_edit = 0;
+        dirty_window(WIN_FRUN);
+        return;
+    }
+
+    if (g_frun_edit) {
+        if (key == '\r' || key == '\n') {
+            frun_fetch();
+            return;
+        }
+        if (key == '\b' || key == 127) {
+            if (g_frun_url_len > 0) {
+                g_frun_url_len--;
+                g_frun_url[g_frun_url_len] = '\0';
+                dirty_window(WIN_FRUN);
+            }
+            return;
+        }
+        if ((unsigned char)key >= 32 && (unsigned char)key < 127) {
+            if (g_frun_url_len < (int)sizeof(g_frun_url) - 1) {
+                g_frun_url[g_frun_url_len++] = key;
+                g_frun_url[g_frun_url_len] = '\0';
+                dirty_window(WIN_FRUN);
+            }
+        }
+        return;
+    }
+
+    if (key == (char)0xF6 && g_frun_count > 0) {          /* Up */
+        if (g_frun_sel > 0) g_frun_sel--;
+        else if (g_frun_sel < 0) g_frun_sel = 0;
+    } else if (key == (char)0xF7 && g_frun_count > 0) {   /* Down */
+        if (g_frun_sel < g_frun_count - 1) g_frun_sel++;
+        else if (g_frun_sel < 0) g_frun_sel = 0;
+    } else if (key == '\r' || key == '\n') {
+        if (g_frun_sel >= 0) frun_run(g_frun_sel);
+        return;
+    } else if (key == 'r' || key == 'R') {
+        frun_fetch();
+        return;
+    } else {
+        return;
+    }
+
+    {
+        ui_rect c = win_content_rect(&g_wins[WIN_FRUN].r);
+        int vis = frun_visible_rows(&c);
+
+        if (g_frun_sel < g_frun_scroll) g_frun_scroll = g_frun_sel;
+        if (vis > 0 && g_frun_sel >= g_frun_scroll + vis) {
+            g_frun_scroll = g_frun_sel - vis + 1;
+        }
+        if (g_frun_scroll < 0) g_frun_scroll = 0;
+    }
+
+    dirty_window(WIN_FRUN);
 }
 
 /* 扩展名比较（大小写不敏感） */
@@ -6871,6 +7831,12 @@ static void gui_desktop_key(char key) {
     /* 电源菜单打开时它是模态的：按键全部交给它 */
     if (gui_kpower_menu_key(key)) return;
 
+    /* Alt+Tab：在已打开的全屏窗口之间切换（Mini 没有任务栏）。 */
+    if (key == (char)0xFC) {
+        gui_alt_tab();
+        return;
+    }
+
     /* Alt+F4：有焦点窗口就关闭，桌面则打开内核电源菜单 */
     if (key == (char)0xFD) {
         if (g_focus >= 0 && g_focus < GUI_WIN_MAX && g_wins[g_focus].open) {
@@ -7038,6 +8004,8 @@ static void gui_desktop_key(char key) {
         gui_calc_key(key);
     } else if (g_focus == WIN_MEDIA) {
         gui_app_key(WIN_MEDIA, (int)(unsigned char)key);
+    } else if (g_focus == WIN_FRUN) {
+        gui_frun_key(key);
     } else if (g_focus == WIN_EXTERNAL) {
         if (g_ext_host && g_ext_host->key) {
             g_ext_host->key((int)(unsigned char)key);
@@ -7092,6 +8060,10 @@ static void gui_desktop_click(int x, int y) {
 
     if (gui_kpower_menu_click(x, y)) return;
 
+    /* 屏幕键盘在窗口之上（Mini）：先吃掉点击，避免点键位时
+     * 同时触发底层应用内容区的动作。 */
+    if (gui_osk_click(x, y)) return;
+
     if (gui_in_taskbar(x, y)) {
         gui_taskbar_click(x, y);
         return;
@@ -7145,6 +8117,8 @@ void gui_app_content_render(int id, const ui_theme *t, ui_rect c) {
             vbe_fill_rect((uint16_t)c.x, (uint16_t)c.y, (uint16_t)c.w,
                           (uint16_t)c.h, C_BG);
         }
+    } else if (id == WIN_FRUN) {
+        gui_frun_render(t, c);
     } else if (id == WIN_EXTERNAL) {
         /* 原生预装应用：只画内容区，标题栏/边框/层级由窗口系统负责。
          * 内容区尺寸变化时先通知应用重新布局，再让它绘制。 */
@@ -7198,6 +8172,8 @@ void gui_app_content_click(int id, ui_rect c, int x, int y) {
         if (gui_app_active(WIN_MEDIA)) {
             gui_app_click(WIN_MEDIA, x - c.x, y - c.y, 1);
         }
+    } else if (id == WIN_FRUN) {
+        gui_frun_click(c, x, y);
     } else if (id == WIN_EXTERNAL) {
         if (g_ext_host && g_ext_host->mouse) {
             g_ext_host->mouse(x - c.x, y - c.y, 1);
@@ -7226,6 +8202,13 @@ static int gui_desktop_run(void) {
     gui_desktop_reset();
 
     dirty_reset();
+
+#ifdef SAYLTER_MINI
+    /* 嵌入式默认窗口：SlyzFRun 全屏。
+     * 必须放在 gui_desktop_reset() 之后，否则窗口状态会被清空。 */
+    win_open(WIN_FRUN);
+    dirty_all();
+#endif
 
     gui_mouse_update();
     gui_present_all();
@@ -7740,12 +8723,19 @@ void gui_main(void) {
     perf_boot_stage("splash3");
 
     for (;;) {
+#ifdef SAYLTER_MINI
+        /* 嵌入式：免登录，直接以 root 进入全屏桌面。 */
+        int uid = auth_login_as("root", "");
+        if (uid < 0) uid = 0;
+        (void)uid;
+#else
         int uid = gui_login_screen();
         if (uid < 0) {
             slyzfs_set_quiet(0);
             gui_kb_end();
             return;
         }
+#endif
         perf_boot_stage("login_done");
 
         int action = gui_desktop_run();

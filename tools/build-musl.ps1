@@ -166,10 +166,17 @@ function Invoke-MuslMake {
     if (-not (Test-Path $make)) { throw "找不到 MSYS2 make：$make" }
     $log = Join-Path $buildDir 'musl-make.log'
     Push-Location $muslDir
+    $savedEA = $ErrorActionPreference
     try {
-        # -k：ar 因命令行过长失败后继续完成其余目标，对象文件才是这里要的
+        # -k：ar 因命令行过长失败后继续完成其余目标，对象文件才是这里要的。
+        # make 的编译 warning 走 stderr，PowerShell 5.1 会把它包装成
+        # NativeCommandError；在 Stop 策略下第一次全量编译会被 warning
+        # 直接中断。这里只关心退出码与日志，临时放宽错误策略。
+        $ErrorActionPreference = 'Continue'
         & $make -k -j8 *> $log
+        $ErrorActionPreference = $savedEA
     } finally {
+        $ErrorActionPreference = $savedEA
         Pop-Location
     }
 

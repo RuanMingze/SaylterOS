@@ -458,6 +458,12 @@ void system_cfg_init(void) {
             def_gui = cfg_bootmode_flag_gui();
         }
 
+#ifdef SAYLTER_MINI
+        /* Mini 是嵌入式全屏会话：没有可用的桌面入口去执行
+         * `bootmode gui`，因此首次启动默认直接进入图形界面。 */
+        def_gui = 1;
+#endif
+
         g_boot_gui = def_gui;
         g_timezone = def_tz;
         g_lang = def_lang;

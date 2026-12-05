@@ -86,11 +86,20 @@ int gui_taskbar_bar_y(void) {
 }
 
 int gui_work_left(void) {
+#ifdef SAYLTER_MINI
+    /* Mini 没有任务栏：工作区就是整块屏幕，窗口全屏铺满。 */
+    return 0;
+#else
     return (g_tb_pos == GUI_TB_LEFT) ? GUI_TASKBAR_W : 0;
+#endif
 }
 
 int gui_work_top(void) {
+#ifdef SAYLTER_MINI
+    return 0;
+#else
     return (g_tb_pos == GUI_TB_TOP) ? GUI_TASKBAR_H : 0;
+#endif
 }
 
 int gui_work_right(void) {
@@ -98,13 +107,23 @@ int gui_work_right(void) {
 }
 
 int gui_work_bottom(void) {
+#ifdef SAYLTER_MINI
+    return gH;
+#else
     return (g_tb_pos == GUI_TB_BOTTOM) ? (gH - GUI_TASKBAR_H) : gH;
+#endif
 }
 
 int gui_in_taskbar(int x, int y) {
+#ifdef SAYLTER_MINI
+    (void)x;
+    (void)y;
+    return 0;
+#else
     if (g_tb_pos == GUI_TB_LEFT) return x < GUI_TASKBAR_W;
     if (g_tb_pos == GUI_TB_TOP) return y < GUI_TASKBAR_H;
     return y >= gH - GUI_TASKBAR_H;
+#endif
 }
 
 static int tb_horizontal(void) {
@@ -798,6 +817,10 @@ static void gui_taskbar_render_h(void) {
 }
 
 void gui_taskbar_render(void) {
+#ifdef SAYLTER_MINI
+    /* Mini 不绘制任务栏：全屏窗口就是唯一界面。 */
+    return;
+#endif
     if (tb_horizontal()) {
         gui_taskbar_render_h();
         return;
@@ -1232,6 +1255,11 @@ static void gui_taskbar_click_h(int x, int y) {
 }
 
 void gui_taskbar_click(int x, int y) {
+#ifdef SAYLTER_MINI
+    (void)x;
+    (void)y;
+    return;
+#endif
     if (tb_horizontal()) {
         gui_taskbar_click_h(x, y);
         return;
@@ -1575,6 +1603,9 @@ ui_rect tb_overflow_rect(void) {
 }
 
 void gui_tb_overflow_render(void) {
+#ifdef SAYLTER_MINI
+    return;
+#endif
     ui_rect p = tb_overflow_rect();
     ui_shadow(p, 14, 8);
     ui_round_panel(p, 14, C_BORDER, C_MENU_BG);
@@ -1616,6 +1647,11 @@ void gui_tb_overflow_render(void) {
 }
 
 void gui_tb_overflow_click(int x, int y) {
+#ifdef SAYLTER_MINI
+    (void)x;
+    (void)y;
+    return;
+#endif
     ui_rect p = tb_overflow_rect();
     if (!g_point_in(&p, x, y)) {
         g_tb_overflow = 0;
@@ -1667,6 +1703,9 @@ ui_rect tb_menu_rect(void) {
 }
 
 void gui_tb_menu_render(void) {
+#ifdef SAYLTER_MINI
+    return;
+#endif
     ui_rect p = tb_menu_rect();
     ui_shadow(p, 14, 8);
     ui_round_panel(p, 14, C_BORDER, C_MENU_BG);
@@ -1691,6 +1730,11 @@ void gui_tb_menu_render(void) {
 }
 
 int gui_tb_menu_click(int x, int y) {
+#ifdef SAYLTER_MINI
+    (void)x;
+    (void)y;
+    return 0;
+#endif
     if (!g_tb_menu) return 0;
 
     ui_rect p = tb_menu_rect();
@@ -1734,6 +1778,11 @@ void gui_tb_menu_close(void) {
 }
 
 void gui_taskbar_rclick(int x, int y) {
+#ifdef SAYLTER_MINI
+    (void)x;
+    (void)y;
+    return;
+#endif
     if (tb_horizontal()) return;   /* 横向任务栏暂不提供右键菜单 */
     if (x >= GUI_TASKBAR_W) return;
     if (g_time_menu || g_tb_overflow) {
@@ -1776,6 +1825,11 @@ void gui_taskbar_rclick(int x, int y) {
  * 固定图标拖动排序
  * ============================================================ */
 void gui_taskbar_drag_begin(int x, int y) {
+#ifdef SAYLTER_MINI
+    (void)x;
+    (void)y;
+    return;
+#endif
     int shown = g_pin_count < tb_pin_slots() ? g_pin_count : tb_pin_slots();
     for (int s = 0; s < shown; s++) {
         ui_rect r = tb_pin_rect(s);
@@ -1790,6 +1844,11 @@ void gui_taskbar_drag_begin(int x, int y) {
 }
 
 void gui_taskbar_drag_update(int x, int y) {
+#ifdef SAYLTER_MINI
+    (void)x;
+    (void)y;
+    return;
+#endif
     if (g_drag_slot < 0) return;
 
     int target;
@@ -1831,6 +1890,9 @@ void gui_taskbar_drag_update(int x, int y) {
 }
 
 void gui_taskbar_drag_end(void) {
+#ifdef SAYLTER_MINI
+    return;
+#endif
     if (g_drag_slot >= 0 && !g_drag_active) {
         if (g_drag_slot < g_pin_count) launch_app(g_pin[g_drag_slot]);
     }

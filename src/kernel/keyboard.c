@@ -481,6 +481,11 @@ char kb_read_char(void) {
         return (char)0xFD;
     }
 
+    /* Alt+Tab：GUI 专用键码 0xFC（Mini 没有任务栏，用它切换全屏窗口） */
+    if (alt_pressed && code == 0x0F) {
+        return (char)0xFC;
+    }
+
     /* Ctrl+Space 是输入法的标准切换键；空格不是字母，无法走下面的
      * Ctrl+字母映射，这里单独给出一个专用键码 0xFE。 */
     if (ctrl_pressed && code == 0x39) {
@@ -603,6 +608,11 @@ char scancode_to_char(uint8_t sc) {
     /* Alt+F4：GUI 专用键码 0xFD（有焦点窗口则关闭，桌面则弹电源菜单） */
     if (alt_pressed && code == 0x3E) {
         return (char)0xFD;
+    }
+
+    /* Alt+Tab：GUI 专用键码 0xFC（Mini 没有任务栏，用它切换全屏窗口） */
+    if (alt_pressed && code == 0x0F) {
+        return (char)0xFC;
     }
 
     /* Ctrl+Space 是输入法的标准切换键；空格不是字母，无法走下面的

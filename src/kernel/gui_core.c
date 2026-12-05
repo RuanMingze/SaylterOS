@@ -118,7 +118,12 @@ static int       g_fade_w = 0;
 static int       g_fade_h = 0;
 
 int gui_anim_enabled(void) {
+#ifdef SAYLTER_MINI
+    /* 全屏窗口做淡入需要整屏中间缓冲；嵌入式版本直接关闭动画。 */
+    return 0;
+#else
     return system_cfg_anim() != 0;
+#endif
 }
 
 void gui_anim_touch(void) {
@@ -517,6 +522,18 @@ int gui_keyboard_owned(void) {
 static char g_kbd_ring[32];
 static int  g_kbd_head;
 static int  g_kbd_tail;
+
+/* 屏幕键盘（OSK）等界面输入源注入字符。
+ * 与 8042 扫描码共用同一个字符环形缓冲：主循环 gui_kb_read() 取到的
+ * 字符和物理键盘完全等价，不需要给每个应用再加一条输入通道。 */
+void gui_key_inject(char c) {
+    int next = (g_kbd_head + 1) & 31;
+
+    if (next == g_kbd_tail) return;   /* 缓冲满：丢弃新键，保持旧顺序 */
+
+    g_kbd_ring[g_kbd_head] = c;
+    g_kbd_head = next;
+}
 
 char gui_keyboard_poll(void) {
     if (!g_kb_owned) return 0;
@@ -1122,6 +1139,7 @@ static int wall_cache_ensure(const char *path, int handle) {
 }
 
 void gui_background(void) {
+#ifndef SAYLTER_MINI
     /* 配置了壁纸就直接拉伸铺满屏幕；绘制遵守当前裁剪矩形，
      * 因此局部重绘只解码一次缓存并只写脏矩形覆盖的像素。 */
     const char *wallpaper = system_cfg_wallpaper();
@@ -1139,6 +1157,7 @@ void gui_background(void) {
             return;
         }
     }
+#endif
 
     int grad_h = gH / 3;
 

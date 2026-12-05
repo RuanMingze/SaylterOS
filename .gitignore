@@ -42,9 +42,10 @@ Thumbs.db
 desktop.ini
 .DS_Store
 
-# ---- 本地临时脚本（需要入库时用 git add -f 强制添加） ----
+# ---- 本地临时脚本和交接文档（需要入库时用 git add -f 强制添加） ----
 /local-*.ps1
 /local-*.slyz
+HANDOFF*
 
 # ---- 官网（独立部署，不入库） ----
 /website/

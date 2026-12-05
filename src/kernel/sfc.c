@@ -47,8 +47,13 @@ extern void slyzfs_close(void *fh);
  * 常量
  * ============================================================ */
 
+#ifdef SAYLTER_MINI
+#define SFC_DEFAULT_URL \
+    "https://saylter-storage.ruanftrix.cn/saylter-mini.img"
+#else
 #define SFC_DEFAULT_URL \
     "https://saylter-storage.ruanftrix.cn/saylter-ide.img"
+#endif
 
 #define SFC_BOOT_SECTORS       8192u
 #define SFC_BOOT_CHUNK_SECTORS 256u          /* 128KB */

@@ -72,7 +72,7 @@ int  gui_work_bottom(void);
 int  gui_in_taskbar(int x, int y);
 int  gui_taskbar_bar_y(void);
 
-#define GUI_WIN_MAX   10
+#define GUI_WIN_MAX   11
 #define GUI_APP_COUNT 8
 #define GUI_FM_MAX    128
 #define GUI_ED_MAX    65536
@@ -97,7 +97,10 @@ enum {
     WIN_CALC = 7,
     WIN_MEDIA = 8,
     /* 原生预装应用窗口：由 GuiExternalHost 驱动（如 VizCormin）。 */
-    WIN_EXTERNAL = 9
+    WIN_EXTERNAL = 9,
+    /* SlyzFRun：从厂商服务器拉取应用清单并下载运行 .slyz。
+     * Mini 的默认窗口，Home 里同样可用。 */
+    WIN_FRUN = 10
 };
 
 enum {
@@ -349,6 +352,9 @@ void gui_mouse_update(void);
 void gui_kb_begin(void);
 void gui_kb_end(void);
 char gui_kb_read(void);
+/* 屏幕键盘/自动化输入注入：把最终字符放进 GUI 键盘环形缓冲，
+ * 与物理键盘走完全相同的分发路径（终端、编辑器、URL 输入框一致）。 */
+void gui_key_inject(char c);
 
 void gui_text_center(const char *s, int cx, int y, uint32_t color);
 void gui_text_n(int x, int y, const char *s, int max_chars, uint32_t color);
@@ -407,6 +413,8 @@ void gui_tz_text(char *out, int cap);
 ui_rect win_default_rect(int id);
 void win_open(int id);
 void win_focus(int id);
+/* Mini 没有任务栏：Alt+Tab 在已打开的全屏窗口之间循环切换。 */
+void gui_alt_tab(void);
 void win_close(int id);
 void win_minimize(int id);
 void win_restore_from_min(int id);
