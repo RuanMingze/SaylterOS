@@ -7266,9 +7266,10 @@ static int gui_desktop_run(void) {
         uint32_t audio_us = net_now_us() - audio_t0;
         if (audio_us > stat_audio_max) stat_audio_max = audio_us;
 
-        /* 协作式调度：给音频驱动任务一个执行时间片。
+        /* 协作式调度：给音频驱动任务与 Ring3 常驻服务一个时间片。
          * 单独计时，用于定位偶发的帧内长停顿究竟来自任务切换。 */
         uint32_t yield_t0 = net_now_us();
+        process_service_poll();
         task_yield();
         uint32_t yield_us = net_now_us() - yield_t0;
         if (yield_us > stat_yield_max) stat_yield_max = yield_us;

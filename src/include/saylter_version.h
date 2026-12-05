@@ -14,7 +14,7 @@
 #ifndef SAYLTER_VERSION_H
 #define SAYLTER_VERSION_H
 
-#define SAYLTER_VERSION        "0.3-RC"
+#define SAYLTER_VERSION        "0.3-RC-pro"
 #define SAYLTER_VERSION_ARCH   "x86_64"
 #define SAYLTER_VERSION_STAGE  "RC"
 

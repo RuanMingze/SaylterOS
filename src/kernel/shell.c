@@ -812,6 +812,9 @@ static const char *help_text[] = {
     "  curl [-iIvs] [-A ua] [-m sec] <url>   HTTP/1.1 GET with a custom User-Agent",
     "  ping <host> [count]             ICMP echo test (default 4 packets)",
     "  nslookup <host>                 Resolve an A record through DNS",
+    "  webdav [status|start|stop]      Ring3 WebDAV service",
+    "  remote [status|enable|disable|start|stop|restart|kickall|key|rotate-key]",
+    "                                  Ring3 remote control (TLS 1.3 PSK, off by default)",
     0
 };
 
@@ -1097,7 +1100,8 @@ static void readline(char *buf, int maxlen, uint16_t prompt_x) {
                     redraw_line(buf, len, pos, prompt_x);
                 }
             }
-            /* 空闲时让出 CPU：后台脚本任务在这里获得执行机会 */
+            /* 空闲时让出 CPU：后台脚本任务与 Ring3 服务在这里获得执行机会 */
+            process_service_poll();
             task_yield();
             delay(50000);
             continue;
@@ -1377,7 +1381,7 @@ static const char *builtin_cmds[] = {
     "reboot","poweroff","shutdown","halt","acpi","powercfg","bootmode","mouse","ps","smp","cpu",
     "useradd","passwd","su","logout","chmod","chown",
     "proc","procselftest","usertest","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","serial","runexe","sfc",
-    "ip","ifconfig","curl","ping","nslookup", 0
+    "ip","ifconfig","curl","ping","nslookup","webdav","remote", 0
 };
 
 /* 找最接近的内置命令，仅返回编辑距离 <= 2 的 */
@@ -4494,6 +4498,402 @@ static void cmd_bootmode(const char *args) {
     printk("usage: bootmode [gui|tty|status]\n");
 }
 
+static void cmd_webdav(const char *args) {
+    char work[32];
+    const char *p = args;
+    int n = 0;
+    while (p && (*p == ' ' || *p == '\t')) p++;
+    while (p && *p && *p != ' ' && *p != '\t' && n < (int)sizeof(work) - 1) {
+        work[n++] = *p++;
+    }
+    work[n] = '\0';
+
+    if (work[0] == '\0' || cmd_strcmp(work, "status") == 0) {
+        printk("webdav: %s%s\n",
+               process_service_running() ? "running in ring3" : "stopped",
+               process_service_running() ? "" : "");
+        printk("  pid    : %d\n", process_service_pid());
+        printk("  program: %s\n", process_service_program());
+        printk("  share  : srv\\webdav\n");
+        printk("  config : etc\\webdav.cfg\n");
+        printk("  warn   : Basic Auth over plain HTTP; use only on a trusted LAN\n");
+        return;
+    }
+
+    if (cmd_strcmp(work, "start") == 0) {
+        if (process_service_running()) {
+            printk("webdav: already running (pid %d)\n", process_service_pid());
+            return;
+        }
+        if (process_service_start_embedded("webdavd", "srv\\webdav") >= 0) {
+            printk("webdav: starting ring3 service\n");
+        } else {
+            printk("webdav: start failed\n");
+        }
+        return;
+    }
+
+    if (cmd_strcmp(work, "stop") == 0) {
+        process_service_stop();
+        printk("webdav: stopped\n");
+        return;
+    }
+
+    if (cmd_strcmp(work, "restart") == 0) {
+        process_service_stop();
+        if (process_service_start_embedded("webdavd", "srv\\webdav") >= 0) {
+            printk("webdav: restarted\n");
+        } else {
+            printk("webdav: restart failed\n");
+        }
+        return;
+    }
+
+    printk("usage: webdav [status|start|stop|restart]\n");
+}
+
+/* ============================================================
+ * 远程控制（Pro）
+ * ------------------------------------------------------------
+ * 默认关闭。配对密钥保存在 etc\remote.key（64 个十六进制字符），
+ * 被控端 rcd 在 Ring3 用 TLS 1.3 PSK 监听；shell 只负责：
+ *   - 生成/轮换密钥
+ *   - 写 etc\remote.cfg 的 enabled/port
+ *   - 启停 Ring3 服务、kickall
+ * ============================================================ */
+
+static int rbuf_add(char *buf, int cap, int pos, const char *s) {
+    while (s && *s && pos < cap - 1) buf[pos++] = *s++;
+    buf[pos] = '\0';
+    return pos;
+}
+
+static int rbuf_add_u32(char *buf, int cap, int pos, uint32_t v) {
+    char tmp[12];
+    int n = 0;
+    if (v == 0) tmp[n++] = '0';
+    while (v > 0) {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    while (n > 0 && pos < cap - 1) buf[pos++] = tmp[--n];
+    buf[pos] = '\0';
+    return pos;
+}
+
+static int remote_cfg_read(uint32_t *enabled, uint32_t *port) {
+    *enabled = 0;
+    *port = RRP_DEFAULT_PORT;
+    void *fh = slyzfs_open("etc\\remote.cfg", "r");
+    if (!fh) return 0;
+    char buf[512];
+    int n = slyzfs_read(fh, (uint8_t *)buf, (int)sizeof(buf) - 1);
+    slyzfs_close(fh);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+
+    char line[128];
+    int li = 0;
+    for (int i = 0; ; i++) {
+        char c = buf[i];
+        if (c == '\r') continue;
+        if (c != '\n' && c != '\0') {
+            if (li < (int)sizeof(line) - 1) line[li++] = c;
+            continue;
+        }
+        line[li] = '\0';
+        li = 0;
+
+        int s = 0;
+        while (line[s] == ' ' || line[s] == '\t') s++;
+        if (line[s] == '#' || line[s] == '\0') {
+            if (c == '\0') break;
+            continue;
+        }
+        char *eq = line + s;
+        while (*eq && *eq != '=') eq++;
+        if (*eq == '=') {
+            *eq = '\0';
+            char *key = line + s;
+            char *val = eq + 1;
+            while (*val == ' ' || *val == '\t') val++;
+            int vl = 0;
+            while (val[vl]) vl++;
+            while (vl > 0 && (val[vl - 1] == ' ' || val[vl - 1] == '\t')) val[--vl] = '\0';
+
+            if (cmd_strcmp(key, "enabled") == 0) {
+                *enabled = (cmd_strcmp(val, "1") == 0 ||
+                            cmd_strcmp(val, "true") == 0) ? 1u : 0u;
+            } else if (cmd_strcmp(key, "port") == 0) {
+                uint32_t v = 0;
+                int ok = 1;
+                for (const char *p = val; *p; p++) {
+                    if (*p < '0' || *p > '9') { ok = 0; break; }
+                    v = v * 10u + (uint32_t)(*p - '0');
+                    if (v > 65535u) { ok = 0; break; }
+                }
+                if (ok && v >= RRP_MIN_PORT && v <= RRP_MAX_PORT) *port = v;
+            }
+        }
+        if (c == '\0') break;
+    }
+    return 1;
+}
+
+static int remote_cfg_write(uint32_t enabled, uint32_t port) {
+    char buf[256];
+    int pos = 0;
+    pos = rbuf_add(buf, (int)sizeof(buf), pos,
+                   "# SaylterOS remote control\n"
+                   "# enabled: 1 = 允许远程控制，0 = 关闭（默认）\n"
+                   "# port: TLS 1.3 PSK 监听端口（1024..65535）\n"
+                   "enabled=");
+    pos = rbuf_add_u32(buf, (int)sizeof(buf), pos, enabled ? 1u : 0u);
+    pos = rbuf_add(buf, (int)sizeof(buf), pos, "\nport=");
+    pos = rbuf_add_u32(buf, (int)sizeof(buf), pos, port);
+    pos = rbuf_add(buf, (int)sizeof(buf), pos,
+                   "\nallow_input=1\nmax_fps=30\n");
+
+    void *fh = slyzfs_open("etc\\remote.cfg", "w");
+    if (!fh) return 0;
+    int n = slyzfs_write(fh, (const uint8_t *)buf, pos);
+    slyzfs_close(fh);
+    return n == pos;
+}
+
+static int remote_key_exists(void) {
+    struct SlyzDirEntry ent;
+    return slyzfs_stat("etc\\remote.key", &ent) ? 1 : 0;
+}
+
+static int remote_key_read(uint8_t out[RRP_PSK_BYTES]) {
+    void *fh = slyzfs_open("etc\\remote.key", "r");
+    if (!fh) return 0;
+    char buf[256];
+    int n = slyzfs_read(fh, (uint8_t *)buf, (int)sizeof(buf) - 1);
+    slyzfs_close(fh);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+
+    char hex[RRP_PSK_HEX_CHARS];
+    int hn = 0;
+    for (int i = 0; i < n && hn < (int)RRP_PSK_HEX_CHARS; i++) {
+        char c = buf[i];
+        if (c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
+        hex[hn++] = c;
+    }
+    if (hn != (int)RRP_PSK_HEX_CHARS) return 0;
+
+    for (int i = 0; i < (int)RRP_PSK_BYTES; i++) {
+        int hi = -1, lo = -1;
+        char a = hex[i * 2], b = hex[i * 2 + 1];
+        if (a >= '0' && a <= '9') hi = a - '0';
+        else if (a >= 'a' && a <= 'f') hi = a - 'a' + 10;
+        else if (a >= 'A' && a <= 'F') hi = a - 'A' + 10;
+        if (b >= '0' && b <= '9') lo = b - '0';
+        else if (b >= 'a' && b <= 'f') lo = b - 'a' + 10;
+        else if (b >= 'A' && b <= 'F') lo = b - 'A' + 10;
+        if (hi < 0 || lo < 0) return 0;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 1;
+}
+
+static int remote_key_format(char out[RRP_PSK_HEX_CHARS + 1]) {
+    uint8_t key[RRP_PSK_BYTES];
+    if (!remote_key_read(key)) return 0;
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < (int)RRP_PSK_BYTES; i++) {
+        out[i * 2] = hex[(key[i] >> 4) & 0xF];
+        out[i * 2 + 1] = hex[key[i] & 0xF];
+    }
+    out[RRP_PSK_HEX_CHARS] = '\0';
+    for (int i = 0; i < (int)RRP_PSK_BYTES; i++) key[i] = 0;
+    return 1;
+}
+
+static int remote_key_generate(void) {
+    uint8_t key[RRP_PSK_BYTES];
+    crypto_random(key, (uint32_t)sizeof(key));
+
+    static const char hex[] = "0123456789abcdef";
+    char buf[RRP_PSK_HEX_CHARS + 2];
+    for (int i = 0; i < (int)RRP_PSK_BYTES; i++) {
+        buf[i * 2] = hex[(key[i] >> 4) & 0xF];
+        buf[i * 2 + 1] = hex[key[i] & 0xF];
+    }
+    buf[RRP_PSK_HEX_CHARS] = '\n';
+    buf[RRP_PSK_HEX_CHARS + 1] = '\0';
+    for (int i = 0; i < (int)RRP_PSK_BYTES; i++) key[i] = 0;
+
+    void *fh = slyzfs_open("etc\\remote.key", "w");
+    if (!fh) return 0;
+    int n = slyzfs_write(fh, (const uint8_t *)buf, RRP_PSK_HEX_CHARS + 1);
+    slyzfs_close(fh);
+    if (n != (int)RRP_PSK_HEX_CHARS + 1) return 0;
+    /* 密钥只允许 root 读取：0600。 */
+    slyzfs_chmod("etc\\remote.key", 0600);
+    return 1;
+}
+
+static void remote_print_key(void) {
+    char hex[RRP_PSK_HEX_CHARS + 1];
+    if (!remote_key_format(hex)) {
+        printk("remote: pairing key not available (run `remote rotate-key`)\n");
+        return;
+    }
+    printk("remote: pairing key (paste into the Windows client):\n");
+    printk("  %s\n", hex);
+}
+
+static void cmd_remote(const char *args) {
+    /* 配对密钥等同于被控端控制权，远程开关只允许 root 操作。 */
+    const struct AuthUser *me = auth_current();
+    if (!me || me->uid != 0) {
+        printk("remote: permission denied (root only)\n");
+        return;
+    }
+
+    char work[24];
+    const char *p = args;
+    int n = 0;
+    while (p && (*p == ' ' || *p == '\t')) p++;
+    while (p && *p && *p != ' ' && *p != '\t' && n < (int)sizeof(work) - 1) {
+        work[n++] = *p++;
+    }
+    work[n] = '\0';
+
+    uint32_t enabled = 0, port = RRP_DEFAULT_PORT;
+    remote_cfg_read(&enabled, &port);
+
+    if (work[0] == '\0' || cmd_strcmp(work, "status") == 0) {
+        printk("remote: %s\n",
+               process_remote_running() ? "running in ring3" : "stopped");
+        printk("  pid    : %d\n", process_remote_pid());
+        printk("  enabled: %u\n", enabled);
+        printk("  port   : %u\n", port);
+        printk("  config : etc\\remote.cfg\n");
+        printk("  key    : etc\\remote.key\n");
+        printk("  note   : TLS 1.3 PSK, single session, input injection per allow_input\n");
+        return;
+    }
+
+    if (cmd_strcmp(work, "enable") == 0) {
+        if (!remote_key_exists() && !remote_key_generate()) {
+            printk("remote: cannot create etc\\remote.key\n");
+            return;
+        }
+        if (!remote_cfg_write(1, port)) {
+            printk("remote: cannot write etc\\remote.cfg\n");
+            return;
+        }
+        if (!process_remote_running()) {
+            if (process_remote_start_embedded((uint16_t)port) < 0) {
+                printk("remote: service start failed\n");
+                return;
+            }
+        }
+        printk("remote: enabled on port %u\n", port);
+        remote_print_key();
+        return;
+    }
+
+    if (cmd_strcmp(work, "disable") == 0) {
+        remote_cfg_write(0, port);
+        process_remote_stop();
+        printk("remote: disabled\n");
+        return;
+    }
+
+    if (cmd_strcmp(work, "start") == 0) {
+        if (!remote_key_exists()) {
+            printk("remote: no pairing key; run `remote enable` first\n");
+            return;
+        }
+        if (process_remote_running()) {
+            printk("remote: already running (pid %d)\n", process_remote_pid());
+            return;
+        }
+        if (process_remote_start_embedded((uint16_t)port) >= 0) {
+            printk("remote: started on port %u\n", port);
+        } else {
+            printk("remote: start failed\n");
+        }
+        return;
+    }
+
+    if (cmd_strcmp(work, "stop") == 0) {
+        process_remote_stop();
+        printk("remote: stopped\n");
+        return;
+    }
+
+    if (cmd_strcmp(work, "restart") == 0) {
+        process_remote_stop();
+        if (process_remote_start_embedded((uint16_t)port) >= 0) {
+            printk("remote: restarted on port %u\n", port);
+        } else {
+            printk("remote: restart failed\n");
+        }
+        return;
+    }
+
+    if (cmd_strcmp(work, "kickall") == 0) {
+        uint32_t seq = process_remote_kickall();
+        printk("remote: kickall requested (seq %u)\n", seq);
+        return;
+    }
+
+    if (cmd_strcmp(work, "key") == 0) {
+        remote_print_key();
+        return;
+    }
+
+    if (cmd_strcmp(work, "rotate-key") == 0) {
+        if (!remote_key_generate()) {
+            printk("remote: cannot write etc\\remote.key\n");
+            return;
+        }
+        if (process_remote_running()) {
+            process_remote_stop();
+            process_remote_start_embedded((uint16_t)port);
+        }
+        printk("remote: pairing key rotated\n");
+        remote_print_key();
+        return;
+    }
+
+    printk("usage: remote [status|enable|disable|start|stop|restart|kickall|key|rotate-key]\n");
+}
+
+/* 开机引导：默认关闭；只有 etc\remote.cfg 的 enabled=1 时才启动。 */
+static void remote_service_bootstrap(void) {
+    struct SlyzDirEntry ent;
+    if (!slyzfs_stat("etc", &ent)) slyzfs_mkdir("etc");
+
+    uint32_t enabled = 0, port = RRP_DEFAULT_PORT;
+    if (!slyzfs_stat("etc\\remote.cfg", &ent)) {
+        remote_cfg_write(0, RRP_DEFAULT_PORT);
+        printk("[Remote] disabled by default (etc\\remote.cfg)\n");
+        return;
+    }
+
+    remote_cfg_read(&enabled, &port);
+    if (!enabled) return;
+
+    if (!remote_key_exists()) {
+        if (!remote_key_generate()) {
+            printk("[Remote] cannot create etc\\remote.key\n");
+            return;
+        }
+        printk("[Remote] generated a new pairing key\n");
+    }
+
+    if (process_remote_start_embedded((uint16_t)port) < 0) {
+        printk("[Remote] ring3 service could not start\n");
+    }
+}
+
 /* 执行命令，返回 1 表示执行了，0 表示未找到 */
 static int exec_cmd(const char *cmd, char *args) {
     /* GUI 终端：passwd / su / ask 通过图形模态框取输入（见 gui.c），
@@ -4590,6 +4990,8 @@ static int exec_cmd(const char *cmd, char *args) {
     else if (cmd_strcmp(cmd, "curl") == 0)  netcmd_curl(args);
     else if (cmd_strcmp(cmd, "ping") == 0)  netcmd_ping(args);
     else if (cmd_strcmp(cmd, "nslookup") == 0) netcmd_nslookup(args);
+    else if (cmd_strcmp(cmd, "webdav") == 0)   cmd_webdav(args);
+    else if (cmd_strcmp(cmd, "remote") == 0)   cmd_remote(args);
     else return 0;
     return 1;
 }
@@ -4661,6 +5063,47 @@ int shell_exec_line(char *line) {
 
     printk("saylter: command not found: %s\n", cmd);
     return 0;
+}
+
+/* ============================================================
+ * Ring3 WebDAV 服务引导
+ * ------------------------------------------------------------
+ * 内核只负责搭好目录骨架、写默认配置并启动常驻服务进程；HTTP/DAV
+ * 协议、Basic Auth 解析、XML 与锁表全部在 Ring3 的 SlyzVM 里运行。
+ * ============================================================ */
+static void webdav_service_bootstrap(void) {
+    struct SlyzDirEntry ent;
+
+    if (!slyzfs_stat("srv", &ent)) slyzfs_mkdir("srv");
+    if (!slyzfs_stat("srv\\webdav", &ent)) slyzfs_mkdir("srv\\webdav");
+    if (!slyzfs_stat("etc", &ent)) slyzfs_mkdir("etc");
+    if (!slyzfs_stat("system", &ent)) slyzfs_mkdir("system");
+    if (!slyzfs_stat("system\\services", &ent)) slyzfs_mkdir("system\\services");
+
+    if (!slyzfs_stat("etc\\webdav.cfg", &ent)) {
+        static const char cfg[] =
+            "# SaylterOS WebDAV\n"
+            "# enabled: 1 = 开机自动启动，0 = 关闭\n"
+            "# port: 监听端口（1024..65535）\n"
+            "# share: 共享目录，必须位于 srv 子树内（相对 C:）\n"
+            "enabled=1\n"
+            "port=8080\n"
+            "share=srv\\webdav\n";
+        void *fh = slyzfs_open("etc\\webdav.cfg", "w");
+        if (fh) {
+            int len = (int)sizeof(cfg) - 1;
+            slyzfs_write(fh, (const uint8_t *)cfg, len);
+            slyzfs_close(fh);
+        }
+    }
+
+    if (!slyzfs_stat("system\\apps\\webdav.slyz3", &ent)) {
+        printk("[WebDAV] system\\apps\\webdav.slyz3 is missing\n");
+    }
+
+    if (process_service_start_embedded("webdavd", "srv\\webdav") < 0) {
+        printk("[WebDAV] ring3 service could not start\n");
+    }
 }
 
 void shell_main(void) {
@@ -4763,6 +5206,10 @@ void shell_main(void) {
      * 并在串口落盘开启时创建 system\logs\serial.log。 */
     faultlab_init();
     slyzfs_set_quiet(0);
+    if (mount_ok || fresh_volume) {
+        webdav_service_bootstrap();
+        remote_service_bootstrap();
+    }
     boot_screen_stage("Starting system", 100);
 
     if (system_cfg_boot_gui() && vbe_is_enabled()) {

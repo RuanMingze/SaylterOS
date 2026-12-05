@@ -2,9 +2,9 @@
 
 SaylterOS 是一个运行在 x86_64（64 位长模式）上的裸金属操作系统：没有宿主系统、没有标准库、没有现成文件系统，从 MBR 开始全部自己实现。引导链由汇编完成，先进入 32 位保护模式完成内核搬运与页表建立，再切入 64 位长模式交给 C/C++ 内核，提供完整图形桌面、SMP 多核、4KB 分页与 swap、自研 SlyzFS 文件系统、E1000 网络栈以及 ACPI S5 关机与电源键支持。
 
-SaylterOS v0.3 Beta2 已推出！此版本带来了 SlyzFS v2、NVMe 支持，播放音乐支持等多项功能，建议升级。我们预计会在下一个版本推出 SaylterOS v0.3 RC 版本更新。
+SaylterOS v0.3 RC 已推出！Pro 形态在 Home 的完整桌面上增加了 Ring3 WebDAV 服务与远程控制（TLS 1.3 PSK），适合内网服务器与高级运维场景。
 
-当前版本：**v0.3 Beta2**。
+当前版本：**v0.3 RC（SaylterOS-Pro，0.3-RC-pro）**。同周期的另外两个形态是 **Home**（`0.3-RC-home`）与 **Mini**（`0.3-RC-mini`），三者版本号彼此独立。
 
 ⚠️警告：此版本未进行实机验证，并且 SlyzFS 的代码里存在危险行为，会在挂载失败时自动格式化目标分区。谨慎实机运行！我不为冒着风险尝试实体机运行导致丢数据承担责任。
 
@@ -34,6 +34,8 @@ SaylterOS v0.3 Beta2 已推出！此版本带来了 SlyzFS v2、NVMe 支持，�
 | 动态提示符 + TTY 底部安全区 | 可用 |
 | Slyz v3 可执行应用及编程语言 | 可用，系统同时兼容 Slyz v2 程序 |
 | E1000 有线网络（ARP/IPv4/ICMP/UDP/DNS/TCP/HTTP） | 可用 |
+| Ring3 WebDAV 服务（SlyzVM3 用户态，HTTP Basic，LOCK/UNLOCK） | 可用 |
+| 远程控制（Ring3 被控端 + TLS 1.3 PSK + Windows C++ 客户端） | 可用，默认关闭 |
 
 ---
 

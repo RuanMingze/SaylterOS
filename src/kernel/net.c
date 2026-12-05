@@ -1292,6 +1292,7 @@ int net_dns_resolve(const char *host, uint32_t *ip_out, uint32_t timeout_ms) {
 enum {
     TCP_STATE_CLOSED = 0,
     TCP_STATE_SYN_SENT,
+    TCP_STATE_SYN_RCVD,
     TCP_STATE_ESTABLISHED,
     TCP_STATE_FIN_WAIT,
     TCP_STATE_CLOSE_WAIT
@@ -1317,6 +1318,441 @@ static uint32_t g_tcp_rx_tail = 0;
 static uint32_t g_tcp_rx_count = 0;
 static uint8_t  g_tcp_tx_buf[NET_TCP_TX_MAX];
 static uint16_t g_tcp_local_port_next = 49152;
+
+/* ---------- 服务端连接池 ----------
+ * 客户端只有一个 g_tcp，服务端最多 4 条并发 TCP。每个槽位自带
+ * 16KB 接收环：HTTP 头与请求体都按块消费，PUT 上传不需要整段缓存。
+ * 接收窗口限制在 NET_TCP_WINDOW（32KB），实际环只有 16KB 时按环
+ * 剩余空间通告，发送方会自然降速。 */
+struct TcpServerSlot {
+    struct TcpConn conn;
+    uint8_t  ring[16384];
+    uint32_t rx_head;
+    uint32_t rx_tail;
+    uint32_t rx_count;
+    uint32_t created_ms;
+    uint32_t io_ms;
+};
+
+static struct TcpServerSlot g_srv[NET_TCP_SERVER_MAX];
+/* 允许两个监听端口同时存在：WebDAV 用 8080，远程控制用 8443。
+ * 连接槽记录各自的 local_port，srv_emit 据此填来源端口。 */
+static uint16_t g_listen_ports[NET_TCP_LISTEN_MAX];
+static int      g_listen_owner[NET_TCP_LISTEN_MAX];
+static int      g_listen_count = 0;
+static int      g_listen_active = 0;
+static uint32_t g_srv_sweep_ms = 0;
+
+static int srv_listen_match(uint16_t port) {
+    for (int i = 0; i < g_listen_count; i++) {
+        if (g_listen_ports[i] == port) return 1;
+    }
+    return 0;
+}
+
+static int srv_listen_owner(uint16_t port) {
+    for (int i = 0; i < g_listen_count; i++) {
+        if (g_listen_ports[i] == port) return g_listen_owner[i];
+    }
+    return -1;
+}
+
+/* 服务端握手/空闲回收阈值：
+ *   SYN_RCVD 10 秒没有 ACK         -> 释放槽位（防半开连接占用）
+ *   FIN_WAIT 2 秒                  -> 释放（不实现完整 TIME_WAIT）
+ *   已建立但 30 秒没有任何收发      -> 释放（防慢速占用） */
+#define SRV_SYN_TIMEOUT_MS   10000u
+#define SRV_FIN_TIMEOUT_MS   2000u
+#define SRV_IDLE_TIMEOUT_MS  30000u
+
+static uint32_t srv_ring_free(const struct TcpServerSlot *s) {
+    return (uint32_t)sizeof(s->ring) - s->rx_count;
+}
+
+static void srv_ring_push(struct TcpServerSlot *s, const uint8_t *data, uint32_t len) {
+    uint32_t cap = (uint32_t)sizeof(s->ring);
+    uint32_t first = cap - s->rx_tail;
+    if (first > len) first = len;
+    net_memcpy(s->ring + s->rx_tail, data, first);
+    if (len > first) {
+        net_memcpy(s->ring, data + first, len - first);
+    }
+    s->rx_tail = (s->rx_tail + len) % cap;
+    s->rx_count += len;
+}
+
+static uint32_t srv_ring_pop(struct TcpServerSlot *s, void *dst, uint32_t cap) {
+    uint32_t take = (s->rx_count < cap) ? s->rx_count : cap;
+    if (take == 0) return 0;
+
+    uint32_t ring_cap = (uint32_t)sizeof(s->ring);
+    uint32_t first = ring_cap - s->rx_head;
+    if (first > take) first = take;
+    net_memcpy(dst, s->ring + s->rx_head, first);
+    if (take > first) {
+        net_memcpy((uint8_t *)dst + first, s->ring, take - first);
+    }
+    s->rx_head = (s->rx_head + take) % ring_cap;
+    s->rx_count -= take;
+    return take;
+}
+
+static int srv_emit(int slot, uint32_t seq, uint8_t flags,
+                    const uint8_t *data, uint16_t len) {
+    if (slot < 0 || slot >= NET_TCP_SERVER_MAX) return 0;
+    if (len > NET_TCP_MSS) return 0;
+
+    struct TcpServerSlot *s = &g_srv[slot];
+    struct TcpHeader *tcp = (struct TcpHeader *)g_tcp_pkt;
+    net_memzero(tcp, sizeof(struct TcpHeader));
+
+    tcp->sport = net_htons16(s->conn.local_port);
+    tcp->dport = net_htons16(s->conn.remote_port);
+    tcp->seq = net_htonl32(seq);
+    tcp->ack = (flags & TCP_ACK) ? net_htonl32(s->conn.rcv_nxt) : 0;
+    tcp->data_off = (uint8_t)(5u << 4);
+    tcp->flags = flags;
+
+    uint32_t win = srv_ring_free(s);
+    if (win > NET_TCP_WINDOW) win = NET_TCP_WINDOW;
+    tcp->window = net_htons16((uint16_t)win);
+    tcp->checksum = 0;
+    tcp->urgent = 0;
+
+    if (len != 0) {
+        net_memcpy(g_tcp_pkt + sizeof(struct TcpHeader), data, len);
+    }
+
+    uint16_t check = transport_checksum(g_info.ip, s->conn.remote_ip, IP_PROTO_TCP,
+                                        g_tcp_pkt,
+                                        (uint16_t)(sizeof(struct TcpHeader) + len));
+    tcp->checksum = net_htons16(check);
+
+    /* 有数据发出说明连接仍然活跃，刷新空闲计时 */
+    s->io_ms = net_now_ms();
+    g_info.tcp_tx++;
+    return ip_send(s->conn.remote_ip, IP_PROTO_TCP, g_tcp_pkt,
+                   (uint16_t)(sizeof(struct TcpHeader) + len));
+}
+
+static void srv_reset(int slot) {
+    if (slot < 0 || slot >= NET_TCP_SERVER_MAX) return;
+    net_memzero(&g_srv[slot], (uint32_t)sizeof(g_srv[slot]));
+    g_srv[slot].conn.state = TCP_STATE_CLOSED;
+}
+
+static int srv_alloc(void) {
+    for (int i = 0; i < NET_TCP_SERVER_MAX; i++) {
+        if (g_srv[i].conn.state == TCP_STATE_CLOSED) return i;
+    }
+    return -1;
+}
+
+int net_tcp_listen_ex(uint16_t port, int owner_pid) {
+    if (port == 0) return -1;
+    if (net_init() != 0) return -1;
+
+    int existing = srv_listen_owner(port);
+    if (existing >= 0) {
+        /* 同一进程重复监听同一端口是幂等的；其他进程必须是 EADDRINUSE。 */
+        return (existing == owner_pid) ? 0 : -1;
+    }
+    if (g_listen_count >= NET_TCP_LISTEN_MAX) return -1;
+
+    g_listen_ports[g_listen_count] = port;
+    g_listen_owner[g_listen_count] = owner_pid;
+    g_listen_count++;
+    g_listen_active = 1;
+    if (!g_srv_sweep_ms) g_srv_sweep_ms = net_now_ms();
+    return 0;
+}
+
+int net_tcp_listen(uint16_t port) {
+    return net_tcp_listen_ex(port, -1);
+}
+
+void net_tcp_unlisten_port(uint16_t port) {
+    int keep = 0;
+    for (int i = 0; i < g_listen_count; i++) {
+        if (g_listen_ports[i] == port) continue;
+        g_listen_ports[keep] = g_listen_ports[i];
+        g_listen_owner[keep] = g_listen_owner[i];
+        keep++;
+    }
+    g_listen_count = keep;
+    g_listen_active = g_listen_count > 0;
+
+    for (int i = 0; i < NET_TCP_SERVER_MAX; i++) {
+        if (g_srv[i].conn.state != TCP_STATE_CLOSED &&
+            g_srv[i].conn.local_port == port) {
+            net_tcp_server_close(i);
+        }
+    }
+}
+
+void net_tcp_unlisten(void) {
+    g_listen_active = 0;
+    g_listen_count = 0;
+    for (int i = 0; i < NET_TCP_SERVER_MAX; i++) {
+        if (g_srv[i].conn.state != TCP_STATE_CLOSED) net_tcp_server_close(i);
+    }
+}
+
+int net_tcp_listen_port(void) {
+    return (g_listen_active && g_listen_count > 0) ? (int)g_listen_ports[0] : 0;
+}
+
+int net_tcp_server_local_port(int conn) {
+    if (conn < 0 || conn >= NET_TCP_SERVER_MAX) return 0;
+    return (int)g_srv[conn].conn.local_port;
+}
+
+int net_tcp_server_active(int conn) {
+    if (conn < 0 || conn >= NET_TCP_SERVER_MAX) return 0;
+    int st = g_srv[conn].conn.state;
+    return st == TCP_STATE_ESTABLISHED || st == TCP_STATE_CLOSE_WAIT;
+}
+
+int net_tcp_server_readable(int conn) {
+    if (!net_tcp_server_active(conn)) return 0;
+    struct TcpServerSlot *s = &g_srv[conn];
+    return s->rx_count > 0 || s->conn.peer_closed;
+}
+
+int net_tcp_server_recv(int conn, void *buf, uint32_t buflen) {
+    if (conn < 0 || conn >= NET_TCP_SERVER_MAX || !buf) return -1;
+    struct TcpServerSlot *s = &g_srv[conn];
+    int st = s->conn.state;
+    if (st != TCP_STATE_ESTABLISHED && st != TCP_STATE_CLOSE_WAIT) return -1;
+
+    if (s->rx_count > 0) {
+        uint32_t got = srv_ring_pop(s, buf, buflen);
+        if (got > 0) return (int)got;
+    }
+    if (s->conn.peer_closed) return -1;
+    return 0;
+}
+
+int net_tcp_server_send(int conn, const void *data, uint32_t len,
+                        uint32_t timeout_ms) {
+    if (conn < 0 || conn >= NET_TCP_SERVER_MAX || !data) return -1;
+    struct TcpServerSlot *s = &g_srv[conn];
+    int st = s->conn.state;
+    if (st != TCP_STATE_ESTABLISHED && st != TCP_STATE_CLOSE_WAIT) return -1;
+    if (len == 0) return 0;
+
+    const uint8_t *bytes = (const uint8_t *)data;
+    uint32_t base = s->conn.snd_nxt;
+    uint32_t off = 0;
+
+    while (off < len) {
+        uint32_t chunk = len - off;
+        if (chunk > NET_TCP_MSS) chunk = NET_TCP_MSS;
+        if (!srv_emit(conn, base + off, TCP_ACK | TCP_PSH,
+                      bytes + off, (uint16_t)chunk)) {
+            return -1;
+        }
+        off += chunk;
+        s->conn.snd_nxt = base + off;
+    }
+
+    uint32_t start = net_now_ms();
+    int retries = 0;
+
+    while (s->conn.snd_una < s->conn.snd_nxt) {
+        net_poll();
+
+        st = s->conn.state;
+        if (st == TCP_STATE_CLOSED || s->conn.failed) return -1;
+        if (s->conn.snd_una >= s->conn.snd_nxt) break;
+
+        if (net_now_ms() - start >= timeout_ms) {
+            if (++retries > 4) return -1;
+
+            uint32_t acked = s->conn.snd_una - base;
+            if (acked > len) acked = len;
+            off = acked;
+            s->conn.snd_nxt = s->conn.snd_una;
+
+            while (off < len) {
+                uint32_t chunk = len - off;
+                if (chunk > NET_TCP_MSS) chunk = NET_TCP_MSS;
+                if (!srv_emit(conn, base + off, TCP_ACK | TCP_PSH,
+                              bytes + off, (uint16_t)chunk)) {
+                    return -1;
+                }
+                off += chunk;
+                s->conn.snd_nxt = base + off;
+            }
+
+            start = net_now_ms();
+        }
+    }
+
+    return (int)len;
+}
+
+void net_tcp_server_close(int conn) {
+    if (conn < 0 || conn >= NET_TCP_SERVER_MAX) return;
+    struct TcpServerSlot *s = &g_srv[conn];
+    int st = s->conn.state;
+    if (st == TCP_STATE_CLOSED) return;
+
+    if (st == TCP_STATE_ESTABLISHED || st == TCP_STATE_CLOSE_WAIT ||
+        st == TCP_STATE_SYN_RCVD) {
+        uint8_t flags = (uint8_t)(TCP_FIN | TCP_ACK);
+        if (st == TCP_STATE_SYN_RCVD) flags = (uint8_t)(TCP_RST | TCP_ACK);
+        srv_emit(conn, s->conn.snd_nxt, flags, 0, 0);
+        s->conn.snd_nxt += 1u;
+    }
+
+    /* 不在本机保留 TIME_WAIT：端口是固定监听端口，重复的四元组由
+     * 新的 SYN 覆盖旧槽位；对端会按 RST/FIN 自行收敛。 */
+    srv_reset(conn);
+}
+
+void net_tcp_server_peer(int conn, uint32_t *ip_out, uint16_t *port_out) {    if (conn < 0 || conn >= NET_TCP_SERVER_MAX) {
+        if (ip_out) *ip_out = 0;
+        if (port_out) *port_out = 0;
+        return;
+    }
+    if (ip_out) *ip_out = g_srv[conn].conn.remote_ip;
+    if (port_out) *port_out = g_srv[conn].conn.remote_port;
+}
+
+int net_tcp_server_count(void) {
+    int n = 0;
+    for (int i = 0; i < NET_TCP_SERVER_MAX; i++) {
+        if (net_tcp_server_active(i)) n++;
+    }
+    return n;
+}
+
+/* SYN 到达监听端口：分配槽位、初始化序号并回 SYN|ACK。 */
+static void srv_accept_syn(uint32_t src_ip, uint16_t src_port, uint32_t seq,
+                           uint16_t listen_port) {
+    int slot = srv_alloc();
+    if (slot < 0) {
+        /* 没有空闲槽位：直接回 RST，让对端尽快失败而不是挂起 */
+        struct TcpHeader *tcp = (struct TcpHeader *)g_tcp_pkt;
+        net_memzero(tcp, sizeof(struct TcpHeader));
+        tcp->sport = net_htons16(listen_port);
+        tcp->dport = net_htons16(src_port);
+        tcp->seq = 0;
+        tcp->ack = net_htonl32(seq + 1u);
+        tcp->data_off = (uint8_t)(5u << 4);
+        tcp->flags = (uint8_t)(TCP_RST | TCP_ACK);
+        tcp->window = 0;
+        uint16_t check = transport_checksum(g_info.ip, src_ip, IP_PROTO_TCP,
+                                            g_tcp_pkt, (uint16_t)sizeof(struct TcpHeader));
+        tcp->checksum = net_htons16(check);
+        ip_send(src_ip, IP_PROTO_TCP, g_tcp_pkt, (uint16_t)sizeof(struct TcpHeader));
+        return;
+    }
+
+    struct TcpServerSlot *s = &g_srv[slot];
+    net_memzero(s, (uint32_t)sizeof(*s));
+    s->conn.remote_ip = src_ip;
+    s->conn.remote_port = src_port;
+    s->conn.local_port = listen_port;
+    s->conn.iss = ((uint32_t)net_rdtsc() & 0x7FFFFFFFu) | 1u;
+    s->conn.snd_una = s->conn.iss;
+    s->conn.snd_nxt = s->conn.iss + 1u;
+    s->conn.rcv_nxt = seq + 1u;
+    s->conn.state = TCP_STATE_SYN_RCVD;
+    s->created_ms = net_now_ms();
+    s->io_ms = s->created_ms;
+
+    srv_emit(slot, s->conn.iss, (uint8_t)(TCP_SYN | TCP_ACK), 0, 0);
+}
+
+/* 已匹配四元组的服务端报文。 */
+static void srv_handle(int slot, uint8_t flags, uint32_t seq, uint32_t ack,
+                       const uint8_t *payload, uint32_t dlen) {
+    struct TcpServerSlot *s = &g_srv[slot];
+    struct TcpConn *c = &s->conn;
+
+    if (flags & TCP_RST) {
+        srv_reset(slot);
+        return;
+    }
+
+    if (c->state == TCP_STATE_SYN_RCVD) {
+        if ((flags & TCP_ACK) && ack == c->iss + 1u) {
+            c->snd_una = ack;
+            c->state = TCP_STATE_ESTABLISHED;
+            s->io_ms = net_now_ms();
+            srv_emit(slot, c->snd_nxt, TCP_ACK, 0, 0);
+        } else if (flags & TCP_SYN) {
+            /* 客户端重传 SYN：重发 SYN|ACK */
+            srv_emit(slot, c->iss, (uint8_t)(TCP_SYN | TCP_ACK), 0, 0);
+        }
+        return;
+    }
+
+    if (flags & TCP_SYN) {
+        srv_emit(slot, c->snd_nxt, TCP_ACK, 0, 0);
+        return;
+    }
+
+    if (flags & TCP_ACK) {
+        if (ack > c->snd_una && ack <= c->snd_nxt) c->snd_una = ack;
+    }
+
+    int need_ack = 0;
+
+    if (dlen > 0) {
+        if (seq == c->rcv_nxt) {
+            if (srv_ring_free(s) >= dlen) {
+                srv_ring_push(s, payload, dlen);
+                c->rcv_nxt += dlen;
+                s->io_ms = net_now_ms();
+            }
+            /* 环满则丢弃并 ACK 当前 rcv_nxt，让发送方重传 */
+            need_ack = 1;
+        } else if (seq < c->rcv_nxt) {
+            /* 重复段（ACK 丢失导致重传）：补一个 ACK 即可 */
+            need_ack = 1;
+        }
+    }
+
+    if (flags & TCP_FIN) {
+        if (seq + dlen == c->rcv_nxt) {
+            c->rcv_nxt += 1u;
+            c->peer_closed = 1;
+            if (c->state == TCP_STATE_ESTABLISHED) c->state = TCP_STATE_CLOSE_WAIT;
+        }
+        need_ack = 1;
+    }
+
+    if (need_ack) {
+        srv_emit(slot, c->snd_nxt, TCP_ACK, 0, 0);
+    }
+}
+
+static void srv_sweep(void) {
+    if (!g_listen_active) return;
+
+    uint32_t now = net_now_ms();
+    if (now - g_srv_sweep_ms < 500u) return;
+    g_srv_sweep_ms = now;
+
+    for (int i = 0; i < NET_TCP_SERVER_MAX; i++) {
+        struct TcpServerSlot *s = &g_srv[i];
+        int st = s->conn.state;
+        if (st == TCP_STATE_CLOSED) continue;
+
+        if (st == TCP_STATE_SYN_RCVD) {
+            if (now - s->created_ms >= SRV_SYN_TIMEOUT_MS) srv_reset(i);
+        } else if (st == TCP_STATE_FIN_WAIT) {
+            if (now - s->io_ms >= SRV_FIN_TIMEOUT_MS) srv_reset(i);
+        } else if (st == TCP_STATE_ESTABLISHED || st == TCP_STATE_CLOSE_WAIT) {
+            if (now - s->io_ms >= SRV_IDLE_TIMEOUT_MS) {
+                net_tcp_server_close(i);
+            }
+        }
+    }
+}
 
 static uint32_t tcp_ring_free(void) {
     return NET_TCP_RX_RING - g_tcp_rx_count;
@@ -1523,7 +1959,7 @@ void net_tcp_close(void) {
     g_tcp.state = TCP_STATE_CLOSED;
 }
 
-static void tcp_handle(const uint8_t *pkt, uint16_t len, uint32_t src_ip) {
+static void tcp_client_handle(const uint8_t *pkt, uint16_t len, uint32_t src_ip) {
     if (len < (uint16_t)sizeof(struct TcpHeader)) return;
     if (g_tcp.state == TCP_STATE_CLOSED) return;
 
@@ -1605,6 +2041,77 @@ static void tcp_handle(const uint8_t *pkt, uint16_t len, uint32_t src_ip) {
     if (need_ack) {
         tcp_emit(g_tcp.snd_nxt, TCP_ACK, 0, 0);
     }
+}
+
+/* 服务端与客户端共用的入口：先看监听端口上的新 SYN，再匹配服务端
+ * 连接池，最后回退到单连接 HTTP 客户端。校验和只在这里算一次。 */
+static void tcp_handle(const uint8_t *pkt, uint16_t len, uint32_t src_ip) {
+    if (len < (uint16_t)sizeof(struct TcpHeader)) return;
+
+    const struct TcpHeader *tcp = (const struct TcpHeader *)pkt;
+    uint16_t sport = net_ntohs16(tcp->sport);
+    uint16_t dport = net_ntohs16(tcp->dport);
+
+    uint32_t hdr_len = (uint32_t)(tcp->data_off >> 4) * 4u;
+    if (hdr_len < 20u || hdr_len > len) return;
+
+    uint16_t check = transport_checksum(src_ip, g_info.ip, IP_PROTO_TCP, pkt, len);
+    if (check != 0) return;
+
+    uint8_t flags = tcp->flags;
+    uint32_t seq = net_ntohl32(tcp->seq);
+    uint32_t ack = net_ntohl32(tcp->ack);
+    uint32_t dlen = (uint32_t)len - hdr_len;
+    const uint8_t *payload = pkt + hdr_len;
+
+    /* 新连接：SYN 必须落在任一监听端口上，且不能携带 ACK */
+    if (g_listen_active && srv_listen_match(dport) &&
+        (flags & TCP_SYN) && !(flags & TCP_ACK) && !(flags & TCP_RST)) {
+        /* 简单 SYN 限速：每秒最多 32 个新连接，避免未认证流量
+         * 在 10 秒半开超时内耗尽全局连接槽。 */
+        static uint32_t syn_win_ms;
+        static uint32_t syn_cnt;
+        uint32_t now_ms = net_now_ms();
+        if (now_ms - syn_win_ms >= 1000u) {
+            syn_win_ms = now_ms;
+            syn_cnt = 0;
+        }
+        if (++syn_cnt > 32u) return;
+
+        for (int i = 0; i < NET_TCP_SERVER_MAX; i++) {
+            struct TcpServerSlot *s = &g_srv[i];
+            if (s->conn.state == TCP_STATE_CLOSED) continue;
+            if (s->conn.remote_ip == src_ip && s->conn.remote_port == sport &&
+                s->conn.local_port == dport) {
+                if (s->conn.state == TCP_STATE_SYN_RCVD) {
+                    /* SYN 重传：重发 SYN|ACK，不重新分配序号 */
+                    srv_emit(i, s->conn.iss, (uint8_t)(TCP_SYN | TCP_ACK), 0, 0);
+                    return;
+                }
+                /* 已建立/半关闭连接收到盲 SYN：只回 ACK。
+                 * 不能 reset，否则伪造 SYN 可以打断已认证会话。 */
+                srv_emit(i, s->conn.snd_nxt, TCP_ACK, 0, 0);
+                return;
+            }
+        }
+        srv_accept_syn(src_ip, sport, seq, dport);
+        return;
+    }
+
+    /* 已建立的服务端连接 */
+    for (int i = 0; i < NET_TCP_SERVER_MAX; i++) {
+        struct TcpServerSlot *s = &g_srv[i];
+        if (s->conn.state == TCP_STATE_CLOSED) continue;
+        if (s->conn.remote_ip != src_ip) continue;
+        if (s->conn.remote_port != sport) continue;
+        if (s->conn.local_port != dport) continue;
+
+        g_info.tcp_rx++;
+        srv_handle(i, flags, seq, ack, payload, dlen);
+        return;
+    }
+
+    tcp_client_handle(pkt, len, src_ip);
 }
 
 /* ============================================================
@@ -1696,6 +2203,8 @@ void net_poll(void) {
         e1000_write(E1000_RDT, g_rx_cur);
         g_rx_cur = (g_rx_cur + 1u) % NET_RX_COUNT;
     }
+
+    srv_sweep();
 }
 
 /* ============================================================

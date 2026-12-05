@@ -23,6 +23,7 @@ extern smp_tlb_ipi_handler
 extern smp_ap_wake_handler
 
 global process_enter
+global process_enter_frame
 global process_abort_to_kernel
 global isr_syscall_entry
 global isr_sched_timer
@@ -92,6 +93,25 @@ process_enter:
     iretq
 
 ; ============================================================
+process_enter_frame:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov [rcx + P_KERNEL_RSP], rsp
+
+    mov rax, [rcx + P_CR3]
+    mov cr3, rax
+
+    mov ax, 0x2B
+    mov ds, ax
+    mov es, ax
+
+    mov rsp, rdx
+    jmp sched_resume_frame
+
 ; void process_abort_to_kernel(struct Process *p, int status)
 ; ------------------------------------------------------------
 ; 从系统调用或异常上下文直接终止当前进程：

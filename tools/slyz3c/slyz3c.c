@@ -1202,6 +1202,7 @@ static const CallDef g_calls[] = {
     { "fs.list", SLE_SYS_FS_LIST, 1 },
     { "fs.remove", SLE_SYS_FS_REMOVE, 1 },
     { "fs.mkdir", SLE_SYS_FS_MKDIR, 1 },
+    { "fs.rmdir", SLE_SYS_FS_RMDIR, 1 },
     { "fs.entries", SLE_SYS_FS_ENTRIES, 1 },
     /* fs.copy / fs.move 与 part.* 在 gui_slyz.c、slyz3_tty.c 中都已实现，
      * 编译器内建表此前漏登记，导致对应样例编译失败。 */
@@ -1223,6 +1224,8 @@ static const CallDef g_calls[] = {
     { "time.sleep", SLE_SYS_SLEEP, 1 },
     { "time.text", SLE_SYS_TIME_TEXT, 0 },
     { "time.date", SLE_SYS_DATE_TEXT, 0 },
+    { "time.http", SLE_SYS_TIME_HTTP, 1 },
+    { "time.iso", SLE_SYS_TIME_ISO, 1 },
 
     { "os.exec", SLE_SYS_EXEC, 1 },
     { "os.exit", SLE_SYS_EXIT, 1 },
@@ -1275,6 +1278,24 @@ static const CallDef g_calls[] = {
     { "img.draw_circle", SLE_SYS_IMG_DRAW_CIRCLE, 4 },
     { "img.free", SLE_SYS_IMG_FREE, 1 },
 
+    /* Ring3 服务（WebDAV）：网络、流式文件与认证。 */
+    { "net.listen", SLE_SYS_NET_LISTEN, 1 },
+    { "net.accept", SLE_SYS_NET_ACCEPT, 0 },
+    { "net.recv", SLE_SYS_NET_RECV, 2 },
+    { "net.send", SLE_SYS_NET_SEND, 2 },
+    { "net.close", SLE_SYS_NET_CLOSE, 1 },
+    { "net.peer", SLE_SYS_NET_PEER, 1 },
+    { "auth.basic", SLE_SYS_AUTH_BASIC, 1 },
+    { "svc.setuid", SLE_SYS_FS_SETUID, 1 },
+    { "svc.bind", SLE_SYS_SERVICE_BIND, 1 },
+    { "fs.open", SLE_SYS_FS_OPEN, 2 },
+    { "fs.read_fd", SLE_SYS_FS_READ_FD, 2 },
+    { "fs.write_fd", SLE_SYS_FS_WRITE_FD, 2 },
+    { "fs.seek", SLE_SYS_FS_SEEK, 2 },
+    { "fs.close", SLE_SYS_FS_CLOSE, 1 },
+    { "fs.stat", SLE_SYS_FS_STAT, 1 },
+    { "fs.entries_ex", SLE_SYS_FS_LIST_EX, 1 },
+
     { "ui.markup", SLE_SYS_UI_MARKUP, 1 },
     { "ui.style", SLE_SYS_UI_STYLE, 1 },
     { "ui.present", SLE_SYS_UI_PRESENT, 0 },
@@ -1297,6 +1318,8 @@ static const CallDef g_calls[] = {
     { "split", SLE_BIF_SPLIT, 2 },
     { "join", SLE_BIF_JOIN, 2 },
     { "str_at", SLE_BIF_STR_AT, 2 },
+    { "byte_at", SLE_BIF_BYTE_AT, 2 },
+    { "byte_chr", SLE_BIF_BYTE_CHR, 1 },
     { "ord", SLE_BIF_ORD, 1 },
     { "chr", SLE_BIF_CHR, 1 },
     { "hex", SLE_BIF_HEX, 1 },

@@ -396,6 +396,27 @@ void gui_cursor_erase(void) {
     g_cursor_x = -1;
 }
 
+/* ---------- 远程控制鼠标注入 ---------- */
+
+static int     g_inj_mouse_pending;
+static int     g_inj_mouse_x;
+static int     g_inj_mouse_y;
+static uint8_t g_inj_mouse_buttons;
+
+/* 由 SYS_INPUT_MOUSE 调用：把控制端的绝对坐标转换为本地光标目标。
+ * 坐标以服务端屏幕像素给出，超出边界时夹到可见区域。真正的状态
+ * 变更在 gui_mouse_update 内合并，避免与硬件轮询互相覆盖。 */
+void gui_inject_mouse_abs(int x, int y, uint8_t buttons) {
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (gW > GUI_CURSOR_W && x > gW - GUI_CURSOR_W) x = gW - GUI_CURSOR_W;
+    if (gH > GUI_CURSOR_H && y > gH - GUI_CURSOR_H) y = gH - GUI_CURSOR_H;
+    g_inj_mouse_x = x;
+    g_inj_mouse_y = y;
+    g_inj_mouse_buttons = buttons;
+    g_inj_mouse_pending = 1;
+}
+
 void gui_mouse_update(void) {
     int8_t dx = 0;
     int8_t dy = 0;
@@ -444,6 +465,25 @@ void gui_mouse_update(void) {
         g_mdown_r = (buttons & 2u) ? 1 : 0;
         if (g_mdown_r && !was_r) g_rclicked = 1;
 
+        if (!g_mdown && was_down) g_mreleased = 1;
+    }
+
+    /* 远程控制注入：绝对坐标与按键状态由 SYS_INPUT_MOUSE 设置，
+     * 在硬件事件之后合并，保证同一次 UI 循环内既处理本地鼠标
+     * 又处理控制端输入，并且点击/释放的上升沿语义一致。 */
+    if (g_inj_mouse_pending) {
+        g_inj_mouse_pending = 0;
+        if (g_mx != g_inj_mouse_x || g_my != g_inj_mouse_y) {
+            g_mx = g_inj_mouse_x;
+            g_my = g_inj_mouse_y;
+            g_mmoved = 1;
+        }
+        int was_down = g_mdown;
+        g_mdown = (g_inj_mouse_buttons & 1u) ? 1 : 0;
+        if (g_mdown && !was_down) g_mclicked = 1;
+        int was_r = g_mdown_r;
+        g_mdown_r = (g_inj_mouse_buttons & 2u) ? 1 : 0;
+        if (g_mdown_r && !was_r) g_rclicked = 1;
         if (!g_mdown && was_down) g_mreleased = 1;
     }
 }
@@ -1293,7 +1333,15 @@ int rtc_get_date(int *year, int *month, int *day, int *weekday) {
     }
     if (mo < 1 || mo > 12 || d < 1 || d > 31) return 0;
 
-    if (year) *year = 2000 + y;
+    /* CMOS 世纪寄存器（0x32）在多数 PC/QEMU 上可用；没有时退回
+     * 2000+年。缺了这一步，2026 年会被读成 2091 年。 */
+    int year_value = 2000 + y;
+    uint8_t cent = rtc_reg_read(0x32);
+    if (cent != 0x00 && cent != 0xAA && cent != 0xFF) {
+        int cv = bcd ? rtc_bcd_to_bin(cent) : cent;
+        if (cv >= 19 && cv <= 99) year_value = cv * 100 + y;
+    }
+    if (year) *year = year_value;
     if (month) *month = mo;
     if (day) *day = d;
     if (weekday) *weekday = wd % 7;

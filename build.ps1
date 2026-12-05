@@ -323,6 +323,187 @@ foreach ($blobName in $userBlobNames) {
     Write-Host ("  embedded {0}.bin ({1} bytes)" -f $blobName, (Get-Item $bin).Length)
 }
 
+# ---- Ring3 常驻服务宿主（slyzd） ----
+# 宿主把 SlyzVM3 解释器编译进用户态程序，加载到 USER_BASE 后运行
+# system\services\webdav.slyz3。镜像前加 32 字节 SaylterServiceHeader，
+# 与 src\include\saylter_syscall.h 的定义保持一致。
+$svcCflags = @(
+    '-ffreestanding', '-nostdlib', '-m64', '-mcmodel=large',
+    '-fno-pic', '-fno-pie', '-fno-builtin', '-fno-stack-protector',
+    '-mno-red-zone', '-mno-sse', '-mno-sse2', '-mno-mmx', '-mno-3dnow',
+    '-fno-exceptions', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables',
+    '-O2', '-Isrc\include', '-Isrc\kernel'
+)
+$svcBuildFailed = $false
+& $x64gcc @svcCflags -c -o "$bld\slyzd_host.o" 'src\user\slyzd.c' 2>&1 | ForEach-Object { Write-Host $_ }
+if (!(Test-Path "$bld\slyzd_host.o")) { $svcBuildFailed = $true }
+& $x64gcc @svcCflags -c -o "$bld\slyzvm3_user.o" 'src\kernel\slyzvm3.c' 2>&1 | ForEach-Object { Write-Host $_ }
+if (!(Test-Path "$bld\slyzvm3_user.o")) { $svcBuildFailed = $true }
+if ($svcBuildFailed) {
+    Write-Host '  RING3 SERVICE HOST COMPILE FAILED' -ForegroundColor Red
+    exit 1
+}
+
+$svcElf = "$bld\slyzd.elf"
+$svcRaw = "$bld\slyzd.raw.bin"
+& $x64gcc '-nostdlib', '-m64', '-no-pie', '-Wl,--build-id=none' `
+    '-T', 'src\user\slyzd.ld' `
+    -o $svcElf "$bld\slyzd_host.o" "$bld\slyzvm3_user.o" 2>&1 | ForEach-Object { Write-Host $_ }
+if (!(Test-Path $svcElf)) {
+    Write-Host '  RING3 SERVICE HOST LINK FAILED' -ForegroundColor Red
+    exit 1
+}
+& $x64objcopy -O binary $svcElf $svcRaw 2>&1 | Out-Null
+if (!(Test-Path $svcRaw)) {
+    Write-Host '  RING3 SERVICE HOST OBJCOPY FAILED' -ForegroundColor Red
+    exit 1
+}
+
+$svcSyms = @{}
+foreach ($line in (& $x64nm $svcElf)) {
+    if ($line -match '^([0-9A-Fa-f]+)\s+\S\s+(\S+)$') {
+        $svcSyms[$Matches[2]] = [Convert]::ToUInt64($Matches[1], 16)
+    }
+}
+foreach ($sym in @('_start', '__bss_start', '__bss_end')) {
+    if (-not $svcSyms.ContainsKey($sym)) {
+        Write-Host ("  RING3 SERVICE HOST MISSING SYMBOL: {0}" -f $sym) -ForegroundColor Red
+        exit 1
+    }
+}
+$svcLoad = [Convert]::ToUInt64('400000000000', 16)
+$svcImageSize = (Get-Item $svcRaw).Length
+$svcEntryOff = $svcSyms['_start'] - $svcLoad
+$svcBssSize = $svcSyms['__bss_end'] - $svcSyms['__bss_start']
+if ($svcSyms['_start'] -lt $svcLoad -or $svcEntryOff -ge $svcImageSize) {
+    Write-Host '  RING3 SERVICE HOST ENTRY OUT OF RANGE' -ForegroundColor Red
+    exit 1
+}
+if ($svcImageSize -gt ($svcSyms['__bss_start'] - $svcLoad)) {
+    Write-Host '  RING3 SERVICE HOST IMAGE CROSSES BSS' -ForegroundColor Red
+    exit 1
+}
+
+$svcPacked = "$bld\slyzd.bin"
+$rawBytes = [System.IO.File]::ReadAllBytes((Resolve-Path $svcRaw).Path)
+$hdr = New-Object byte[] 40
+$magic = [System.Text.Encoding]::ASCII.GetBytes('SLYZSVC1')
+[Array]::Copy($magic, 0, $hdr, 0, 8)
+[Array]::Copy([BitConverter]::GetBytes([uint32]1), 0, $hdr, 8, 4)
+[Array]::Copy([BitConverter]::GetBytes([uint32]40), 0, $hdr, 12, 4)
+[Array]::Copy([BitConverter]::GetBytes([uint64]0x400000000000), 0, $hdr, 16, 8)
+[Array]::Copy([BitConverter]::GetBytes([uint32]$svcImageSize), 0, $hdr, 24, 4)
+[Array]::Copy([BitConverter]::GetBytes([uint32]$svcBssSize), 0, $hdr, 28, 4)
+[Array]::Copy([BitConverter]::GetBytes([uint32]$svcEntryOff), 0, $hdr, 32, 4)
+[Array]::Copy([BitConverter]::GetBytes([uint32]0), 0, $hdr, 36, 4)
+$svcOut = New-Object byte[] (40 + $rawBytes.Length)
+[Array]::Copy($hdr, 0, $svcOut, 0, 40)
+[Array]::Copy($rawBytes, 0, $svcOut, 40, $rawBytes.Length)
+[System.IO.File]::WriteAllBytes((Join-Path (Get-Location) $svcPacked), $svcOut)
+
+& $x64objcopy -I binary -O elf64-x86-64 -B i386:x86-64 `
+    --rename-section '.data=.rodata,alloc,load,readonly,data,contents' `
+    --redefine-sym "_binary_build_slyzd_bin_start=slyzd_blob" `
+    --redefine-sym "_binary_build_slyzd_bin_end=slyzd_blob_end" `
+    $svcPacked "$bld\slyzd_blob.o" 2>&1 | Out-Null
+if (!(Test-Path "$bld\slyzd_blob.o")) {
+    Write-Host '  RING3 SERVICE HOST EMBED FAILED' -ForegroundColor Red
+    exit 1
+}
+Write-Host ("  OK slyzd service host (image {0}, bss {1}, entry +0x{2:X})" -f `
+            $svcImageSize, $svcBssSize, $svcEntryOff)
+
+# ---- Ring3 远程控制被控端（rcd） ----
+# 被控端把 TLS 1.3 PSK、画面采集、差分编码全部放在 ring 3；
+# 内核只提供只读屏幕映射、输入注入与 kickall 计数。镜像同样
+# 加 40 字节 SaylterServiceHeader，加载到 USER_BASE。
+$rcdSources = @(
+    @{ Src = 'src\user\rcd.c';        Obj = "$bld\rcd_main.o" },
+    @{ Src = 'src\user\remote_tls.c'; Obj = "$bld\rcd_tls.o" },
+    @{ Src = 'src\user\rcd_screen.c'; Obj = "$bld\rcd_screen.o" },
+    @{ Src = 'src\kernel\crypto.c';   Obj = "$bld\rcd_crypto.o" }
+)
+$rcdObjs = @()
+$rcdBuildFailed = $false
+foreach ($item in $rcdSources) {
+    & $x64gcc @svcCflags -c -o $item.Obj $item.Src 2>&1 | ForEach-Object { Write-Host $_ }
+    if (!(Test-Path $item.Obj)) { $rcdBuildFailed = $true }
+    $rcdObjs += $item.Obj
+}
+if ($rcdBuildFailed) {
+    Write-Host '  REMOTE CONTROL DAEMON COMPILE FAILED' -ForegroundColor Red
+    exit 1
+}
+
+$rcdElf = "$bld\rcd.elf"
+$rcdRaw = "$bld\rcd.raw.bin"
+& $x64gcc '-nostdlib', '-m64', '-no-pie', '-Wl,--build-id=none' `
+    '-T', 'src\user\rcd.ld' `
+    -o $rcdElf @rcdObjs 2>&1 | ForEach-Object { Write-Host $_ }
+if (!(Test-Path $rcdElf)) {
+    Write-Host '  REMOTE CONTROL DAEMON LINK FAILED' -ForegroundColor Red
+    exit 1
+}
+& $x64objcopy -O binary $rcdElf $rcdRaw 2>&1 | Out-Null
+if (!(Test-Path $rcdRaw)) {
+    Write-Host '  REMOTE CONTROL DAEMON OBJCOPY FAILED' -ForegroundColor Red
+    exit 1
+}
+
+$rcdSyms = @{}
+foreach ($line in (& $x64nm $rcdElf)) {
+    if ($line -match '^([0-9A-Fa-f]+)\s+\S\s+(\S+)$') {
+        $rcdSyms[$Matches[2]] = [Convert]::ToUInt64($Matches[1], 16)
+    }
+}
+foreach ($sym in @('_start', '__bss_start', '__bss_end')) {
+    if (-not $rcdSyms.ContainsKey($sym)) {
+        Write-Host ("  REMOTE CONTROL DAEMON MISSING SYMBOL: {0}" -f $sym) -ForegroundColor Red
+        exit 1
+    }
+}
+$rcdLoad = [Convert]::ToUInt64('400000000000', 16)
+$rcdImageSize = (Get-Item $rcdRaw).Length
+$rcdEntryOff = $rcdSyms['_start'] - $rcdLoad
+$rcdBssSize = $rcdSyms['__bss_end'] - $rcdSyms['__bss_start']
+if ($rcdSyms['_start'] -lt $rcdLoad -or $rcdEntryOff -ge $rcdImageSize) {
+    Write-Host '  REMOTE CONTROL DAEMON ENTRY OUT OF RANGE' -ForegroundColor Red
+    exit 1
+}
+if ($rcdImageSize -gt ($rcdSyms['__bss_start'] - $rcdLoad)) {
+    Write-Host '  REMOTE CONTROL DAEMON IMAGE CROSSES BSS' -ForegroundColor Red
+    exit 1
+}
+
+$rcdPacked = "$bld\rcd.bin"
+$rcdRawBytes = [System.IO.File]::ReadAllBytes((Resolve-Path $rcdRaw).Path)
+$rcdHdr = New-Object byte[] 40
+$rcdMagic = [System.Text.Encoding]::ASCII.GetBytes('SLYZSVC1')
+[Array]::Copy($rcdMagic, 0, $rcdHdr, 0, 8)
+[Array]::Copy([BitConverter]::GetBytes([uint32]1), 0, $rcdHdr, 8, 4)
+[Array]::Copy([BitConverter]::GetBytes([uint32]40), 0, $rcdHdr, 12, 4)
+[Array]::Copy([BitConverter]::GetBytes([uint64]0x400000000000), 0, $rcdHdr, 16, 8)
+[Array]::Copy([BitConverter]::GetBytes([uint32]$rcdImageSize), 0, $rcdHdr, 24, 4)
+[Array]::Copy([BitConverter]::GetBytes([uint32]$rcdBssSize), 0, $rcdHdr, 28, 4)
+[Array]::Copy([BitConverter]::GetBytes([uint32]$rcdEntryOff), 0, $rcdHdr, 32, 4)
+[Array]::Copy([BitConverter]::GetBytes([uint32]0), 0, $rcdHdr, 36, 4)
+$rcdOut = New-Object byte[] (40 + $rcdRawBytes.Length)
+[Array]::Copy($rcdHdr, 0, $rcdOut, 0, 40)
+[Array]::Copy($rcdRawBytes, 0, $rcdOut, 40, $rcdRawBytes.Length)
+[System.IO.File]::WriteAllBytes((Join-Path (Get-Location) $rcdPacked), $rcdOut)
+
+& $x64objcopy -I binary -O elf64-x86-64 -B i386:x86-64 `
+    --rename-section '.data=.rodata,alloc,load,readonly,data,contents' `
+    --redefine-sym "_binary_build_rcd_bin_start=rcd_blob" `
+    --redefine-sym "_binary_build_rcd_bin_end=rcd_blob_end" `
+    $rcdPacked "$bld\rcd_blob.o" 2>&1 | Out-Null
+if (!(Test-Path "$bld\rcd_blob.o")) {
+    Write-Host '  REMOTE CONTROL DAEMON EMBED FAILED' -ForegroundColor Red
+    exit 1
+}
+Write-Host ("  OK rcd remote daemon (image {0}, bss {1}, entry +0x{2:X})" -f `
+            $rcdImageSize, $rcdBssSize, $rcdEntryOff)
+
 # ---- Windows PE64 运行时 shim + 示例 exe（EXE 兼容 Phase 1） ----
 # peruntime.dll 是用户态 libc/kernel32 的替身，固定加载到 0x400001000000；
 # 内核通过导出表把 exe 的导入符号绑定到它。示例 exe 用同一套 ucrt64
@@ -564,7 +745,7 @@ $elfLinkArgs = @('-m64', '-mabi=ms', '-nostdlib', '-nostartfiles', '-static', '-
     "$bld\entry64.o" "$bld\tty.o" "$bld\keyboard.o" "$bld\mouse.o" `
     "$bld\vbe.o" "$bld\shell.o" "$bld\font16x32.o" "$bld\kernel.o" "$bld\reboot.o" "$bld\editor.o" "$bld\ui.o" "$bld\html.o" "$bld\image.o" "$bld\inflate.o" "$bld\png_dec.o" "$bld\jpeg_dec.o" "$bld\svg_dec.o" "$bld\audio.o" "$bld\crypto.o" "$bld\x509.o" "$bld\tls.o" "$bld\slys.o" "$bld\slyz3_tty.o" "$bld\gui_core.o" "$bld\gui_dwm.o" "$bld\gui_taskbar.o" "$bld\gui_dialog.o" "$bld\gui.o" "$bld\gui_slyz.o" "$bld\acpi.o" `
     "$bld\apic.o" "$bld\smp.o" "$bld\ap_tramp.o" `
-    "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\task.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" `
+    "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\task.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\slyzd_blob.o" "$bld\rcd_blob.o" "$bld\pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" `
     "$bld\unicode.o" "$bld\ime.o" "$bld\ime_pinyin.o" "$bld\ime_words.o" "$bld\font_cjk.o" "$bld\slyertype.o" "$bld\debug.o" `    "$bld\net.o" "$bld\netcmds.o" "$bld\system_cfg.o" "$bld\lang.o" `
     "$bld\slyzfs2_bridge.o" `
     "$bld\js_value.o" "$bld\js_lex.o" "$bld\js_parse.o" "$bld\js_exec.o" "$bld\js_builtin.o" "$bld\js_builtin2.o" "$bld\js_regex.o" "$bld\js_dom.o" `
@@ -784,6 +965,17 @@ if (Need-BuildFile "$bld\apps\slyzfs.slyz" @('samples\slyzfs3.slyz3', "$bld\slyz
     & "$bld\slyz3c.exe" compile "samples\slyzfs3.slyz3" -o "$bld\apps\slyzfs.slyz"
     if ($LASTEXITCODE -ne 0) {
         Write-Host '  SLYZ3C FAILED: slyzfs3' -ForegroundColor Red
+        exit 1
+    }
+}
+
+# ---------- Ring3 WebDAV 服务程序 ----------
+# .slyz3 由 Ring3 宿主 slyzd 通过 FS syscall 读取；内核镜像只内嵌
+# 宿主，协议程序留在 SlyzFS 里，换版本不需要重刷内核。
+if (Need-BuildFile "$bld\apps\webdav.slyz" @('samples\webdav3.slyz3', "$bld\slyz3c.exe")) {
+    & "$bld\slyz3c.exe" compile "samples\webdav3.slyz3" -o "$bld\apps\webdav.slyz"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host '  SLYZ3C FAILED: webdav3' -ForegroundColor Red
         exit 1
     }
 }
@@ -1202,6 +1394,7 @@ $preload = @(
     "$bld\apps\sylfault.slyz=C:\system\apps\sylfault.slyz",
     "$bld\apps\slyzfs.slyz=C:\system\apps\slyzfs.slyz",
     "$bld\apps\sylfault_tty.slyz=C:\system\apps\sylfault-tty.slyz",
+    "$bld\apps\webdav.slyz=C:\system\apps\webdav.slyz3",
     "$bld\pehello.exe=C:\system\apps\hello.exe",
     "$bld\peclock.exe=C:\system\apps\clock.exe",
     "$bld\pecrash.exe=C:\system\apps\crash.exe",

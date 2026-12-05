@@ -33,6 +33,21 @@
 #define PROC_QUOTA_DEFAULT (4u * 1024u * 1024u)
 #define PROC_NAME_MAX      32
 
+/* 进程能力位：只有内核加载的服务进程会拿到这些能力。
+ * 普通应用即使猜到 syscall 号也会被 EPERM 拒绝。 */
+#define PROC_CAP_NET       0x0001u
+#define PROC_CAP_FS_SHARE  0x0002u
+#define PROC_CAP_AUTH      0x0004u
+/* 远程控制被控端专用：映射显示面（只读）、注入鼠标键盘、
+ * 在未绑定共享目录的情况下监听端口。默认关闭，只有内核加载的
+ * rcd 服务镜像拥有。 */
+#define PROC_CAP_REMOTE    0x0008u
+
+#define PROC_FS_FDS        16
+#define PROC_NET_FDS       8
+#define PROC_VERIFIED_UIDS 8
+#define PROC_SHARE_MAX     64
+
 /* 用户 CS/SS：GDT 0x30 用户代码 DPL3，0x28 用户数据 DPL3 */
 #define USER_CS_SEL        0x33u
 #define USER_SS_SEL        0x2Bu
@@ -101,6 +116,22 @@ struct Process {
     /* FXSAVE 区域（512 字节，16 字节对齐）：只保存 XMM/x87，
      * 内核自身不执行 SSE，切换进程时显式保存/恢复。 */
     uint8_t fpu[512] __attribute__((aligned(16)));
+
+    /* ---- Ring3 常驻服务 ----
+     * 这些字段不参与 usermode.asm 的固定偏移，只能追加在末尾。 */
+    uint32_t caps;                 /* PROC_CAP_* */
+    uint32_t fs_uid;               /* 当前文件系统凭证（0..255） */
+    char     share_root[PROC_SHARE_MAX]; /* FS 沙箱根；空 = 不限制 */
+    void    *fs_fds[PROC_FS_FDS];  /* SlyzFS 句柄，0 = 空闲 */
+    int      net_slots[PROC_NET_FDS]; /* fd -> net.c 服务端槽位，-1 = 空闲 */
+    uint32_t verified_uids[PROC_VERIFIED_UIDS];
+    uint32_t verified_exp[PROC_VERIFIED_UIDS];
+    uint32_t auth_fail_count;
+    uint32_t auth_lock_until;
+    /* 本进程通过 SYS_NET_LISTEN 打开的监听端口（0 = 未监听）。
+     * 服务停止/崩溃时据此只关闭自己的端口，不影响另一个服务。 */
+    uint16_t net_listen_port;
+    uint16_t reserved_listen;
 };
 
 struct ProcessCrash {
@@ -189,5 +220,41 @@ int process_run_batch_smp(struct Process **list, int count, uint32_t max_ticks);
 
 /* 多核用户调度自测（shell: smpusertest）。 */
 int process_smp_selftest(void);
+
+/* ============================================================
+ * Ring3 常驻服务（WebDAV 等）
+ * ------------------------------------------------------------
+ * 服务镜像由 build.ps1 打包成带 SaylterServiceHeader 的平坦二进制，
+ * 以 PROC_CAP_NET | PROC_CAP_FS_SHARE | PROC_CAP_AUTH 加载。
+ *
+ * 调度模型：内核在 shell/GUI/登录的空闲点调用 process_service_poll()，
+ * 用一个时间片进入 Ring3；服务通过 SYS_SERVICE_YIELD/WAIT 或定时器
+ * 抢占回到内核。服务崩溃只标记 PROC_FAULTED，由 supervisor 重新加载。 */
+int  process_service_start(const uint8_t *blob, uint32_t blob_size,
+                           const char *name, const char *share_root);
+int  process_service_start_embedded(const char *name, const char *share_root);
+void process_service_poll(void);
+int  process_service_running(void);
+int  process_service_pid(void);
+void process_service_stop(void);
+void process_service_set_program(const char *path);
+const char *process_service_program(void);
+
+/* ============================================================
+ * 远程控制被控端（rcd）
+ * ------------------------------------------------------------
+ * 与 WebDAV 守护进程并列的第二个 Ring3 常驻服务。它拥有
+ * PROC_CAP_NET | PROC_CAP_REMOTE，可以只读映射显示面并注入输入。
+ * 默认不启动；只有 etc\remote.cfg 里 enabled=1 且用户显式
+ * `remote start` 后才会运行。 */
+int  process_remote_start_embedded(uint16_t port);
+int  process_remote_running(void);
+int  process_remote_pid(void);
+void process_remote_stop(void);
+/* 内核侧 kickall 计数器：shell 命令递增，被控端在下一个调度点
+ * 观察到变化后关闭全部会话。返回递增后的值。 */
+uint32_t process_remote_kickall(void);
+/* 被控端上报会话状态（0 = 无连接，1 = 已连接）。 */
+void process_remote_note(int connected, uint32_t sessions, uint32_t last_error);
 
 #endif /* PROCESS_H */

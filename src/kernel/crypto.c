@@ -902,6 +902,7 @@ int tls13_expand_label(const uint8_t secret[32], const char *label,
  * ============================================================ */
 
 static uint64_t g_rng_state = 0;
+static int g_rng_have_rdrand = -1;
 
 static uint64_t crypto_rdtsc(void) {
     uint32_t lo, hi;
@@ -909,16 +910,48 @@ static uint64_t crypto_rdtsc(void) {
     return ((uint64_t)hi << 32) | (uint64_t)lo;
 }
 
+/* 硬件随机源：CPUID.01H:ECX.RDRAND[bit 30]。
+ * 远程控制的会话密钥、ECDH 私钥与 IV 都依赖这里的输出，
+ * 因此优先使用 RDRAND；没有硬件随机源时退回 TSC + 状态混合，
+ * 并把“熵不足”视为已知边界写进 docs/remote.md。 */
+static int crypto_has_rdrand(void) {
+    if (g_rng_have_rdrand >= 0) return g_rng_have_rdrand;
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
+    g_rng_have_rdrand = (c & (1u << 30)) ? 1 : 0;
+    return g_rng_have_rdrand;
+}
+
+static int crypto_rdrand64(uint64_t *out) {
+    uint64_t v = 0;
+    unsigned char ok = 0;
+    __asm__ volatile ("rdrand %0; setc %1" : "=r"(v), "=qm"(ok) : : "cc");
+    if (!ok) return 0;
+    *out = v;
+    return 1;
+}
+
 void crypto_random(uint8_t *out, uint32_t len) {
     if (g_rng_state == 0) {
         g_rng_state = crypto_rdtsc() ^ 0x9E3779B97F4A7C15ULL;
     }
 
-    for (uint32_t i = 0; i < len; i++) {
-        g_rng_state ^= crypto_rdtsc();
+    uint32_t i = 0;
+    while (i < len) {
+        uint64_t v = 0;
+        if (crypto_has_rdrand()) {
+            /* RDRAND 失败（极少数情况下 CF=0）时继续用混合状态兜底。 */
+            (void)crypto_rdrand64(&v);
+        }
+        v ^= crypto_rdtsc();
+        g_rng_state ^= v;
         g_rng_state *= 6364136223846793005ULL;
         g_rng_state ^= g_rng_state >> 33;
-        out[i] = (uint8_t)(g_rng_state >> 24);
+        v ^= g_rng_state;
+
+        for (int k = 0; k < 8 && i < len; k++, i++) {
+            out[i] = (uint8_t)(v >> (k * 8));
+        }
     }
 }
 

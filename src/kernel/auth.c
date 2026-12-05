@@ -16,6 +16,8 @@
 #include "crypto.h"
 #include "tty.h"
 #include "keyboard.h"
+#include "task.h"
+#include "process.h"
 
 /* ---- SlyzFS 接口 ---- */
 extern void* slyzfs_open(const char* path, const char* mode);
@@ -474,6 +476,10 @@ void auth_read_line(char *buf, int max) {
             /* 空闲等待时驱动光标闪烁 */
             tty_tick();
             auth_pause();
+            /* 登录提示符等待期间让出 CPU：WebDAV 等后台任务需要在这里
+             * 获得执行机会，否则开机后到登录完成前网络服务不响应。 */
+            process_service_poll();
+            task_yield();
             continue;
         }
         if (c == '\r' || c == '\n') {
@@ -512,6 +518,9 @@ void auth_read_password(char *buf, int max) {
             /* 空闲等待时驱动光标闪烁 */
             tty_tick();
             auth_pause();
+            /* 同 auth_read_line：登录期间保持后台网络任务可调度 */
+            process_service_poll();
+            task_yield();
             continue;
         }
         if (c == '\r' || c == '\n') {

@@ -455,6 +455,39 @@ static struct SlyzVal bif_replace(struct Slyz3Vm *vm, struct SlyzVal *args, uint
     return r;
 }
 
+/* 向数组追加一个已持有引用的值；容量不足时按 2 倍扩容。
+ * split 过去在容量 4 用完后静默丢弃后续元素，导致 HTTP 头超过
+ * 4 行时后面的字段全部消失。 */
+static void arr_append_val(struct Slyz3Vm *vm, struct SlyzVal *arr,
+                           struct SlyzVal item) {
+    if (!vm || !arr || arr->type != SLYZ_T_ARR || !arr->u.obj) {
+        v_release(vm, item);
+        return;
+    }
+    struct SlyzObj *o = arr->u.obj;
+    if (o->len >= o->cap) {
+        uint32_t ncap = o->cap ? o->cap * 2u : 4u;
+        if (ncap > 4096u) ncap = 4096u;
+        if (ncap <= o->len) {
+            v_release(vm, item);
+            return;
+        }
+        struct SlyzVal *nd = (struct SlyzVal *)v3_alloc(
+            vm, ncap * (uint32_t)sizeof(struct SlyzVal));
+        if (!nd) {
+            v_release(vm, item);
+            return;
+        }
+        v3_memset(nd, 0, ncap * (uint32_t)sizeof(struct SlyzVal));
+        struct SlyzVal *old = (struct SlyzVal *)o->data;
+        for (uint32_t i = 0; i < o->len; i++) nd[i] = old[i];
+        v3_free(vm, old);
+        o->data = nd;
+        o->cap = ncap;
+    }
+    ((struct SlyzVal *)o->data)[o->len++] = item;
+}
+
 static struct SlyzVal bif_split(struct Slyz3Vm *vm, struct SlyzVal *args, uint16_t argc) {
     if (argc < 2 || args[0].type != SLYZ_T_STR || !args[0].u.obj ||
         args[1].type != SLYZ_T_STR || !args[1].u.obj) {
@@ -483,12 +516,7 @@ static struct SlyzVal bif_split(struct Slyz3Vm *vm, struct SlyzVal *args, uint16
         while (k < pl && s[i + k] == sep[k]) k++;
         if (k == pl) {
             struct SlyzVal item = v_new_str(vm, s + start, (uint32_t)(i - start));
-            struct SlyzObj *o = arr.u.obj;
-            if (o->len < o->cap) {
-                ((struct SlyzVal *)o->data)[o->len++] = item;
-            } else {
-                v_release(vm, item);
-            }
+            arr_append_val(vm, &arr, item);
             i += pl;
             start = i;
         } else {
@@ -496,9 +524,7 @@ static struct SlyzVal bif_split(struct Slyz3Vm *vm, struct SlyzVal *args, uint16
         }
     }
     struct SlyzVal item = v_new_str(vm, s + start, (uint32_t)(sl - start));
-    struct SlyzObj *o = arr.u.obj;
-    if (o->len < o->cap) ((struct SlyzVal *)o->data)[o->len++] = item;
-    else v_release(vm, item);
+    arr_append_val(vm, &arr, item);
     return arr;
 }
 
@@ -542,6 +568,25 @@ static struct SlyzVal bif_str_at(struct Slyz3Vm *vm, struct SlyzVal *args, uint1
     uint32_t n = args[0].u.obj->len;
     if (idx < 0 || (uint64_t)idx >= n) return v_new_str(vm, "", 0);
     return v_new_str(vm, (const char *)args[0].u.obj->data + idx, 1);
+}
+
+/* 原始字节访问：百分号解码/二进制协议需要 0..255 的值，不能用
+ * ord（ord 会按 UTF-8 解码首字符，对单独一个字节会得到错误值）。 */
+static struct SlyzVal bif_byte_at(struct Slyz3Vm *vm, struct SlyzVal *args, uint16_t argc) {
+    (void)vm;
+    if (argc < 2 || args[0].type != SLYZ_T_STR || !args[0].u.obj) return v_int(-1);
+    int64_t idx = v_number(&args[1]);
+    uint32_t n = args[0].u.obj->len;
+    if (idx < 0 || (uint64_t)idx >= n) return v_int(-1);
+    const uint8_t *p = (const uint8_t *)args[0].u.obj->data;
+    return v_int((int64_t)p[idx]);
+}
+
+static struct SlyzVal bif_byte_chr(struct Slyz3Vm *vm, struct SlyzVal *args, uint16_t argc) {
+    if (argc < 1) return v_new_str(vm, "", 0);
+    int64_t v = v_number(&args[0]);
+    char c = (char)(uint8_t)(v & 0xFF);
+    return v_new_str(vm, &c, 1);
 }
 
 static struct SlyzVal bif_ord(struct Slyz3Vm *vm, struct SlyzVal *args, uint16_t argc) {
@@ -659,6 +704,8 @@ static struct SlyzVal bif_bif(struct Slyz3Vm *vm, uint16_t id,
         case SLE_BIF_SPLIT:    return bif_split(vm, args, argc);
         case SLE_BIF_JOIN:     return bif_join(vm, args, argc);
         case SLE_BIF_STR_AT:   return bif_str_at(vm, args, argc);
+        case SLE_BIF_BYTE_AT:  return bif_byte_at(vm, args, argc);
+        case SLE_BIF_BYTE_CHR: return bif_byte_chr(vm, args, argc);
         case SLE_BIF_ORD:      return bif_ord(vm, args, argc);
         case SLE_BIF_CHR:      return bif_chr(vm, args, argc);
         case SLE_BIF_HEX:      return bif_radix(vm, args, argc, 16);
@@ -756,13 +803,32 @@ static struct SlyzVal v_add(struct Slyz3Vm *vm, struct SlyzVal a, struct SlyzVal
         return v_int(a.u.i + b.u.i);
     }
 
+    /* 字符串拼接必须按对象长度复制：以前把两侧都渲染进 512 字节
+     * 临时缓冲，XML/HTTP 响应超过 512 字节会被静默截断。 */
     char ba[512], bb[512];
-    int na = v_render(vm, &a, ba, (int)sizeof(ba), 0);
-    int nb = v_render(vm, &b, bb, (int)sizeof(bb), 0);
+    const char *sa = 0;
+    const char *sb = 0;
+    int na = 0, nb = 0;
+
+    if (a.type == SLYZ_T_STR && a.u.obj) {
+        sa = (const char *)a.u.obj->data;
+        na = (int)a.u.obj->len;
+    } else {
+        na = v_render(vm, &a, ba, (int)sizeof(ba), 0);
+        sa = ba;
+    }
+    if (b.type == SLYZ_T_STR && b.u.obj) {
+        sb = (const char *)b.u.obj->data;
+        nb = (int)b.u.obj->len;
+    } else {
+        nb = v_render(vm, &b, bb, (int)sizeof(bb), 0);
+        sb = bb;
+    }
+
     char *buf = (char *)v3_alloc(vm, (uint32_t)(na + nb) + 1);
     if (!buf) return v_nil();
-    if (na) v3_memcpy(buf, ba, (uint32_t)na);
-    if (nb) v3_memcpy(buf + na, bb, (uint32_t)nb);
+    if (na) v3_memcpy(buf, sa, (uint32_t)na);
+    if (nb) v3_memcpy(buf + na, sb, (uint32_t)nb);
     buf[na + nb] = '\0';
     struct SlyzVal r = v_new_str(vm, buf, (uint32_t)(na + nb));
     v3_free(vm, buf);

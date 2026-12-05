@@ -31,6 +31,72 @@
 #include "smp.h"
 #include "apic.h"
 #include "sysreg.h"
+#include "net.h"
+#include "auth.h"
+#include "crypto.h"
+#include "../include/slysfs.h"
+
+/* SlyzFS 句柄关闭（服务进程销毁时回收）。 */
+extern void slyzfs_close(void *fh);
+extern void *slyzfs_open(const char *path, const char *mode);
+extern int   slyzfs_read(void *fh, uint8_t *buf, int n);
+extern int   slyzfs_write(void *fh, const uint8_t *buf, int n);
+extern int   slyzfs_seek(void *fh, uint32_t offset);
+extern int   slyzfs_stat(const char *path, struct SlysDirEntry *out);
+extern int   slyzfs_list_dir(const char *path, struct SlysDirEntry *out, int out_max);
+extern int   slyzfs_mkdir(const char *path);
+extern int   slyzfs_rmdir(const char *path);
+extern int   slyzfs_remove(const char *path);
+extern int   slyzfs_rename(const char *old_path, const char *new_path);
+extern void  slyzfs_set_uid(int uid);
+extern int   slyzfs_get_uid(void);
+
+static char ws_lower_char(char c) {
+    if (c >= 'A' && c <= 'Z') return (char)(c + 32);
+    return c;
+}
+
+static int ws_strncmp_local(const char *a, const char *b, int n) {
+    for (int i = 0; i < n; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca != cb) return (int)ca - (int)cb;
+        if (ca == 0) return 0;
+    }
+    return 0;
+}
+
+static int ws_strnicmp_local(const char *a, const char *b, int n) {
+    for (int i = 0; i < n; i++) {
+        char ca = ws_lower_char(a[i]);
+        char cb = ws_lower_char(b[i]);
+        if (ca != cb) return (int)(unsigned char)ca - (int)(unsigned char)cb;
+        if (ca == 0) return 0;
+    }
+    return 0;
+}
+
+static int proc_strcmp_local(const char *a, const char *b) {
+    while (*a && *b && *a == *b) { a++; b++; }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+static int str_len_local(const char *s) {
+    int n = 0;
+    if (!s) return 0;
+    while (s[n]) n++;
+    return n;
+}
+
+/* 内嵌的 Ring3 服务宿主（build.ps1 打包为带 SaylterServiceHeader 的
+ * 平坦二进制）。WebDAV 程序本身仍在 SlyzFS 上，由宿主通过 FS syscall
+ * 读取，因此可以独立替换。 */
+extern const unsigned char slyzd_blob[];
+extern const unsigned char slyzd_blob_end[];
+
+/* 远程控制被控端镜像（Ring3 rcd，TLS 1.3 PSK 服务端）。 */
+extern const unsigned char rcd_blob[];
+extern const unsigned char rcd_blob_end[];
 
 /* ---------- 串口（shell.c 提供） ---------- */
 extern void kserial_puts(const char *s);
@@ -48,6 +114,7 @@ extern const unsigned char schedtalk_blob_end[];
 
 /* ---------- usermode.asm ---------- */
 extern int  process_enter(struct Process *p);
+extern int  process_enter_frame(struct Process *p, uint64_t frame);
 extern void process_abort_to_kernel(struct Process *p, int status)
     __attribute__((noreturn));
 extern void isr_sched_timer(void);
@@ -112,6 +179,7 @@ struct CpuSched {
     uint32_t deadline;
     int      active;
     int      queue_mode;     /* 1 = 共享队列模式（每进程跑完为止） */
+    int      service_mode;   /* 1 = 常驻服务时间片，用完即回内核 */
     uint32_t tick_budget;
 };
 
@@ -129,6 +197,36 @@ static uint32_t g_cpu_proc_runs[SMP_MAX_CPUS];
 static uint32_t g_timer_ticks;
 static uint32_t g_switches;
 static uint64_t g_uptime_ms;            /* 由 IRQ0 累加的单调毫秒数 */
+
+/* ---------- Ring3 常驻服务状态 ---------- */
+static struct Process *g_service;
+static int      g_service_wanted;
+static uint32_t g_service_wake_ms;
+static uint32_t g_service_restart_ms;
+static char     g_service_share[PROC_SHARE_MAX] = "srv\\webdav";
+static char     g_service_program[128] = "system\\apps\\webdav.slyz3";
+static struct SlysDirEntry g_svc_entries[200];
+
+/* ---------- 远程控制被控端状态 ----------
+ * g_remote_enabled 由 shell 命令控制（对应 etc\remote.cfg 的 enabled）。
+ * 内核只负责能力、注入与 kickall 计数，TLS/画面流全部在 Ring3 rcd。 */
+static struct Process *g_remote;
+static int      g_remote_wanted;
+static uint32_t g_remote_wake_ms;
+static uint32_t g_remote_restart_ms;
+static uint32_t g_remote_kick_seq;
+static uint32_t g_remote_conn;
+static uint32_t g_remote_sessions;
+static uint32_t g_remote_last_error;
+static uint16_t g_remote_port;
+
+extern int g_mx;
+extern int g_my;
+extern void gui_inject_mouse_abs(int x, int y, uint8_t buttons);
+extern void ps2_mouse_post_event(int dx, int dy, int wheel, uint8_t buttons);
+
+extern int rtc_get_date(int *year, int *month, int *day, int *weekday);
+extern int rtc_get_utc(int *hour, int *minute, int *second);
 
 static int cpu_ix(void) {
     int c = smp_current_cpu();
@@ -419,6 +517,19 @@ struct Process *process_create(const char *name, uint32_t quota) {
     p->kernel_stack_top = (uint64_t)(uintptr_t)&g_kstacks[p->pid][PROC_KSTACK_SIZE];
     proc_strcpy(p->name, name ? name : "process", PROC_NAME_MAX);
 
+    /* Ring3 服务字段：普通进程没有能力位，也没有沙箱。 */
+    p->caps = 0;
+    p->fs_uid = 0;
+    p->share_root[0] = '\0';
+    for (int i = 0; i < PROC_FS_FDS; i++) p->fs_fds[i] = 0;
+    for (int i = 0; i < PROC_NET_FDS; i++) p->net_slots[i] = -1;
+    for (int i = 0; i < PROC_VERIFIED_UIDS; i++) {
+        p->verified_uids[i] = 0xFFFFFFFFu;
+        p->verified_exp[i] = 0;
+    }
+    p->auth_fail_count = 0;
+    p->auth_lock_until = 0;
+
     /* 初始用户上下文（首次 iretq 前由 process_enter 使用；之后由
      * 定时器抢占保存/恢复）。 */
     uint8_t *ctx = (uint8_t *)&p->ctx;
@@ -607,6 +718,7 @@ static void __attribute__((noreturn)) sched_return_to_kernel(struct CpuSched *cs
     struct Process *owner = cs->owner ? cs->owner : cs->current;
     cs->active = 0;
     cs->queue_mode = 0;
+    cs->service_mode = 0;
     cpu_set_gs_base(0);
     if (!owner) {
         bsod(0x00000010u, "scheduler lost kernel context");
@@ -666,6 +778,25 @@ static uint64_t sched_tick_common(struct ExcFrame *f, int from_pic) {
     p->user_ss = p->ctx.ss;
     p->user_rflags = p->ctx.rflags;
     p->ticks_run++;
+
+    /* 常驻服务：定时器只能“送回内核”，不能把它当成批处理进程结束。
+     * 下一个空闲点 process_service_poll 会从保存的 ctx 继续。 */
+    if (cs->service_mode) {
+        int expired = 0;
+        if (p->need_resched) {
+            p->need_resched = 0;
+            expired = 1;
+        } else {
+            if (p->slice_left > 0) p->slice_left--;
+            if (p->slice_left == 0) expired = 1;
+        }
+        if (expired) {
+            p->state = PROC_READY;
+            p->slice_left = SCHED_SLICE_TICKS;
+            sched_return_to_kernel(cs, 0);
+        }
+        return 0;
+    }
 
     if (cs->queue_mode) {
         /* 共享队列模式：一个 CPU 只跑一个进程，预算到了就结束它。 */
@@ -737,6 +868,7 @@ int process_run_batch(struct Process **list, int count, uint32_t max_ticks) {
     cs->deadline = g_timer_ticks + (max_ticks ? max_ticks : 1u);
     cs->active = 1;
     cs->queue_mode = 0;
+    cs->service_mode = 0;
 
     for (int i = 0; i < count; i++) {
         struct Process *p = list[i];
@@ -796,6 +928,22 @@ void process_destroy(struct Process *p) {
     for (int i = 0; i < SMP_MAX_CPUS; i++) {
         if (g_cpu_sched[i].current == p) return;
     }
+
+    for (int i = 0; i < PROC_FS_FDS; i++) {
+        if (p->fs_fds[i]) {
+            slyzfs_close(p->fs_fds[i]);
+            p->fs_fds[i] = 0;
+        }
+    }
+    for (int i = 0; i < PROC_NET_FDS; i++) {
+        if (p->net_slots[i] >= 0) {
+            net_tcp_server_close(p->net_slots[i]);
+            p->net_slots[i] = -1;
+        }
+    }
+    p->caps = 0;
+    p->fs_uid = 0;
+    p->share_root[0] = '\0';
 
     if (p->cr3) {
         /* 进程可能刚在别的 CPU 上退出，其 CR3 仍被该 CPU 缓存。
@@ -909,8 +1057,9 @@ uint64_t exception_dispatch(struct ExcFrame *f) {
  * 系统调用
  * ============================================================ */
 
-static int user_range_ok(struct Process *p, uint64_t va, uint64_t len) {
-    if (!p || !p->cr3) return 0;
+static int proc_has_cap(const struct Process *p, uint32_t cap);
+
+static int user_range_ok(struct Process *p, uint64_t va, uint64_t len) {    if (!p || !p->cr3) return 0;
     if (va < USER_BASE || va >= USER_LIMIT) return 0;
     if (len > USER_LIMIT - va) return 0;
     if (len == 0) return 1;
@@ -972,6 +1121,51 @@ static int sys_fb_map(struct Process *p, uint64_t info_va) {
     return 0;
 }
 
+/* SYS_SCREEN_MAP：把屏幕当前合成结果（backbuffer）只读映射进
+ * 被控端进程。与 SYS_FB_MAP 返回同一个 SaylterFbInfo 布局，但：
+ *   - 只允许 PROC_CAP_REMOTE；
+ *   - 映射 backbuffer 而不是 LFB，读取的是完整一帧，不会撕裂；
+ *   - 页面只给 VM_MAP_PRESENT | VM_MAP_USER，没有写权限。 */
+static int sys_screen_map(struct Process *p, uint64_t info_va) {
+    if (!p || !vbe_is_enabled()) return -1;
+    if (!proc_has_cap(p, PROC_CAP_REMOTE)) return -1;
+    if (!user_range_ok(p, info_va, sizeof(struct SaylterFbInfo))) return -1;
+
+    uint32_t w = vbe_current.width;
+    uint32_t h = vbe_current.height;
+    uint32_t pitch = vbe_backbuffer_stride();
+    uint32_t bytes = vbe_backbuffer_bytes();
+    uint64_t phys_base = (uint64_t)vbe_backbuffer_phys();
+    if (!w || !h || !pitch || vbe_current.bpp != 32 || !bytes || !phys_base) {
+        return -1;
+    }
+
+    uint64_t pages = ((uint64_t)bytes + VM_PAGE_SIZE - 1u) / VM_PAGE_SIZE;
+    uint64_t map_size = pages * VM_PAGE_SIZE;
+
+    if (!p->fb_va) {
+        for (uint64_t off = 0; off < map_size; off += VM_PAGE_SIZE) {
+            uint32_t phys = (uint32_t)(phys_base + off);
+            if (!vm_map_page(p->cr3, USER_FB_BASE + off, phys,
+                             VM_MAP_PRESENT | VM_MAP_USER)) {
+                return -1;
+            }
+        }
+        p->fb_va = USER_FB_BASE;
+        p->fb_size = map_size;
+    }
+
+    volatile struct SaylterFbInfo *info =
+        (volatile struct SaylterFbInfo *)(uintptr_t)info_va;
+    info->va = p->fb_va;
+    info->size = p->fb_size;
+    info->width = w;
+    info->height = h;
+    info->pitch = pitch;
+    info->bpp = vbe_current.bpp;
+    return 0;
+}
+
 static uint64_t sys_write(struct Process *p, uint64_t va, uint64_t len) {
     if (!user_range_ok(p, va, len)) {
         return (uint64_t)-1;
@@ -1009,6 +1203,713 @@ static int user_write_buf(struct Process *p, uint64_t va, const char *src, int l
         uint32_t phys = vm_user_phys(p->cr3, va + (uint64_t)i);
         if (!phys) return -1;
         *(char *)(uintptr_t)phys = src[i];
+    }
+    return 0;
+}
+
+/* 从用户地址空间按页拷贝到内核缓冲。 */
+static int user_read_buf(struct Process *p, uint64_t va, const char *dst, int len) {
+    if (!p || len < 0) return -1;
+    if (!user_range_ok(p, va, (uint64_t)len)) return -1;
+    int done = 0;
+    while (done < len) {
+        uint64_t a = va + (uint64_t)done;
+        uint32_t phys = vm_user_phys(p->cr3, a);
+        if (!phys) return -1;
+        uint32_t in_page = (uint32_t)(VM_PAGE_SIZE - (a & (VM_PAGE_SIZE - 1u)));
+        uint32_t chunk = (uint32_t)(len - done);
+        if (chunk > in_page) chunk = in_page;
+        proc_memcpy((void *)(dst + done), (const void *)(uintptr_t)phys, chunk);
+        done += (int)chunk;
+    }
+    return 0;
+}
+
+static void proc_memzero(void *dst, uint32_t len) {
+    uint8_t *p = (uint8_t *)dst;
+    for (uint32_t i = 0; i < len; i++) p[i] = 0;
+}
+
+static int proc_has_cap(const struct Process *p, uint32_t cap) {
+    return p && (p->caps & cap) != 0;
+}
+
+/* ---------- 服务 syscall：文件系统 ---------- */
+
+static int fs_path_take(struct Process *p, uint64_t va, char *out, int cap, int for_write) {
+    char raw[SLYZ_PATH_MAX_BYTES];
+    if (!p || !out || cap < 8) return SAYLTER_EINVAL;
+    if (p->fs_uid > 255u) return SAYLTER_EACCES;
+    int n = user_copy_str(p, va, raw, (int)sizeof(raw));
+    if (n <= 0) return SAYLTER_EINVAL;
+
+    const char *s = raw;
+    while (*s == ' ' || *s == '\t') s++;
+    if (s[0] && s[1] == ':') {
+        if (ws_lower_char(s[0]) != 'c') return SAYLTER_EACCES;
+        s += 2;
+    }
+    while (*s == '\\' || *s == '/') s++;
+
+    int pos = 0;
+    while (*s) {
+        while (*s == '\\' || *s == '/') s++;
+        if (!*s) break;
+
+        char seg[SLYZ_NAME_MAX_BYTES + 1];
+        int sn = 0;
+        while (*s && *s != '\\' && *s != '/') {
+            unsigned char c = (unsigned char)*s++;
+            if (c < 0x20 || c == 0x7F || c == ':') return SAYLTER_EINVAL;
+            if (sn >= SLYZ_NAME_MAX_BYTES) return SAYLTER_ENAMETOOLONG;
+            seg[sn++] = (char)c;
+        }
+        seg[sn] = '\0';
+        if (sn == 0) return SAYLTER_EINVAL;
+        if ((sn == 1 && seg[0] == '.') ||
+            (sn == 2 && seg[0] == '.' && seg[1] == '.')) return SAYLTER_EINVAL;
+        if (pos + 1 + sn >= cap) return SAYLTER_ENAMETOOLONG;
+        if (pos > 0) out[pos++] = '\\';
+        for (int i = 0; i < sn; i++) out[pos++] = seg[i];
+    }
+    out[pos] = '\0';
+    if (pos == 0) return SAYLTER_EINVAL;
+
+    if (p->share_root[0]) {
+        int rl = 0;
+        while (p->share_root[rl]) rl++;
+        if (pos < rl || ws_strncmp_local(out, p->share_root, rl) != 0) return SAYLTER_EACCES;
+        if (pos > rl && out[rl] != '\\') return SAYLTER_EACCES;
+    } else {
+        /* 绑定共享目录之前只允许读取宿主启动必需的配置文件。
+         * 白名单按进程能力区分：WebDAV 宿主只能看自己的配置与
+         * Slyz 程序，远程控制宿主只能看远程配置与配对密钥。
+         * 绝不能把 etc\shadow 暴露给尚未建立沙箱的 Ring3 进程。 */
+        if (for_write) return SAYLTER_EACCES;
+        if (proc_has_cap(p, PROC_CAP_FS_SHARE)) {
+            if (proc_strcmp_local(out, "etc\\webdav.cfg") == 0 ||
+                proc_strcmp_local(out, "system\\apps\\webdav.slyz3") == 0 ||
+                (ws_strncmp_local(out, "srv", 3) == 0 &&
+                 (out[3] == '\0' || out[3] == '\\'))) {
+                return 0;
+            }
+        }
+        if (proc_has_cap(p, PROC_CAP_REMOTE)) {
+            if (proc_strcmp_local(out, "etc\\remote.cfg") == 0 ||
+                proc_strcmp_local(out, "etc\\remote.key") == 0) {
+                return 0;
+            }
+        }
+        return SAYLTER_EACCES;
+    }
+    return 0;
+}
+
+static int fs_fd_alloc(struct Process *p, void *fh) {
+    if (!p || !fh) return SAYLTER_ENOSPC;
+    for (int i = 0; i < PROC_FS_FDS; i++) {
+        if (!p->fs_fds[i]) {
+            p->fs_fds[i] = fh;
+            return i;
+        }
+    }
+    return SAYLTER_ENOSPC;
+}
+
+static void fs_fd_release(struct Process *p, int fd) {
+    if (!p || fd < 0 || fd >= PROC_FS_FDS) return;
+    if (p->fs_fds[fd]) {
+        slyzfs_close(p->fs_fds[fd]);
+        p->fs_fds[fd] = 0;
+    }
+}
+
+static void fs_apply_uid(struct Process *p, int *saved) {
+    *saved = slyzfs_get_uid();
+    slyzfs_set_uid((int)p->fs_uid);
+}
+
+static void fs_restore_uid(int saved) {
+    slyzfs_set_uid(saved);
+}
+
+static void stat_to_user(const struct SlysDirEntry *ent, struct SaylterStat *st) {
+    proc_memzero(st, (uint32_t)sizeof(*st));
+    st->type = ent->type;
+    st->flags = ent->flags;
+    st->size = ent->size;
+    st->modified = ent->modified_ts;
+    st->created = ent->created_ts;
+    st->mode = ent->mode;
+    st->uid = ent->uid;
+    st->gid = ent->gid;
+    int i = 0;
+    while (i < SAYLTER_STAT_NAME_MAX - 1 && ent->name[i]) {
+        st->name[i] = ent->name[i];
+        i++;
+    }
+    st->name[i] = '\0';
+}
+
+static uint64_t sys_fs_open(struct Process *p, uint64_t path_va, uint64_t mode) {
+    char path[SLYZ_PATH_MAX_BYTES];
+    int rc = fs_path_take(p, path_va, path, (int)sizeof(path), mode != 0);
+    if (rc != 0) return (uint64_t)(int64_t)rc;
+    if (mode > 2) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+
+    const char *ms = (mode == 0) ? "r" : (mode == 1 ? "w" : "a");
+    int saved = 0;
+    fs_apply_uid(p, &saved);
+    void *fh = slyzfs_open(path, ms);
+    fs_restore_uid(saved);
+    if (!fh) return (uint64_t)(int64_t)SAYLTER_EACCES;
+
+    int fd = fs_fd_alloc(p, fh);
+    if (fd < 0) {
+        slyzfs_close(fh);
+        return (uint64_t)(int64_t)fd;
+    }
+    return (uint64_t)fd;
+}
+
+static uint64_t sys_fs_read(struct Process *p, uint64_t fd, uint64_t buf_va, uint64_t len) {
+    if (!p || fd >= PROC_FS_FDS || !p->fs_fds[fd]) return (uint64_t)(int64_t)SAYLTER_EBADF;
+    if (len == 0) return 0;
+    if (len > 65536u) len = 65536u;
+    if (!user_range_ok(p, buf_va, len)) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+
+    int saved = 0;
+    fs_apply_uid(p, &saved);
+    int n = slyzfs_read(p->fs_fds[fd], (uint8_t *)(uintptr_t)buf_va, (int)len);
+    fs_restore_uid(saved);
+    if (n < 0) return (uint64_t)(int64_t)SAYLTER_EIO;
+    return (uint64_t)n;
+}
+
+static uint64_t sys_fs_write(struct Process *p, uint64_t fd, uint64_t buf_va, uint64_t len) {
+    if (!p || fd >= PROC_FS_FDS || !p->fs_fds[fd]) return (uint64_t)(int64_t)SAYLTER_EBADF;
+    if (len == 0) return 0;
+    if (len > 65536u) len = 65536u;
+    if (!user_range_ok(p, buf_va, len)) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+
+    int saved = 0;
+    fs_apply_uid(p, &saved);
+    int n = slyzfs_write(p->fs_fds[fd], (const uint8_t *)(uintptr_t)buf_va, (int)len);
+    fs_restore_uid(saved);
+    if (n < 0) return (uint64_t)(int64_t)SAYLTER_EIO;
+    return (uint64_t)n;
+}
+
+static uint64_t sys_fs_seek(struct Process *p, uint64_t fd, uint64_t off) {
+    if (!p || fd >= PROC_FS_FDS || !p->fs_fds[fd]) return (uint64_t)(int64_t)SAYLTER_EBADF;
+    if (off > 0xFFFFFFFFu) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    return slyzfs_seek(p->fs_fds[fd], (uint32_t)off)
+           ? 0 : (uint64_t)(int64_t)SAYLTER_EIO;
+}
+
+static uint64_t sys_fs_stat(struct Process *p, uint64_t path_va, uint64_t out_va) {
+    char path[SLYZ_PATH_MAX_BYTES];
+    int rc = fs_path_take(p, path_va, path, (int)sizeof(path), 0);
+    if (rc != 0) return (uint64_t)(int64_t)rc;
+    if (!user_range_ok(p, out_va, sizeof(struct SaylterStat))) {
+        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    }
+
+    struct SlysDirEntry ent;
+    int saved = 0;
+    fs_apply_uid(p, &saved);
+    int ok = slyzfs_stat(path, &ent);
+    fs_restore_uid(saved);
+    if (!ok) return (uint64_t)(int64_t)SAYLTER_ENOENT;
+
+    struct SaylterStat st;
+    stat_to_user(&ent, &st);
+    if (user_write_buf(p, out_va, (const char *)&st, (int)sizeof(st)) != 0) {
+        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    }
+    return 0;
+}
+
+static uint64_t sys_fs_list(struct Process *p, uint64_t path_va, uint64_t out_va, uint64_t max) {
+    char path[SLYZ_PATH_MAX_BYTES];
+    int rc = fs_path_take(p, path_va, path, (int)sizeof(path), 0);
+    if (rc != 0) return (uint64_t)(int64_t)rc;
+    if (max == 0) return 0;
+    if (max > 200u) max = 200u;
+
+    int saved = 0;
+    fs_apply_uid(p, &saved);
+    int n = slyzfs_list_dir(path, g_svc_entries, (int)max);
+    fs_restore_uid(saved);
+    if (n < 0) return (uint64_t)(int64_t)SAYLTER_ENOENT;
+    if ((uint64_t)n > max) n = (int)max;
+
+    for (int i = 0; i < n; i++) {
+        struct SaylterStat st;
+        stat_to_user(&g_svc_entries[i], &st);
+        uint64_t dst = out_va + (uint64_t)i * sizeof(struct SaylterStat);
+        if (user_write_buf(p, dst, (const char *)&st, (int)sizeof(st)) != 0) {
+            return (uint64_t)(int64_t)SAYLTER_EINVAL;
+        }
+    }
+    return (uint64_t)n;
+}
+
+static uint64_t sys_fs_mkdir(struct Process *p, uint64_t path_va) {
+    char path[SLYZ_PATH_MAX_BYTES];
+    int rc = fs_path_take(p, path_va, path, (int)sizeof(path), 1);
+    if (rc != 0) return (uint64_t)(int64_t)rc;
+    int saved = 0;
+    fs_apply_uid(p, &saved);
+    int ok = slyzfs_mkdir(path);
+    fs_restore_uid(saved);
+    return ok ? 0 : (uint64_t)(int64_t)SAYLTER_EPERM;
+}
+
+static uint64_t sys_fs_rmdir(struct Process *p, uint64_t path_va) {
+    char path[SLYZ_PATH_MAX_BYTES];
+    int rc = fs_path_take(p, path_va, path, (int)sizeof(path), 1);
+    if (rc != 0) return (uint64_t)(int64_t)rc;
+    int saved = 0;
+    fs_apply_uid(p, &saved);
+    int ok = slyzfs_rmdir(path);
+    fs_restore_uid(saved);
+    return ok ? 0 : (uint64_t)(int64_t)SAYLTER_ENOTEMPTY;
+}
+
+static uint64_t sys_fs_remove(struct Process *p, uint64_t path_va) {
+    char path[SLYZ_PATH_MAX_BYTES];
+    int rc = fs_path_take(p, path_va, path, (int)sizeof(path), 1);
+    if (rc != 0) return (uint64_t)(int64_t)rc;
+    int saved = 0;
+    fs_apply_uid(p, &saved);
+    int ok = slyzfs_remove(path);
+    fs_restore_uid(saved);
+    return ok ? 0 : (uint64_t)(int64_t)SAYLTER_EPERM;
+}
+
+static uint64_t sys_fs_rename(struct Process *p, uint64_t old_va, uint64_t new_va) {
+    char a[SLYZ_PATH_MAX_BYTES];
+    char b[SLYZ_PATH_MAX_BYTES];
+    int rc = fs_path_take(p, old_va, a, (int)sizeof(a), 1);
+    if (rc != 0) return (uint64_t)(int64_t)rc;
+    rc = fs_path_take(p, new_va, b, (int)sizeof(b), 1);
+    if (rc != 0) return (uint64_t)(int64_t)rc;
+    int saved = 0;
+    fs_apply_uid(p, &saved);
+    int ok = slyzfs_rename(a, b);
+    fs_restore_uid(saved);
+    return ok ? 0 : (uint64_t)(int64_t)SAYLTER_EPERM;
+}
+
+/* ---------- 服务 syscall：认证 ---------- */
+
+static uint32_t proc_days_from_civil(int y, int m, int d) {
+    int32_t yy = y - (m <= 2 ? 1 : 0);
+    int32_t era = (yy >= 0 ? yy : yy - 399) / 400;
+    uint32_t yoe = (uint32_t)(yy - era * 400);
+    uint32_t mp = (uint32_t)(m + (m > 2 ? -3 : 9));
+    uint32_t doy = (153u * mp + 2u) / 5u + (uint32_t)d - 1u;
+    uint32_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return (uint32_t)(era * 146097 + (int32_t)doe);
+}
+
+static uint32_t proc_rtc_epoch(void) {
+    int y = 0, mo = 0, d = 0, wd = 0;
+    int h = 0, mi = 0, s = 0;
+    if (!rtc_get_date(&y, &mo, &d, &wd)) return 0;
+    if (!rtc_get_utc(&h, &mi, &s)) return 0;
+    if (y < 1970 || y > 2400) return 0;
+    return proc_days_from_civil(y, mo, d) * 86400u +
+           (uint32_t)h * 3600u + (uint32_t)mi * 60u + (uint32_t)s;
+}
+
+static int proc_uid_remember(struct Process *p, int uid) {
+    if (!p || uid < 0 || uid > 255) return 0;
+    uint32_t now = g_uptime_ms;
+    for (int i = 0; i < PROC_VERIFIED_UIDS; i++) {
+        if (p->verified_uids[i] == (uint32_t)uid &&
+            (int32_t)(p->verified_exp[i] - now) > 0) return 1;
+    }
+    int slot = 0;
+    uint32_t oldest = 0xFFFFFFFFu;
+    for (int i = 0; i < PROC_VERIFIED_UIDS; i++) {
+        if (p->verified_uids[i] == 0xFFFFFFFFu) { slot = i; break; }
+        if ((int32_t)(p->verified_exp[i] - oldest) < 0) {
+            oldest = p->verified_exp[i];
+            slot = i;
+        }
+    }
+    p->verified_uids[slot] = (uint32_t)uid;
+    p->verified_exp[slot] = now + 300000u;
+    return 1;
+}
+
+static int proc_uid_is_verified(struct Process *p, int uid) {
+    if (!p) return 0;
+    uint32_t now = g_uptime_ms;
+    for (int i = 0; i < PROC_VERIFIED_UIDS; i++) {
+        if (p->verified_uids[i] == (uint32_t)uid &&
+            (int32_t)(p->verified_exp[i] - now) > 0) return 1;
+    }
+    return 0;
+}
+
+static int proc_user_has_password(const char *name) {
+    int count = auth_user_count();
+    for (int i = 0; i < count; i++) {
+        const struct AuthUser *u = auth_user_at(i);
+        if (!u) continue;
+        if (proc_strcmp_local(u->name, name) == 0) return u->hash[0] != '\0';
+    }
+    return 0;
+}
+
+static uint64_t sys_auth_basic(struct Process *p, uint64_t hdr_va, uint64_t hdr_len) {
+    if (!proc_has_cap(p, PROC_CAP_AUTH)) return (uint64_t)(int64_t)SAYLTER_EPERM;
+    if (hdr_len == 0 || hdr_len > 508u) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+
+    uint32_t now = g_uptime_ms;
+    if (p->auth_lock_until && (int32_t)(now - p->auth_lock_until) < 0) {
+        return (uint64_t)(int64_t)SAYLTER_EAGAIN;
+    }
+
+    char hdr[512];
+    if (user_read_buf(p, hdr_va, hdr, (int)hdr_len) != 0) {
+        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    }
+    hdr[hdr_len] = '\0';
+
+    if (ws_strnicmp_local(hdr, "Basic ", 6) != 0) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    const char *b64 = hdr + 6;
+    while (*b64 == ' ' || *b64 == '\t') b64++;
+
+    uint8_t dec[320];
+    int n = crypto_base64_decode(b64, (uint32_t)str_len_local(b64), dec, (uint32_t)sizeof(dec));
+    if (n <= 0) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+
+    int colon = -1;
+    for (int i = 0; i < n; i++) {
+        if (dec[i] == ':') { colon = i; break; }
+    }
+    if (colon <= 0 || colon >= AUTH_NAME_MAX) {
+        proc_memzero(dec, (uint32_t)sizeof(dec));
+        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    }
+
+    /* 用户名两侧不允许空白；某些客户端会把 Basic 值写成 "Basic  ..."，
+     * 解码后可能带一个前导空格。这里统一去掉，避免把 " root" 当成
+     * 不存在的账户。 */
+    int us = 0;
+    while (us < colon && (dec[us] == ' ' || dec[us] == '\t')) us++;
+    int ue = colon;
+    while (ue > us && (dec[ue - 1] == ' ' || dec[ue - 1] == '\t')) ue--;
+
+    char user[AUTH_NAME_MAX];
+    char pass[160];
+    int ul = ue - us;
+    for (int i = 0; i < ul; i++) user[i] = (char)dec[us + i];
+    user[ul] = '\0';
+    int pl = n - colon - 1;
+    if (pl <= 0 || pl >= (int)sizeof(pass)) {
+        proc_memzero(dec, (uint32_t)sizeof(dec));
+        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    }
+    for (int i = 0; i < pl; i++) pass[i] = (char)dec[colon + 1 + i];
+    pass[pl] = '\0';
+    proc_memzero(dec, (uint32_t)sizeof(dec));
+
+    int uid = auth_verify(user, pass);
+    int has_pw = proc_user_has_password(user);
+    int ok = (uid >= 0 && has_pw);
+    proc_memzero(pass, (uint32_t)sizeof(pass));
+
+    if (!ok) {
+        if (p->auth_fail_count < 255) p->auth_fail_count++;
+        if (p->auth_fail_count >= 5) {
+            p->auth_fail_count = 0;
+            p->auth_lock_until = now + 30000u;
+        }
+        return (uint64_t)(int64_t)SAYLTER_EACCES;
+    }
+
+    p->auth_fail_count = 0;
+    p->auth_lock_until = 0;
+    proc_uid_remember(p, uid);
+    return (uint64_t)(uint32_t)uid;
+}
+
+static uint64_t sys_fs_setuid(struct Process *p, uint64_t uid) {
+    if (!proc_has_cap(p, PROC_CAP_AUTH)) return (uint64_t)(int64_t)SAYLTER_EPERM;
+    if (uid == 0xFFFFu) {
+        p->fs_uid = 0xFFFFu;   /* 主动丢弃凭证，后续 FS 调用一律 EACCES */
+        return 0;
+    }
+    if (uid > 255u) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    if ((uint32_t)uid == p->fs_uid) return 0;
+    if (!proc_uid_is_verified(p, (int)uid)) return (uint64_t)(int64_t)SAYLTER_EACCES;
+    p->fs_uid = (uint32_t)uid;
+    return 0;
+}
+
+static uint64_t sys_service_bind(struct Process *p, uint64_t path_va) {
+    if (!proc_has_cap(p, PROC_CAP_FS_SHARE)) return (uint64_t)(int64_t)SAYLTER_EPERM;
+    if (p->share_root[0]) return (uint64_t)(int64_t)SAYLTER_EPERM;   /* 只允许绑定一次 */
+    char path[SLYZ_PATH_MAX_BYTES];
+    int rc = fs_path_take(p, path_va, path, (int)sizeof(path), 0);
+    if (rc != 0) return (uint64_t)(int64_t)rc;
+
+    /* 服务只允许把共享根设在 srv 子树，避免配置被篡改后把 etc
+     * 或 home 暴露给网络。 */
+    if (ws_strncmp_local(path, "srv", 3) != 0) return (uint64_t)(int64_t)SAYLTER_EACCES;
+    if (path[3] != '\0' && path[3] != '\\') return (uint64_t)(int64_t)SAYLTER_EACCES;
+
+    struct SlysDirEntry ent;
+    int saved = 0;
+    fs_apply_uid(p, &saved);
+    int ok = slyzfs_stat(path, &ent);
+    fs_restore_uid(saved);
+    if (!ok || ent.type != 2) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+
+    proc_memzero(p->share_root, PROC_SHARE_MAX);
+    int i = 0;
+    while (path[i] && i < PROC_SHARE_MAX - 1) {
+        p->share_root[i] = path[i];
+        i++;
+    }
+    p->share_root[i] = '\0';
+    /* 沙箱生效的同时丢弃 root 凭证：之后必须先通过 SYS_AUTH_BASIC
+     * 认证并 SYS_FS_SETUID，才能再次访问文件。 */
+    p->fs_uid = 0xFFFFu;
+    return 0;
+}
+
+/* ---------- 服务 syscall：TCP ---------- */
+
+static int net_fd_alloc(struct Process *p, int slot) {
+    for (int i = 0; i < PROC_NET_FDS; i++) {
+        if (p->net_slots[i] < 0) {
+            p->net_slots[i] = slot;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int net_fd_slot(struct Process *p, uint64_t fd) {
+    if (!p || fd >= PROC_NET_FDS) return -1;
+    return p->net_slots[fd];
+}
+
+static uint64_t sys_net_listen(struct Process *p, uint64_t port) {
+    if (!proc_has_cap(p, PROC_CAP_NET)) return (uint64_t)(int64_t)SAYLTER_EPERM;
+    /* WebDAV 必须先绑定共享目录才允许监听（把网络服务锁在沙箱里）。
+     * 远程控制被控端没有文件共享面，用 PROC_CAP_REMOTE 单独放行。 */
+    if (!p->share_root[0] && !proc_has_cap(p, PROC_CAP_REMOTE)) {
+        return (uint64_t)(int64_t)SAYLTER_EPERM;
+    }
+    if (port < 1024u || port > 65535u) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    net_poll();
+    if (net_tcp_listen_ex((uint16_t)port, p->pid) != 0) {
+        return (uint64_t)(int64_t)SAYLTER_EIO;
+    }
+    p->net_listen_port = (uint16_t)port;
+    return 0;
+}
+
+static uint64_t sys_net_accept(struct Process *p) {
+    if (!proc_has_cap(p, PROC_CAP_NET)) return (uint64_t)(int64_t)SAYLTER_EPERM;
+    if (!p->net_listen_port) return (uint64_t)(int64_t)SAYLTER_EAGAIN;
+    net_poll();
+    for (int i = 0; i < NET_TCP_SERVER_MAX; i++) {
+        if (!net_tcp_server_active(i)) continue;
+        if (!net_tcp_server_readable(i)) continue;
+        /* 连接槽必须属于本进程监听的端口，防止另一个服务
+         * （WebDAV / 远程控制）accept 到不属于自己的会话。 */
+        if (net_tcp_server_local_port(i) != (int)p->net_listen_port) continue;
+
+        int used = 0;
+        for (int k = 0; k < PROC_NET_FDS; k++) {
+            if (p->net_slots[k] == i) { used = 1; break; }
+        }
+        if (used) continue;
+
+        int fd = net_fd_alloc(p, i);
+        if (fd < 0) return (uint64_t)(int64_t)SAYLTER_ENOSPC;
+        return (uint64_t)fd;
+    }
+    return (uint64_t)(int64_t)SAYLTER_EAGAIN;
+}
+
+static uint64_t sys_net_recv(struct Process *p, uint64_t fd, uint64_t buf_va, uint64_t len) {
+    int slot = net_fd_slot(p, fd);
+    if (slot < 0) return (uint64_t)(int64_t)SAYLTER_EBADF;
+    if (len == 0) return 0;
+    if (len > 8192u) len = 8192u;
+    if (!user_range_ok(p, buf_va, len)) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+
+    net_poll();
+    int n = net_tcp_server_recv(slot, (void *)(uintptr_t)buf_va, (uint32_t)len);
+    if (n > 0) return (uint64_t)n;
+    if (n == 0) return 0;
+    return (uint64_t)(int64_t)SAYLTER_EIO;
+}
+
+static uint64_t sys_net_send(struct Process *p, uint64_t fd, uint64_t buf_va, uint64_t len) {
+    int slot = net_fd_slot(p, fd);
+    if (slot < 0) return (uint64_t)(int64_t)SAYLTER_EBADF;
+    if (len == 0) return 0;
+    if (len > 8192u) len = 8192u;
+    if (!user_range_ok(p, buf_va, len)) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+
+    static uint8_t net_tx_buf[8192];
+    if (user_read_buf(p, buf_va, (const char *)net_tx_buf, (int)len) != 0) {
+        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    }
+    int n = net_tcp_server_send(slot, net_tx_buf, (uint32_t)len, 5000u);
+    if (n < 0) return (uint64_t)(int64_t)SAYLTER_EIO;
+    return (uint64_t)n;
+}
+
+static uint64_t sys_net_close(struct Process *p, uint64_t fd) {
+    int slot = net_fd_slot(p, fd);
+    if (slot < 0) return (uint64_t)(int64_t)SAYLTER_EBADF;
+    net_tcp_server_close(slot);
+    p->net_slots[fd] = -1;
+    return 0;
+}
+
+static uint64_t sys_net_peer(struct Process *p, uint64_t fd, uint64_t out_va) {
+    int slot = net_fd_slot(p, fd);
+    if (slot < 0) return (uint64_t)(int64_t)SAYLTER_EBADF;
+    if (!user_range_ok(p, out_va, sizeof(struct SaylterPeer))) {
+        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    }
+    struct SaylterPeer peer;
+    proc_memzero(&peer, (uint32_t)sizeof(peer));
+    net_tcp_server_peer(slot, &peer.ip, &peer.port);
+    if (user_write_buf(p, out_va, (const char *)&peer, (int)sizeof(peer)) != 0) {
+        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    }
+    return 0;
+}
+
+/* ---------- 远程控制：输入与状态 ---------- */
+
+static int remote_clamp_axis(int v, int limit) {
+    if (v < 0) return 0;
+    if (limit > 0 && v > limit) return limit;
+    return v;
+}
+
+static uint64_t sys_input_mouse(struct Process *p, uint64_t x, uint64_t y,
+                                uint64_t buttons, uint64_t wheel) {
+    if (!proc_has_cap(p, PROC_CAP_REMOTE)) {
+        return (uint64_t)(int64_t)SAYLTER_EPERM;
+    }
+    int tx = (int)(int32_t)(uint32_t)x;
+    int ty = (int)(int32_t)(uint32_t)y;
+    if (tx < 0) tx = g_mx;
+    if (ty < 0) ty = g_my;
+    /* 光标图片 16x24：允许到达的最右/最下位置要预留自身尺寸。 */
+    int max_x = (int)vbe_current.width - 16;
+    int max_y = (int)vbe_current.height - 24;
+    tx = remote_clamp_axis(tx, max_x);
+    ty = remote_clamp_axis(ty, max_y);
+    gui_inject_mouse_abs(tx, ty, (uint8_t)(buttons & 0x07u));
+
+    int w = (int)(int32_t)(uint32_t)wheel;
+    if (w != 0) {
+        if (w > 127) w = 127;
+        if (w < -127) w = -127;
+        ps2_mouse_post_event(0, 0, w, (uint8_t)(buttons & 0x07u));
+    }
+    return 0;
+}
+
+static uint64_t sys_input_key(struct Process *p, uint64_t sc, uint64_t down,
+                              uint64_t extended) {
+    if (!proc_has_cap(p, PROC_CAP_REMOTE)) {
+        return (uint64_t)(int64_t)SAYLTER_EPERM;
+    }
+    /* 扫描码必须是 Set 1 的 7 位码；0x80 以上由 down 参数表达。
+     * 这避免控制端直接注入释放位或伪造 E0 前缀序列。 */
+    if (sc == 0 || sc > 0x7Fu) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    kb_inject_scancode((uint8_t)sc, down != 0, extended != 0);
+    return 0;
+}
+
+static uint64_t sys_remote_stat(struct Process *p, uint64_t mode, uint64_t va) {
+    if (!proc_has_cap(p, PROC_CAP_REMOTE)) {
+        return (uint64_t)(int64_t)SAYLTER_EPERM;
+    }
+    if (!user_range_ok(p, va, sizeof(struct RrpStatus))) {
+        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    }
+
+    if (mode == 1) {
+        struct RrpStatus in;
+        if (user_read_buf(p, va, (char *)&in, (int)sizeof(in)) != 0) {
+            return (uint64_t)(int64_t)SAYLTER_EINVAL;
+        }
+        g_remote_conn = in.connected ? 1u : 0u;
+        g_remote_sessions = in.sessions;
+        g_remote_last_error = in.last_error;
+        return 0;
+    }
+
+    struct RrpStatus out;
+    proc_memzero(&out, (uint32_t)sizeof(out));
+    out.supported = 1;
+    out.enabled = (g_remote_wanted && g_remote &&
+                   (g_remote->state == PROC_READY ||
+                    g_remote->state == PROC_RUNNING)) ? 1u : 0u;
+    out.connected = g_remote_conn;
+    out.sessions = g_remote_sessions;
+    out.kicked = g_remote_kick_seq;
+    out.last_error = g_remote_last_error;
+    out.kick_seq = g_remote_kick_seq;
+    if (user_write_buf(p, va, (const char *)&out, (int)sizeof(out)) != 0) {
+        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    }
+    return 0;
+}
+
+static uint64_t sys_remote_kickall(struct Process *p) {
+    if (!proc_has_cap(p, PROC_CAP_REMOTE)) {
+        return (uint64_t)(int64_t)SAYLTER_EPERM;
+    }
+    return (uint64_t)process_remote_kickall();
+}
+
+/* ---------- 服务让出 ---------- */
+
+static uint64_t sys_service_yield(struct CpuSched *cs, struct Process *p,
+                                  struct SysFrame *f, uint32_t wait_ms) {
+    if (p && cs->service_mode) {
+        ctx_from_sys(&p->ctx, f);
+        p->user_rip = p->ctx.rip;
+        p->user_rsp = p->ctx.rsp;
+        p->user_cs = p->ctx.cs;
+        p->user_ss = p->ctx.ss;
+        p->user_rflags = p->ctx.rflags;
+        p->state = PROC_READY;
+        p->slice_left = SCHED_SLICE_TICKS;
+        if (wait_ms) g_service_wake_ms = g_uptime_ms + wait_ms;
+        sched_return_to_kernel(cs, 0);
+        return 0;
+    }
+    /* 普通前台进程调用时退化为普通 yield。 */
+    f->rax = 0;
+    if (p && cs->active) {
+        p->need_resched = 1;
+        struct Process *next = sched_pick_next(cs, p);
+        if (next) {
+            ctx_from_sys(&p->ctx, f);
+            p->state = PROC_READY;
+            return sched_switch_to(cs, next);
+        }
+        p->need_resched = 0;
     }
     return 0;
 }
@@ -1121,16 +2022,136 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
         break;
     }
 
+    case SYS_SERVICE_YIELD:
+        return sys_service_yield(cs, p, f, 0);
+
+    case SYS_SERVICE_WAIT:
+        return sys_service_yield(cs, p, f, (uint32_t)f->rdi);
+
+    case SYS_TIME_EPOCH:
+        f->rax = (uint64_t)proc_rtc_epoch();
+        break;
+
+    case SYS_AUTH_BASIC:
+        f->rax = sys_auth_basic(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_FS_SETUID:
+        f->rax = sys_fs_setuid(p, f->rdi);
+        break;
+
+    case SYS_SERVICE_BIND:
+        f->rax = sys_service_bind(p, f->rdi);
+        break;
+
+    case SYS_FS_OPEN:
+        f->rax = sys_fs_open(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_FS_READ:
+        f->rax = sys_fs_read(p, f->rdi, f->rsi, f->rdx);
+        break;
+
+    case SYS_FS_WRITE:
+        f->rax = sys_fs_write(p, f->rdi, f->rsi, f->rdx);
+        break;
+
+    case SYS_FS_SEEK:
+        f->rax = sys_fs_seek(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_FS_CLOSE:
+        if (p && f->rdi < PROC_FS_FDS && p->fs_fds[f->rdi]) {
+            fs_fd_release(p, (int)f->rdi);
+            f->rax = 0;
+        } else {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EBADF;
+        }
+        break;
+
+    case SYS_FS_STAT:
+        f->rax = sys_fs_stat(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_FS_LIST:
+        f->rax = sys_fs_list(p, f->rdi, f->rsi, f->rdx);
+        break;
+
+    case SYS_FS_MKDIR:
+        f->rax = sys_fs_mkdir(p, f->rdi);
+        break;
+
+    case SYS_FS_RMDIR:
+        f->rax = sys_fs_rmdir(p, f->rdi);
+        break;
+
+    case SYS_FS_REMOVE:
+        f->rax = sys_fs_remove(p, f->rdi);
+        break;
+
+    case SYS_FS_RENAME:
+        f->rax = sys_fs_rename(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_NET_LISTEN:
+        f->rax = sys_net_listen(p, f->rdi);
+        break;
+
+    case SYS_NET_ACCEPT:
+        f->rax = sys_net_accept(p);
+        break;
+
+    case SYS_NET_RECV:
+        f->rax = sys_net_recv(p, f->rdi, f->rsi, f->rdx);
+        break;
+
+    case SYS_NET_SEND:
+        f->rax = sys_net_send(p, f->rdi, f->rsi, f->rdx);
+        break;
+
+    case SYS_NET_CLOSE:
+        f->rax = sys_net_close(p, f->rdi);
+        break;
+
+    case SYS_NET_PEER:
+        f->rax = sys_net_peer(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SCREEN_MAP:
+        f->rax = (uint64_t)(int64_t)sys_screen_map(p, f->rdi);
+        break;
+
+    case SYS_INPUT_MOUSE:
+        f->rax = sys_input_mouse(p, f->rdi, f->rsi, f->rdx, f->r10);
+        break;
+
+    case SYS_INPUT_KEY:
+        f->rax = sys_input_key(p, f->rdi, f->rsi, f->rdx);
+        break;
+
+    case SYS_REMOTE_STAT:
+        f->rax = sys_remote_stat(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_REMOTE_KICKALL:
+        f->rax = sys_remote_kickall(p);
+        break;
+
     case SYS_SBRK: {
         /* 用户堆增长：只允许在 USER_HEAP_BASE..USER_HEAP_LIMIT 之间
          * 正向扩展；每页来自帧池并按进程配额计费。 */
         uint64_t delta = f->rdi;
-        if (!p || delta == 0 || delta > (uint64_t)USER_HEAP_LIMIT) {
+        if (!p || delta > (uint64_t)USER_HEAP_LIMIT) {
             f->rax = (uint64_t)-1;
             break;
         }
         uint64_t old = p->heap_brk;
         if (old < USER_HEAP_BASE || old > USER_HEAP_LIMIT) old = USER_HEAP_BASE;
+        /* delta == 0：查询当前断点，供用户态堆分配器初始化。 */
+        if (delta == 0) {
+            f->rax = old;
+            break;
+        }
         uint64_t want = old + delta;
         if (want < old || want > USER_HEAP_LIMIT) {
             f->rax = (uint64_t)-1;
@@ -1558,5 +2579,385 @@ int process_schedtest(void) {
     process_destroy(boom);
     return ok;
 }
+
+/* ============================================================
+ * Ring3 常驻服务
+ * ============================================================ */
+
+/* 在服务进程的内核栈顶按 ctx 重建完整 iret 帧。服务每次被唤醒都
+ * 从保存的通用寄存器继续，而不是重新从入口执行。 */
+static uint64_t service_build_frame(struct Process *p) {
+    uint64_t *sp = (uint64_t *)(uintptr_t)p->kernel_stack_top;
+    *(--sp) = p->ctx.ss;
+    *(--sp) = p->ctx.rsp;
+    *(--sp) = p->ctx.rflags;
+    *(--sp) = p->ctx.cs;
+    *(--sp) = p->ctx.rip;
+    *(--sp) = 0;
+    *(--sp) = 0;
+    *(--sp) = p->ctx.r15;
+    *(--sp) = p->ctx.r14;
+    *(--sp) = p->ctx.r13;
+    *(--sp) = p->ctx.r12;
+    *(--sp) = p->ctx.r11;
+    *(--sp) = p->ctx.r10;
+    *(--sp) = p->ctx.r9;
+    *(--sp) = p->ctx.r8;
+    *(--sp) = p->ctx.rbp;
+    *(--sp) = p->ctx.rdi;
+    *(--sp) = p->ctx.rsi;
+    *(--sp) = p->ctx.rdx;
+    *(--sp) = p->ctx.rcx;
+    *(--sp) = p->ctx.rbx;
+    *(--sp) = p->ctx.rax;
+    return (uint64_t)(uintptr_t)sp;
+}
+
+static int service_zero_bss(struct Process *p, uint32_t image_size, uint32_t bss_size) {
+    uint64_t start = USER_BASE + image_size;
+    uint64_t end = start + bss_size;
+    for (uint64_t va = start; va < end; ) {
+        uint64_t page = va & ~(uint64_t)(VM_PAGE_SIZE - 1u);
+        if (!vm_user_page_present(p->cr3, page)) {
+            if (!process_map_page(p, page)) return 0;
+        }
+        uint32_t phys = vm_user_phys(p->cr3, va);
+        if (!phys) return 0;
+        uint32_t in_page = (uint32_t)(VM_PAGE_SIZE - (va & (VM_PAGE_SIZE - 1u)));
+        uint32_t chunk = (uint32_t)(end - va);
+        if (chunk > in_page) chunk = in_page;
+        proc_memzero((void *)(uintptr_t)phys, chunk);
+        va += chunk;
+    }
+    return 1;
+}
+
+/* 创建服务进程；blob 指向 SaylterServiceHeader + 平坦镜像。 */
+static struct Process *service_spawn(const uint8_t *blob, uint32_t blob_size,
+                                     const char *name, const char *share_root,
+                                     uint32_t caps) {
+    if (!blob || blob_size < sizeof(struct SaylterServiceHeader)) return 0;
+
+    const struct SaylterServiceHeader *hdr =
+        (const struct SaylterServiceHeader *)blob;
+    static const uint8_t magic[8] = {
+        SAYLTER_SVC_MAGIC0, SAYLTER_SVC_MAGIC1, SAYLTER_SVC_MAGIC2, SAYLTER_SVC_MAGIC3,
+        SAYLTER_SVC_MAGIC4, SAYLTER_SVC_MAGIC5, SAYLTER_SVC_MAGIC6, SAYLTER_SVC_MAGIC7
+    };
+    for (int i = 0; i < 8; i++) {
+        if (hdr->magic[i] != magic[i]) return 0;
+    }
+    if (hdr->version != 1) return 0;
+    if (hdr->header_size != (uint32_t)sizeof(struct SaylterServiceHeader)) return 0;
+    if (hdr->load_addr != (uint64_t)USER_BASE) return 0;
+    if (hdr->image_size == 0 || hdr->image_size > (8u * 1024u * 1024u)) return 0;
+    if (hdr->bss_size > (8u * 1024u * 1024u)) return 0;
+    if (hdr->entry_offset >= hdr->image_size) return 0;
+    if (sizeof(struct SaylterServiceHeader) + hdr->image_size > blob_size) return 0;
+
+    struct Process *p = process_create(name ? name : "service", 8u * 1024u * 1024u);
+    if (!p) return 0;
+
+    p->caps = caps;
+    p->fs_uid = 0;
+    /* 沙箱在宿主显式调用 SYS_SERVICE_BIND 时才生效；启动阶段还要
+     * 读取 etc\webdav.cfg 与 system\apps\webdav.slyz3。 */
+    p->share_root[0] = '\0';
+    (void)share_root;
+
+    const uint8_t *image = blob + sizeof(struct SaylterServiceHeader);
+    if (!process_load_image(p, image, hdr->image_size)) {
+        process_destroy(p);
+        return 0;
+    }
+    if (hdr->bss_size && !service_zero_bss(p, hdr->image_size, hdr->bss_size)) {
+        process_destroy(p);
+        return 0;
+    }
+
+    p->user_rip = USER_BASE + hdr->entry_offset;
+    p->ctx.rip = p->user_rip;
+    p->ctx.rsp = p->user_rsp;
+    p->ctx.cs = p->user_cs;
+    p->ctx.ss = p->user_ss;
+    p->ctx.rflags = p->user_rflags;
+    p->state = PROC_READY;
+    return p;
+}
+
+int process_service_start(const uint8_t *blob, uint32_t blob_size,
+                          const char *name, const char *share_root) {
+    if (!g_ready) return -1;
+    if (g_service) return g_service->pid;
+
+    if (share_root) {
+        proc_memzero(g_service_share, PROC_SHARE_MAX);
+        int i = 0;
+        while (share_root[i] && i < PROC_SHARE_MAX - 1) {
+            g_service_share[i] = share_root[i];
+            i++;
+        }
+        g_service_share[i] = '\0';
+    }
+
+    g_service = service_spawn(blob, blob_size, name, g_service_share,
+                              PROC_CAP_NET | PROC_CAP_FS_SHARE | PROC_CAP_AUTH);
+    if (!g_service) {
+        printk("[SERVICE] cannot start %s\n", name ? name : "service");
+        return -1;
+    }
+    g_service_wanted = 1;
+    g_service_wake_ms = 0;
+    g_service_restart_ms = 0;
+    printk("[SERVICE] %s pid=%d running in ring3\n",
+           name ? name : "service", g_service->pid);
+    return g_service->pid;
+}
+
+int process_service_start_embedded(const char *name, const char *share_root) {
+    uint32_t len = (uint32_t)(slyzd_blob_end - slyzd_blob);
+    return process_service_start(slyzd_blob, len, name, share_root);
+}
+
+/* 进入一次 Ring3 常驻服务时间片。服务通过 YIELD/WAIT 或定时器
+ * 抢占回到内核，返回后进程状态由调用方决定是否重启。 */
+static void service_enter(struct CpuSched *cs, struct Process *p) {
+    net_poll();
+
+    static struct Process *svc_list[1];
+    svc_list[0] = p;
+
+    cs->list = svc_list;
+    cs->count = 1;
+    cs->owner = p;
+    cs->deadline = 0xFFFFFFFFu;
+    cs->active = 1;
+    cs->queue_mode = 0;
+    cs->service_mode = 1;
+    cs->current = p;
+
+    p->kernel_cr3 = proc_read_cr3();
+    p->state = PROC_RUNNING;
+    p->slice_left = SCHED_SLICE_TICKS;
+    p->need_resched = 0;
+
+    cpu_fpu_load(p->fpu);
+    tss_set_rsp0(p->kernel_stack_top);
+    cpu_set_gs_base(p->teb_va);
+
+    uint64_t frame = service_build_frame(p);
+    int status = process_enter_frame(p, frame);
+    (void)status;
+
+    cpu_set_gs_base(0);
+    cs->current = 0;
+    cs->active = 0;
+    cs->list = 0;
+    cs->count = 0;
+    cs->owner = 0;
+    cs->service_mode = 0;
+
+    if (p->state == PROC_RUNNING) p->state = PROC_READY;
+}
+
+/* WebDAV 服务：原有单服务逻辑，返回 1 表示本次运行过。 */
+static int service_poll_webdav(struct CpuSched *cs, uint32_t now) {
+    if (g_service && (g_service->state == PROC_EXITED ||
+                      g_service->state == PROC_FAULTED)) {
+        printk("[SERVICE] restarting after exit state=%d code=%d\n",
+               g_service->state, g_service->exit_code);
+        if (g_service->net_listen_port) {
+            net_tcp_unlisten_port(g_service->net_listen_port);
+        }
+        process_destroy(g_service);
+        g_service = 0;
+        g_service_restart_ms = now + 2000u;
+        return 0;
+    }
+
+    if (!g_service) {
+        if (now < g_service_restart_ms) return 0;
+        uint32_t len = (uint32_t)(slyzd_blob_end - slyzd_blob);
+        g_service = service_spawn(slyzd_blob, len, "webdavd", g_service_share,
+                                  PROC_CAP_NET | PROC_CAP_FS_SHARE | PROC_CAP_AUTH);
+        if (!g_service) {
+            g_service_restart_ms = now + 5000u;
+            return 0;
+        }
+        g_service_wake_ms = 0;
+        printk("[SERVICE] webdavd restarted pid=%d\n", g_service->pid);
+        return 0;
+    }
+
+    if (g_service->state != PROC_READY) return 0;
+    if (g_service_wake_ms && (int32_t)(now - g_service_wake_ms) < 0) return 0;
+    g_service_wake_ms = 0;
+
+    service_enter(cs, g_service);
+    if (g_service->state == PROC_EXITED || g_service->state == PROC_FAULTED) {
+        g_service_restart_ms = g_uptime_ms + 2000u;
+    }
+    return 1;
+}
+
+/* 远程控制被控端：崩溃后自动重启，未到唤醒时间时把时间片让给 WebDAV。 */
+static int service_poll_remote(struct CpuSched *cs, uint32_t now) {
+    if (g_remote && (g_remote->state == PROC_EXITED ||
+                     g_remote->state == PROC_FAULTED)) {
+        /* 先摘掉监听并销毁，再进入 2 秒重启退避；避免死进程在退避
+         * 窗口内继续接收新连接或占用端口。 */
+        printk("[REMOTE] rcd exit state=%d code=%d, restarting\n",
+               g_remote->state, g_remote->exit_code);
+        if (g_remote->net_listen_port) {
+            net_tcp_unlisten_port(g_remote->net_listen_port);
+        }
+        process_destroy(g_remote);
+        g_remote = 0;
+        g_remote_conn = 0;
+        g_remote_restart_ms = now + 2000u;
+        return 0;
+    }
+
+    if (!g_remote) {
+        if (now < g_remote_restart_ms) return 0;
+        uint32_t len = (uint32_t)(rcd_blob_end - rcd_blob);
+        g_remote = service_spawn(rcd_blob, len, "rcd", 0,
+                                 PROC_CAP_NET | PROC_CAP_REMOTE);
+        if (!g_remote) {
+            g_remote_restart_ms = now + 5000u;
+            return 0;
+        }
+        g_remote_wake_ms = 0;
+        printk("[REMOTE] rcd restarted pid=%d\n", g_remote->pid);
+        return 0;
+    }
+
+    if (g_remote->state != PROC_READY) return 0;
+    if (g_remote_wake_ms && (int32_t)(now - g_remote_wake_ms) < 0) return 0;
+    g_remote_wake_ms = 0;
+
+    service_enter(cs, g_remote);
+    if (g_remote->state == PROC_EXITED || g_remote->state == PROC_FAULTED) {
+        g_remote_restart_ms = g_uptime_ms + 2000u;
+    }
+    return 1;
+}
+
+void process_service_poll(void) {
+    if (smp_current_cpu() != 0) return;
+
+    struct CpuSched *cs = cpu_sched();
+    if (cs->active) return;
+
+    uint32_t now = g_uptime_ms;
+
+    /* 远程控制被控端需要稳定的帧节奏，优先拿时间片；它未到唤醒时间
+     * 时再让 WebDAV 运行。两者各自独立重启，互不拖垮。 */
+    if (g_remote_wanted && service_poll_remote(cs, now)) return;
+    if (g_service_wanted) service_poll_webdav(cs, now);
+}
+
+int process_service_running(void) {
+    if (!g_service_wanted || !g_service) return 0;
+    return g_service->state == PROC_READY || g_service->state == PROC_RUNNING;
+}
+
+int process_service_pid(void) {
+    return g_service ? g_service->pid : -1;
+}
+
+void process_service_stop(void) {
+    g_service_wanted = 0;
+    if (g_service && g_service->net_listen_port) {
+        net_tcp_unlisten_port(g_service->net_listen_port);
+    }
+    if (g_service) {
+        process_destroy(g_service);
+        g_service = 0;
+    }
+    g_service_wake_ms = 0;
+    g_service_restart_ms = 0;
+}
+
+/* ============================================================
+ * 远程控制被控端（rcd）Supervisor
+ * ============================================================ */
+
+int process_remote_start_embedded(uint16_t port) {
+    if (!g_ready) return -1;
+    if (port < RRP_MIN_PORT) port = (uint16_t)RRP_DEFAULT_PORT;
+    g_remote_port = port;
+    if (g_remote) return g_remote->pid;
+
+    uint32_t len = (uint32_t)(rcd_blob_end - rcd_blob);
+    g_remote = service_spawn(rcd_blob, len, "rcd", 0,
+                             PROC_CAP_NET | PROC_CAP_REMOTE);
+    if (!g_remote) {
+        printk("[REMOTE] cannot start rcd service\n");
+        return -1;
+    }
+    g_remote_wanted = 1;
+    g_remote_wake_ms = 0;
+    g_remote_restart_ms = 0;
+    printk("[REMOTE] rcd pid=%d ring3 (port %u)\n",
+           g_remote->pid, (unsigned)port);
+    return g_remote->pid;
+}
+
+int process_remote_running(void) {
+    if (!g_remote_wanted || !g_remote) return 0;
+    return g_remote->state == PROC_READY || g_remote->state == PROC_RUNNING;
+}
+
+int process_remote_pid(void) {
+    return g_remote ? g_remote->pid : -1;
+}
+
+void process_remote_stop(void) {
+    g_remote_wanted = 0;
+    kb_flush();
+    if (g_remote && g_remote->net_listen_port) {
+        net_tcp_unlisten_port(g_remote->net_listen_port);
+    } else if (g_remote_port) {
+        net_tcp_unlisten_port(g_remote_port);
+    }
+    if (g_remote) {
+        process_destroy(g_remote);
+        g_remote = 0;
+    }
+    g_remote_wake_ms = 0;
+    g_remote_restart_ms = 0;
+    g_remote_conn = 0;
+}
+
+uint32_t process_remote_kickall(void) {
+    g_remote_kick_seq++;
+    /* 控制端可能正按着 Shift/Ctrl/Alt；断开时复位键盘状态，
+     * 避免本地输入被残留修饰键影响。 */
+    kb_flush();
+    return g_remote_kick_seq;
+}
+
+void process_remote_note(int connected, uint32_t sessions, uint32_t last_error) {
+    g_remote_conn = connected ? 1u : 0u;
+    g_remote_sessions = sessions;
+    g_remote_last_error = last_error;
+}
+
+void process_service_set_program(const char *path) {
+    if (!path) return;
+    proc_memzero(g_service_program, (uint32_t)sizeof(g_service_program));
+    int i = 0;
+    while (path[i] && i < (int)sizeof(g_service_program) - 1) {
+        g_service_program[i] = path[i];
+        i++;
+    }
+    g_service_program[i] = '\0';
+}
+
+const char *process_service_program(void) {
+    return g_service_program;
+}
+
 
 

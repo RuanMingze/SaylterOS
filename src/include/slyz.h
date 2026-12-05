@@ -270,6 +270,34 @@
 #define SLE_SYS_IMG_DRAW_CIRCLE  98u  /* (handle, cx, cy, r)   */
 #define SLE_SYS_IMG_FREE         99u  /* (handle)              */
 
+/* ============================================================
+ * 网络服务与流式文件（Ring3 WebDAV 服务宿主使用）
+ * ------------------------------------------------------------
+ * 这些编号只在内核授予 PROC_CAP_NET / PROC_CAP_FS_SHARE /
+ * PROC_CAP_AUTH 的服务进程里生效；普通应用调用会被拒绝。
+ * 字符串一律按长度处理，可以承载二进制 HTTP 正文。
+ * ============================================================ */
+#define SLE_SYS_NET_LISTEN       3u   /* (port) -> 0 / -errno */
+#define SLE_SYS_NET_ACCEPT       4u   /* () -> fd / -EAGAIN */
+#define SLE_SYS_NET_RECV         5u   /* (fd, max) -> str / nil */
+#define SLE_SYS_NET_SEND         6u   /* (fd, data) -> 发送字节数 / -1 */
+#define SLE_SYS_NET_CLOSE        7u   /* (fd) -> 0 */
+#define SLE_SYS_NET_PEER         8u   /* (fd) -> [ip_text, port] */
+
+#define SLE_SYS_AUTH_BASIC       9u   /* (header) -> uid / -1；拒绝无密码账户 */
+#define SLE_SYS_FS_SETUID        10u  /* (uid) -> 0 / -1；只能切到刚认证过的 uid */
+#define SLE_SYS_SERVICE_BIND     11u  /* (share) -> 0 / -1；设置 FS 沙箱根 */
+
+#define SLE_SYS_FS_OPEN          12u  /* (path, mode) -> fd，mode 0 r / 1 w / 2 a */
+#define SLE_SYS_FS_READ_FD       13u  /* (fd, max) -> str / nil */
+#define SLE_SYS_FS_WRITE_FD      14u  /* (fd, data) -> n / -1 */
+#define SLE_SYS_FS_SEEK          15u  /* (fd, offset) -> 0 / -1 */
+#define SLE_SYS_FS_CLOSE         16u  /* (fd) -> 0 */
+#define SLE_SYS_FS_STAT          17u  /* (path) -> [type, flags, size, mtime, ctime, mode, uid, gid] */
+#define SLE_SYS_FS_LIST_EX       18u  /* (path) -> [[name,type,size,flags,mtime], ...] */
+#define SLE_SYS_TIME_HTTP        19u  /* (epoch) -> RFC1123 时间字符串 */
+#define SLE_SYS_TIME_ISO         39u  /* (epoch) -> ISO8601 时间字符串 */
+
 /* SLE_SYS_INFO 的 key */
 #define SLE_INFO_MEM_TOTAL     1
 #define SLE_INFO_MEM_USED      2
@@ -335,6 +363,8 @@
 #define SLE_BIF_HEX        125u
 #define SLE_BIF_BIN        126u
 #define SLE_BIF_COUNT      127u
+#define SLE_BIF_BYTE_AT    128u
+#define SLE_BIF_BYTE_CHR   129u
 
 /* ---------- 执行结果 ---------- */
 

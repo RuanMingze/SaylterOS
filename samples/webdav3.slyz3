@@ -1,0 +1,1534 @@
+# ============================================================
+# webdav3.slyz3 - Ring3 WebDAV 服务（SLYZ v3）
+# ------------------------------------------------------------
+# 由 slyzd（Ring3 宿主）加载执行。所有文件访问都经过内核沙箱：
+# 路径被限制在 srv\webdav，凭证由 auth.basic 校验后切换到对应用户。
+#
+# 传输约定：一个连接只服务一个请求，响应统一 Connection: close；
+# GET/HEAD 带 Content-Length，PROPFIND 用关闭连接界定正文结束。
+# ============================================================
+
+state lock_paths = []
+state lock_tokens = []
+state lock_owners = []
+state lock_depths = []
+state lock_exp = []
+
+# ---------------- 基础工具 ----------------
+
+fn type_of(v) {
+    return typeof(v)
+}
+
+fn is_int(v) {
+    return typeof(v) == 1
+}
+
+fn is_arr(v) {
+    return typeof(v) == 3
+}
+
+fn now_ms() {
+    return time.ms()
+}
+
+fn to_int(s) {
+    let v = 0
+    let i = 0
+    while i < len(s) {
+        let b = byte_at(s, i)
+        if b < 48 {
+            break
+        }
+        if b > 57 {
+            break
+        }
+        v = v * 10 + (b - 48)
+        i = i + 1
+    }
+    return v
+}
+
+fn hex_digit(v) {
+    if v < 10 {
+        return str(v)
+    }
+    if v == 10 { return "A" }
+    if v == 11 { return "B" }
+    if v == 12 { return "C" }
+    if v == 13 { return "D" }
+    if v == 14 { return "E" }
+    return "F"
+}
+
+fn hex_byte(b) {
+    let hi = b / 16
+    let lo = b - hi * 16
+    return hex_digit(hi) + hex_digit(lo)
+}
+
+fn ends_with(s, suf) {
+    if len(s) < len(suf) {
+        return 0
+    }
+    return substr(s, len(s) - len(suf), len(suf)) == suf
+}
+
+fn join_path(base, name) {
+    if base == "" {
+        return name
+    }
+    return base + "\\" + name
+}
+
+fn parent_path(path) {
+    if path == "" {
+        return nil
+    }
+    let i = len(path) - 1
+    while i >= 0 {
+        if str_at(path, i) == "\\" {
+            return substr(path, 0, i)
+        }
+        i = i - 1
+    }
+    return ""
+}
+
+fn last_seg(path) {
+    if path == "" {
+        return ""
+    }
+    let i = len(path) - 1
+    while i >= 0 {
+        if str_at(path, i) == "\\" {
+            return substr(path, i + 1, len(path) - i - 1)
+        }
+        i = i - 1
+    }
+    return path
+}
+
+fn is_ancestor(a, b) {
+    if a == b {
+        return 0
+    }
+    if len(a) == 0 {
+        return 0
+    }
+    if len(a) >= len(b) {
+        return 0
+    }
+    if substr(b, 0, len(a)) != a {
+        return 0
+    }
+    return str_at(b, len(a)) == "\\"
+}
+
+fn xml_escape(s) {
+    let r = replace(s, "&", "&amp;")
+    r = replace(r, "<", "&lt;")
+    r = replace(r, ">", "&gt;")
+    r = replace(r, "\"", "&quot;")
+    r = replace(r, "'", "&apos;")
+    return r
+}
+
+fn hexval_of(c) {
+    let b = byte_at(c, 0)
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87
+    }
+    return -1
+}
+
+fn is_unreserved(b) {
+    if b >= 65 && b <= 90 { return 1 }
+    if b >= 97 && b <= 122 { return 1 }
+    if b >= 48 && b <= 57 { return 1 }
+    if b == 45 || b == 46 || b == 95 || b == 126 { return 1 }
+    return 0
+}
+
+fn url_encode(path) {
+    let out = ""
+    let i = 0
+    while i < len(path) {
+        let b = byte_at(path, i)
+        if b == 92 {
+            out = out + "/"
+        } else {
+            if is_unreserved(b) == 1 {
+                out = out + byte_chr(b)
+            } else {
+                out = out + "%" + hex_byte(b)
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn href_of(path, isdir) {
+    let h = "/"
+    if path != "" {
+        h = "/" + url_encode(path)
+    }
+    if isdir == 1 {
+        if substr(h, len(h) - 1, 1) != "/" {
+            h = h + "/"
+        }
+    }
+    return h
+}
+
+fn mime_of(path) {
+    let p = lower(path)
+    if ends_with(p, ".txt") || ends_with(p, ".log") || ends_with(p, ".cfg") || ends_with(p, ".ini") || ends_with(p, ".md") {
+        return "text/plain; charset=utf-8"
+    }
+    if ends_with(p, ".html") || ends_with(p, ".htm") {
+        return "text/html; charset=utf-8"
+    }
+    if ends_with(p, ".css") { return "text/css; charset=utf-8" }
+    if ends_with(p, ".js") { return "application/javascript" }
+    if ends_with(p, ".json") { return "application/json" }
+    if ends_with(p, ".xml") { return "application/xml" }
+    if ends_with(p, ".png") { return "image/png" }
+    if ends_with(p, ".jpg") || ends_with(p, ".jpeg") { return "image/jpeg" }
+    if ends_with(p, ".gif") { return "image/gif" }
+    if ends_with(p, ".svg") { return "image/svg+xml" }
+    if ends_with(p, ".pdf") { return "application/pdf" }
+    if ends_with(p, ".zip") { return "application/zip" }
+    if ends_with(p, ".mp3") { return "audio/mpeg" }
+    if ends_with(p, ".wav") { return "audio/wav" }
+    if ends_with(p, ".mp4") { return "video/mp4" }
+    return "application/octet-stream"
+}
+
+# ---------------- HTTP 解析 ----------------
+
+fn read_headers(fd) {
+    let buf = ""
+    let tries = 0
+    while tries < 4000 {
+        let chunk = net.recv(fd, 4096)
+        if chunk == nil {
+            time.sleep(2)
+            tries = tries + 1
+            continue
+        }
+        if is_int(chunk) == 1 {
+            return nil
+        }
+        buf = buf + chunk
+        let pos = index_of(buf, "\r\n\r\n")
+        if pos >= 0 {
+            let head = substr(buf, 0, pos)
+            let body = substr(buf, pos + 4, len(buf) - pos - 4)
+            return [head, body]
+        }
+        if len(buf) > 16384 {
+            return nil
+        }
+        tries = tries + 1
+    }
+    return nil
+}
+
+fn hdr(headers, name) {
+    let lines = split(headers, "\r\n")
+    let needle = lower(name) + ":"
+    let i = 0
+    while i < lines.length {
+        let line = lines.at(i)
+        let low = lower(line)
+        if substr(low, 0, len(needle)) == needle {
+            return trim(substr(line, len(needle), len(line) - len(needle)))
+        }
+        i = i + 1
+    }
+    return nil
+}
+
+fn decode_path(target) {
+    let t = target
+    let scheme = index_of(t, "://")
+    if scheme >= 0 {
+        let i = scheme + 3
+        let found = -1
+        while i < len(t) {
+            if str_at(t, i) == "/" {
+                found = i
+                break
+            }
+            i = i + 1
+        }
+        if found < 0 {
+            t = "/"
+        } else {
+            t = substr(t, found, len(t) - found)
+        }
+    }
+
+    let q = index_of(t, "?")
+    if q >= 0 {
+        t = substr(t, 0, q)
+    }
+    let h = index_of(t, "#")
+    if h >= 0 {
+        t = substr(t, 0, h)
+    }
+
+    let out = ""
+    let i = 0
+    while i < len(t) {
+        let b = byte_at(t, i)
+        if b < 0 {
+            return nil
+        }
+        if b == 37 {
+            if i + 2 >= len(t) {
+                return nil
+            }
+            let hi = hexval_of(str_at(t, i + 1))
+            let lo = hexval_of(str_at(t, i + 2))
+            if hi < 0 || lo < 0 {
+                return nil
+            }
+            b = hi * 16 + lo
+            i = i + 3
+        } else {
+            i = i + 1
+        }
+        if b == 0 || b == 92 || b < 32 || b == 127 {
+            return nil
+        }
+        out = out + byte_chr(b)
+    }
+
+    out = replace(out, "/", "\\")
+    while substr(out, 0, 1) == "\\" {
+        out = substr(out, 1, len(out) - 1)
+    }
+
+    let segs = split(out, "\\")
+    let clean = ""
+    let k = 0
+    while k < segs.length {
+        let s = segs.at(k)
+        if s == "" || s == "." {
+        } else {
+            if s == ".." {
+                return nil
+            }
+            clean = join_path(clean, s)
+        }
+        k = k + 1
+    }
+    return clean
+}
+
+fn read_body(fd, left, clen) {
+    let body = ""
+    let got = 0
+    if left != nil {
+        if len(left) > 0 {
+            let take = len(left)
+            if take > clen {
+                take = clen
+            }
+            body = substr(left, 0, take)
+            got = take
+        }
+    }
+    let tries = 0
+    while got < clen {
+        let chunk = net.recv(fd, 4096)
+        if chunk == nil {
+            time.sleep(2)
+            tries = tries + 1
+            if tries > 600 {
+                return nil
+            }
+            continue
+        }
+        if is_int(chunk) == 1 {
+            return nil
+        }
+        let take = len(chunk)
+        if got + take > clen {
+            take = clen - got
+        }
+        body = body + substr(chunk, 0, take)
+        got = got + take
+    }
+    return body
+}
+
+# ---------------- 响应 ----------------
+
+fn send_response(fd, code, reason, ctype, extra, body) {
+    let h = "HTTP/1.1 " + str(code) + " " + reason + "\r\n"
+    h = h + "Server: SaylterOS-WebDAV/1.0\r\nConnection: close\r\n"
+    if ctype != "" {
+        h = h + "Content-Type: " + ctype + "\r\n"
+    }
+    h = h + "Content-Length: " + str(len(body)) + "\r\n"
+    if extra != "" {
+        h = h + extra
+    }
+    h = h + "\r\n"
+    net.send(fd, h)
+    if len(body) > 0 {
+        net.send(fd, body)
+    }
+}
+
+fn send_error(fd, code, reason) {
+    let body = str(code) + " " + reason + "\n"
+    send_response(fd, code, reason, "text/plain; charset=utf-8", "", body)
+}
+
+fn send_401(fd) {
+    let extra = "WWW-Authenticate: Basic realm=\"SaylterOS WebDAV\", charset=\"UTF-8\"\r\n"
+    let body = "401 Unauthorized\n"
+    send_response(fd, 401, "Unauthorized", "text/plain; charset=utf-8", extra, body)
+}
+
+fn send_stream_head(fd, code, reason, ctype, extra, clen) {
+    let h = "HTTP/1.1 " + str(code) + " " + reason + "\r\n"
+    h = h + "Server: SaylterOS-WebDAV/1.0\r\nConnection: close\r\n"
+    if ctype != "" {
+        h = h + "Content-Type: " + ctype + "\r\n"
+    }
+    h = h + "Content-Length: " + str(clen) + "\r\n"
+    if extra != "" {
+        h = h + extra
+    }
+    h = h + "\r\n"
+    net.send(fd, h)
+}
+
+fn xml_error(fd, code, reason, xml) {
+    send_response(fd, code, reason, "application/xml; charset=utf-8", "", xml)
+}
+
+# ---------------- 锁 ----------------
+
+fn lock_expire() {
+    let now = now_ms()
+    let i = 0
+    while i < lock_exp.length {
+        if lock_exp.at(i) <= now {
+            lock_tokens.set(i, "")
+            lock_exp.set(i, 0)
+        }
+        i = i + 1
+    }
+}
+
+fn lock_index_by_path(path) {
+    lock_expire()
+    let i = 0
+    while i < lock_paths.length {
+        if lock_paths.at(i) == path && lock_exp.at(i) > now_ms() {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn lock_index_by_token(token) {
+    lock_expire()
+    let i = 0
+    while i < lock_tokens.length {
+        if lock_tokens.at(i) == token && lock_exp.at(i) > now_ms() {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn lock_conflict(path, ifhdr, desc) {
+    lock_expire()
+    let now = now_ms()
+    let i = 0
+    while i < lock_paths.length {
+        if lock_exp.at(i) > now {
+            let lp = lock_paths.at(i)
+            let conf = 0
+            if lp == path {
+                conf = 1
+            } else {
+                if lock_depths.at(i) == 1 && is_ancestor(lp, path) == 1 {
+                    conf = 1
+                } else {
+                    if desc == 1 && is_ancestor(path, lp) == 1 {
+                        conf = 1
+                    }
+                }
+            }
+            if conf == 1 {
+                let matched = 0
+                if ifhdr != nil {
+                    let tok = lock_tokens.at(i)
+                    if tok != "" && index_of(ifhdr, tok) >= 0 {
+                        matched = 1
+                    }
+                }
+                if matched == 0 {
+                    return 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn lock_add(path, owner, depth_inf, seconds) {
+    let token = "opaquelocktoken:" + hex_digit(0) + hex(random(0, 268435455)) + hex(random(0, 268435455))
+    lock_paths.push(path)
+    lock_tokens.push(token)
+    lock_owners.push(owner)
+    lock_depths.push(depth_inf)
+    lock_exp.push(now_ms() + seconds * 1000)
+    return token
+}
+
+fn lock_remove(token) {
+    let i = lock_index_by_token(token)
+    if i < 0 {
+        return 0
+    }
+    lock_tokens.set(i, "")
+    lock_exp.set(i, 0)
+    return 1
+}
+
+fn lock_active_xml(token, path, owner, depth_inf, seconds) {
+    let depth = "0"
+    if depth_inf == 1 {
+        depth = "infinity"
+    }
+    let x = "<D:activelock><D:locktype><D:write/></D:locktype>"
+    x = x + "<D:lockscope><D:exclusive/></D:lockscope>"
+    x = x + "<D:depth>" + depth + "</D:depth>"
+    x = x + "<D:owner>" + xml_escape(owner) + "</D:owner>"
+    x = x + "<D:timeout>Second-" + str(seconds) + "</D:timeout>"
+    x = x + "<D:locktoken><D:href>" + token + "</D:href></D:locktoken>"
+    x = x + "<D:lockroot><D:href>" + xml_escape(href_of(path, 0)) + "</D:href></D:lockroot>"
+    x = x + "</D:activelock>"
+    return x
+}
+
+fn timeout_seconds(headers) {
+    let t = hdr(headers, "Timeout")
+    if t == nil {
+        return 3600
+    }
+    let p = index_of(lower(t), "second-")
+    if p < 0 {
+        return 3600
+    }
+    let v = to_int(substr(t, p + 7, len(t) - p - 7))
+    if v <= 0 {
+        return 3600
+    }
+    if v > 86400 {
+        return 86400
+    }
+    return v
+}
+
+fn token_from_text(text) {
+    if text == nil {
+        return nil
+    }
+    let p = index_of(text, "opaquelocktoken:")
+    if p < 0 {
+        return nil
+    }
+    let i = p
+    while i < len(text) {
+        let c = str_at(text, i)
+        if c == ">" || c == ")" || c == " " || c == "\r" || c == "\n" {
+            break
+        }
+        i = i + 1
+    }
+    return substr(text, p, i - p)
+}
+
+fn owner_of(body) {
+    if body == nil {
+        return ""
+    }
+    let low = lower(body)
+    let p = index_of(low, "<d:owner")
+    let skip = 8
+    if p < 0 {
+        p = index_of(low, "<owner")
+        skip = 6
+    }
+    if p < 0 {
+        return ""
+    }
+    let rest = substr(body, p, len(body) - p)
+    let gt = index_of(rest, ">")
+    if gt < 0 {
+        return ""
+    }
+    let body_start = p + gt + 1
+    let lowrest = substr(low, body_start, len(low) - body_start)
+    let e = index_of(lowrest, "</d:owner")
+    let eo = 9
+    if e < 0 {
+        e = index_of(lowrest, "</owner")
+        eo = 7
+    }
+    if e < 0 {
+        return ""
+    }
+    return trim(substr(body, body_start, e))
+}
+
+# ---------------- 文件操作 ----------------
+
+fn stat_of(path) {
+    return fs.stat(path)
+}
+
+fn is_dir(st) {
+    if is_arr(st) == 0 {
+        return 0
+    }
+    return st.at(0) == 2
+}
+
+fn is_protected(st) {
+    if is_arr(st) == 0 {
+        return 0
+    }
+    return st.at(1) % 2 == 1
+}
+
+fn entry_list(path) {
+    let ents = fs.entries_ex(path)
+    if is_arr(ents) == 0 {
+        return []
+    }
+    return ents
+}
+
+fn delete_tree(path, level) {
+    if level > 8 {
+        return -1
+    }
+    let st = stat_of(path)
+    if is_arr(st) == 0 {
+        return -1
+    }
+    if is_protected(st) == 1 {
+        return -2
+    }
+    if st.at(0) != 2 {
+        let rc = fs.remove(path)
+        if rc == 0 {
+            return 1
+        }
+        return -1
+    }
+    let ents = entry_list(path)
+    let i = 0
+    while i < ents.length {
+        let name = ents.at(i).at(0)
+        let child = join_path(path, name)
+        let rc = delete_tree(child, level + 1)
+        if rc != 1 {
+            return rc
+        }
+        i = i + 1
+    }
+    let rc = fs.rmdir(path)
+    if rc == 0 {
+        return 1
+    }
+    return -1
+}
+
+fn copy_tree(src, dst, depth, level) {
+    if level > 8 {
+        return -1
+    }
+    let st = stat_of(src)
+    if is_arr(st) == 0 {
+        return -1
+    }
+    if st.at(0) != 2 {
+        if is_arr(stat_of(dst)) == 1 {
+            let dr = delete_tree(dst, 0)
+            if dr != 1 {
+                return -1
+            }
+        }
+        let n = fs.copy(src, dst)
+        if n >= 0 {
+            return 1
+        }
+        return -1
+    }
+
+    if is_arr(stat_of(dst)) == 0 {
+        if fs.mkdir(dst) != 0 {
+            return -1
+        }
+    } else {
+        if is_dir(stat_of(dst)) == 0 {
+            return -1
+        }
+    }
+    if depth == 0 {
+        return 1
+    }
+
+    let ents = entry_list(src)
+    let i = 0
+    while i < ents.length {
+        let name = ents.at(i).at(0)
+        let sc = join_path(src, name)
+        let dc = join_path(dst, name)
+        let rc = copy_tree(sc, dc, depth, level + 1)
+        if rc != 1 {
+            return rc
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+# ---------------- 认证 ----------------
+
+fn authenticate(fd, headers) {
+    let ah = hdr(headers, "Authorization")
+    if ah == nil {
+        send_401(fd)
+        return -1
+    }
+    let uid = auth.basic(ah)
+    if uid < 0 {
+        send_401(fd)
+        return -1
+    }
+    return uid
+}
+
+# ---------------- PROPFIND ----------------
+
+fn prop_names_only(body) {
+    if body == nil {
+        return 0
+    }
+    if index_of(lower(body), "propname") >= 0 {
+        return 1
+    }
+    return 0
+}
+
+fn prop_wanted(body, name) {
+    if body == nil {
+        return 1
+    }
+    if len(body) == 0 {
+        return 1
+    }
+    let low = lower(body)
+    if index_of(low, "allprop") >= 0 {
+        return 1
+    }
+    return index_of(low, name) >= 0
+}
+
+fn prop_item(path, st) {
+    let isdir = 0
+    if st.at(0) == 2 {
+        isdir = 1
+    }
+    let href = href_of(path, isdir)
+    let name = last_seg(path)
+    let x = "<D:response><D:href>" + xml_escape(href) + "</D:href><D:propstat><D:prop>"
+    x = x + "<D:displayname>" + xml_escape(name) + "</D:displayname>"
+    if isdir == 1 {
+        x = x + "<D:resourcetype><D:collection/></D:resourcetype>"
+    } else {
+        x = x + "<D:resourcetype/>"
+        x = x + "<D:getcontentlength>" + str(st.at(2)) + "</D:getcontentlength>"
+        x = x + "<D:getcontenttype>" + mime_of(path) + "</D:getcontenttype>"
+        x = x + "<D:getetag>\"" + str(st.at(2)) + "-" + str(st.at(3)) + "\"</D:getetag>"
+    }
+    let ts = st.at(3)
+    if ts <= 0 {
+        ts = time.now()
+    }
+    x = x + "<D:getlastmodified>" + time.http(ts) + "</D:getlastmodified>"
+    let cts = st.at(4)
+    if cts <= 0 {
+        cts = ts
+    }
+    x = x + "<D:creationdate>" + time.iso(cts) + "</D:creationdate>"
+    x = x + "<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope>"
+    x = x + "<D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>"
+    x = x + "<D:lockdiscovery>"
+    let li = lock_index_by_path(path)
+    if li >= 0 {
+        let remain = (lock_exp.at(li) - now_ms()) / 1000
+        if remain < 0 {
+            remain = 0
+        }
+        let d = 0
+        if lock_depths.at(li) == 1 {
+            d = 1
+        }
+        x = x + lock_active_xml(lock_tokens.at(li), path, lock_owners.at(li), d, remain)
+    }
+    x = x + "</D:lockdiscovery>"
+    x = x + "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+    return x
+}
+
+fn handle_propfind(fd, path, headers, body) {
+    let st = stat_of(path)
+    if is_arr(st) == 0 {
+        send_error(fd, 404, "Not Found")
+        return
+    }
+    let depth = hdr(headers, "Depth")
+    let d = 0
+    if depth == nil {
+        xml_error(fd, 403, "Forbidden",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>")
+        return
+    }
+    if depth == "0" {
+        d = 0
+    } else {
+        if depth == "1" {
+            d = 1
+        } else {
+            xml_error(fd, 403, "Forbidden",
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>")
+            return
+        }
+    }
+
+    let head = "HTTP/1.1 207 Multi-Status\r\n"
+    head = head + "Server: SaylterOS-WebDAV/1.0\r\nConnection: close\r\n"
+    head = head + "Content-Type: application/xml; charset=utf-8\r\n\r\n"
+    net.send(fd, head)
+    net.send(fd, "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">")
+    net.send(fd, prop_item(path, st))
+
+    if d == 1 && st.at(0) == 2 {
+        let ents = entry_list(path)
+        let i = 0
+        let count = ents.length
+        if count > 190 {
+            count = 190
+        }
+        while i < count {
+            let name = ents.at(i).at(0)
+            let child = join_path(path, name)
+            let cst = stat_of(child)
+            if is_arr(cst) == 1 {
+                net.send(fd, prop_item(child, cst))
+            }
+            i = i + 1
+        }
+    }
+
+    net.send(fd, "</D:multistatus>")
+}
+
+# ---------------- GET / HEAD ----------------
+
+fn handle_get(fd, path, headers, head_only) {
+    let st = stat_of(path)
+    if is_arr(st) == 0 {
+        send_error(fd, 404, "Not Found")
+        return
+    }
+    if st.at(0) == 2 {
+        send_response(fd, 405, "Method Not Allowed", "text/plain; charset=utf-8",
+            "Allow: OPTIONS, GET, HEAD, PROPFIND\r\n", "405 Method Not Allowed\n")
+        return
+    }
+
+    let extra = ""
+    let etag = "\"" + str(st.at(2)) + "-" + str(st.at(3)) + "\""
+    extra = "ETag: " + etag + "\r\n"
+    let ts = st.at(3)
+    if ts <= 0 {
+        ts = time.now()
+    }
+    extra = extra + "Last-Modified: " + time.http(ts) + "\r\n"
+    extra = extra + "Accept-Ranges: none\r\n"
+
+    send_stream_head(fd, 200, "OK", mime_of(path), extra, st.at(2))
+    if head_only == 1 {
+        return
+    }
+
+    let f = fs.open(path, 0)
+    if f < 0 {
+        return
+    }
+    while 1 {
+        let chunk = fs.read_fd(f, 8192)
+        if chunk == nil {
+            break
+        }
+        if is_int(chunk) == 1 {
+            break
+        }
+        if len(chunk) == 0 {
+            break
+        }
+        net.send(fd, chunk)
+    }
+    fs.close(f)
+}
+
+# ---------------- PUT ----------------
+
+fn handle_put(fd, path, headers, left) {
+    if lock_conflict(path, hdr(headers, "If"), 0) == 1 {
+        xml_error(fd, 423, "Locked",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:error xmlns:D=\"DAV:\"><D:lock-token-submitted/></D:error>")
+        return
+    }
+
+    let cl = hdr(headers, "Content-Length")
+    if cl == nil {
+        send_error(fd, 411, "Length Required")
+        return
+    }
+    let clen = to_int(cl)
+    if clen > 268435456 {
+        send_error(fd, 413, "Payload Too Large")
+        return
+    }
+
+    let existed = 0
+    let st = stat_of(path)
+    if is_arr(st) == 1 {
+        if st.at(0) == 2 {
+            send_error(fd, 405, "Method Not Allowed")
+            return
+        }
+        if is_protected(st) == 1 {
+            send_error(fd, 403, "Forbidden")
+            return
+        }
+        existed = 1
+    }
+
+    if path == "" {
+        send_error(fd, 405, "Method Not Allowed")
+        return
+    }
+    let parent = parent_path(path)
+    if parent == nil {
+        send_error(fd, 409, "Conflict")
+        return
+    }
+    let pst = stat_of(parent)
+    if is_dir(pst) == 0 {
+        send_error(fd, 409, "Conflict")
+        return
+    }
+
+    let expect = hdr(headers, "Expect")
+    if expect != nil {
+        if index_of(lower(expect), "100-continue") >= 0 {
+            net.send(fd, "HTTP/1.1 100 Continue\r\n\r\n")
+        }
+    }
+
+    let f = fs.open(path, 1)
+    if f < 0 {
+        send_error(fd, 403, "Forbidden")
+        return
+    }
+
+    let written = 0
+    if left != nil {
+        if len(left) > 0 {
+            let take = len(left)
+            if take > clen {
+                take = clen
+            }
+            let n = fs.write_fd(f, substr(left, 0, take))
+            if n <= 0 {
+                fs.close(f)
+                send_error(fd, 507, "Insufficient Storage")
+                return
+            }
+            written = written + n
+        }
+    }
+
+    let tries = 0
+    let put_start = time.ms()
+    while written < clen {
+        if time.ms() - put_start > 600000 {
+            fs.close(f)
+            if existed == 0 {
+                fs.remove(path)
+            }
+            send_error(fd, 408, "Request Timeout")
+            return
+        }
+        let chunk = net.recv(fd, 4096)
+        if chunk == nil {
+            time.sleep(2)
+            tries = tries + 1
+            if tries > 900 {
+                fs.close(f)
+                send_error(fd, 408, "Request Timeout")
+                return
+            }
+            continue
+        }
+        if is_int(chunk) == 1 {
+            fs.close(f)
+            if existed == 0 {
+                fs.remove(path)
+            }
+            send_error(fd, 400, "Bad Request")
+            return
+        }
+        let take = len(chunk)
+        if written + take > clen {
+            take = clen - written
+        }
+        let n = fs.write_fd(f, substr(chunk, 0, take))
+        if n <= 0 {
+            fs.close(f)
+            if existed == 0 {
+                fs.remove(path)
+            }
+            send_error(fd, 507, "Insufficient Storage")
+            return
+        }
+        written = written + n
+    }
+    fs.close(f)
+
+    if existed == 1 {
+        send_response(fd, 204, "No Content", "", "", "")
+    } else {
+        send_response(fd, 201, "Created", "", "", "")
+    }
+}
+
+# ---------------- DELETE / MKCOL ----------------
+
+fn handle_delete(fd, path, headers) {
+    if path == "" {
+        send_error(fd, 403, "Forbidden")
+        return
+    }
+    let st = stat_of(path)
+    if is_arr(st) == 0 {
+        send_error(fd, 404, "Not Found")
+        return
+    }
+    if lock_conflict(path, hdr(headers, "If"), 1) == 1 {
+        xml_error(fd, 423, "Locked",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:error xmlns:D=\"DAV:\"><D:lock-token-submitted/></D:error>")
+        return
+    }
+    let rc = delete_tree(path, 0)
+    if rc == -2 {
+        send_error(fd, 403, "Forbidden")
+        return
+    }
+    if rc != 1 {
+        send_error(fd, 409, "Conflict")
+        return
+    }
+    send_response(fd, 204, "No Content", "", "", "")
+}
+
+fn handle_mkcol(fd, path, headers, body, clen) {
+    if clen > 0 {
+        send_error(fd, 415, "Unsupported Media Type")
+        return
+    }
+    if is_arr(stat_of(path)) == 1 {
+        send_error(fd, 405, "Method Not Allowed")
+        return
+    }
+    if path == "" {
+        send_error(fd, 405, "Method Not Allowed")
+        return
+    }
+    let parent = parent_path(path)
+    if parent == nil {
+        send_error(fd, 409, "Conflict")
+        return
+    }
+    if is_dir(stat_of(parent)) == 0 {
+        send_error(fd, 409, "Conflict")
+        return
+    }
+    if lock_conflict(path, hdr(headers, "If"), 0) == 1 {
+        xml_error(fd, 423, "Locked",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:error xmlns:D=\"DAV:\"><D:lock-token-submitted/></D:error>")
+        return
+    }
+    if fs.mkdir(path) != 0 {
+        send_error(fd, 507, "Insufficient Storage")
+        return
+    }
+    send_response(fd, 201, "Created", "", "", "")
+}
+
+# ---------------- MOVE / COPY ----------------
+
+fn handle_move_copy(fd, path, headers, is_move) {
+    let st = stat_of(path)
+    if is_arr(st) == 0 {
+        send_error(fd, 404, "Not Found")
+        return
+    }
+    if is_move == 1 && is_protected(st) == 1 {
+        send_error(fd, 403, "Forbidden")
+        return
+    }
+
+    let dh = hdr(headers, "Destination")
+    if dh == nil {
+        send_error(fd, 400, "Bad Request")
+        return
+    }
+    let dst = decode_path(dh)
+    if dst == nil {
+        send_error(fd, 400, "Bad Request")
+        return
+    }
+    if dst == "" {
+        send_error(fd, 403, "Forbidden")
+        return
+    }
+    if dst == path {
+        send_error(fd, 403, "Forbidden")
+        return
+    }
+    if st.at(0) == 2 {
+        if is_ancestor(path, dst) == 1 {
+            send_error(fd, 409, "Conflict")
+            return
+        }
+    }
+
+    let dparent = parent_path(dst)
+    if dparent == nil {
+        send_error(fd, 409, "Conflict")
+        return
+    }
+    if is_dir(stat_of(dparent)) == 0 {
+        send_error(fd, 409, "Conflict")
+        return
+    }
+
+    let dexists = 0
+    let dst_st = stat_of(dst)
+    if is_arr(dst_st) == 1 {
+        dexists = 1
+    }
+    let ow = hdr(headers, "Overwrite")
+    if ow != nil {
+        if lower(ow) == "f" && dexists == 1 {
+            send_error(fd, 412, "Precondition Failed")
+            return
+        }
+    }
+
+    let ifh = hdr(headers, "If")
+    if lock_conflict(path, ifh, 1) == 1 {
+        xml_error(fd, 423, "Locked",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:error xmlns:D=\"DAV:\"><D:lock-token-submitted/></D:error>")
+        return
+    }
+    if lock_conflict(dst, ifh, 1) == 1 {
+        xml_error(fd, 423, "Locked",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:error xmlns:D=\"DAV:\"><D:lock-token-submitted/></D:error>")
+        return
+    }
+
+    if dexists == 1 {
+        if is_protected(dst_st) == 1 {
+            send_error(fd, 403, "Forbidden")
+            return
+        }
+        let dr = delete_tree(dst, 0)
+        if dr != 1 {
+            send_error(fd, 409, "Conflict")
+            return
+        }
+    }
+
+    let ok = 0
+    if is_move == 1 {
+        if st.at(0) == 2 {
+            if fs.move(path, dst) == 0 {
+                ok = 1
+            } else {
+                if copy_tree(path, dst, 16, 0) == 1 {
+                    if delete_tree(path, 0) == 1 {
+                        ok = 1
+                    }
+                }
+            }
+        } else {
+            if fs.move(path, dst) == 0 {
+                ok = 1
+            }
+        }
+    } else {
+        let depth = 16
+        let dhdr = hdr(headers, "Depth")
+        if dhdr != nil {
+            if dhdr == "0" {
+                depth = 0
+            } else {
+                if dhdr != "infinity" {
+                    send_error(fd, 400, "Bad Request")
+                    return
+                }
+            }
+        }
+        if copy_tree(path, dst, depth, 0) == 1 {
+            ok = 1
+        }
+    }
+
+    if ok == 0 {
+        send_error(fd, 507, "Insufficient Storage")
+        return
+    }
+    if dexists == 1 {
+        send_response(fd, 204, "No Content", "", "", "")
+    } else {
+        send_response(fd, 201, "Created", "", "", "")
+    }
+}
+
+# ---------------- LOCK / UNLOCK ----------------
+
+fn handle_lock(fd, path, headers, body, clen) {
+    let seconds = timeout_seconds(headers)
+    let ifh = hdr(headers, "If")
+
+    if clen == 0 {
+        let token = token_from_text(ifh)
+        if token == nil {
+            token = token_from_text(hdr(headers, "Lock-Token"))
+        }
+        let li = lock_index_by_token(token)
+        if li < 0 {
+            send_error(fd, 412, "Precondition Failed")
+            return
+        }
+        lock_exp.set(li, now_ms() + seconds * 1000)
+        let d = 0
+        if lock_depths.at(li) == 1 {
+            d = 1
+        }
+        let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:prop xmlns:D=\"DAV:\"><D:lockdiscovery>"
+        xml = xml + lock_active_xml(lock_tokens.at(li), lock_paths.at(li),
+                                    lock_owners.at(li), d, seconds)
+        xml = xml + "</D:lockdiscovery></D:prop>"
+        let extra = "Lock-Token: <" + lock_tokens.at(li) + ">\r\n"
+        send_response(fd, 200, "OK", "application/xml; charset=utf-8", extra, xml)
+        return
+    }
+
+    if lock_conflict(path, nil, 1) == 1 {
+        xml_error(fd, 423, "Locked",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:error xmlns:D=\"DAV:\"><D:no-conflicting-lock/></D:error>")
+        return
+    }
+
+    let created = 0
+    let st = stat_of(path)
+    if is_arr(st) == 0 {
+        if path == "" {
+            send_error(fd, 409, "Conflict")
+            return
+        }
+        let parent = parent_path(path)
+        if parent == nil {
+            send_error(fd, 409, "Conflict")
+            return
+        }
+        if is_dir(stat_of(parent)) == 0 {
+            send_error(fd, 409, "Conflict")
+            return
+        }
+        let n = fs.write(path, "")
+        if n < 0 {
+            send_error(fd, 507, "Insufficient Storage")
+            return
+        }
+        created = 1
+        st = stat_of(path)
+    }
+
+    let depth_inf = 1
+    let dh = hdr(headers, "Depth")
+    if dh != nil {
+        if dh == "0" {
+            depth_inf = 0
+        }
+    }
+
+    let owner = owner_of(body)
+    let token = lock_add(path, owner, depth_inf, seconds)
+    let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:prop xmlns:D=\"DAV:\"><D:lockdiscovery>"
+    xml = xml + lock_active_xml(token, path, owner, depth_inf, seconds)
+    xml = xml + "</D:lockdiscovery></D:prop>"
+    let extra = "Lock-Token: <" + token + ">\r\n"
+    if created == 1 {
+        send_response(fd, 201, "Created", "application/xml; charset=utf-8", extra, xml)
+    } else {
+        send_response(fd, 200, "OK", "application/xml; charset=utf-8", extra, xml)
+    }
+}
+
+fn handle_unlock(fd, path, headers) {
+    let token = token_from_text(hdr(headers, "Lock-Token"))
+    if token == nil {
+        send_error(fd, 400, "Bad Request")
+        return
+    }
+    let li = lock_index_by_token(token)
+    if li < 0 {
+        send_error(fd, 409, "Conflict")
+        return
+    }
+    if lock_paths.at(li) != path {
+        send_error(fd, 409, "Conflict")
+        return
+    }
+    lock_remove(token)
+    send_response(fd, 204, "No Content", "", "", "")
+}
+
+# ---------------- PROPPATCH ----------------
+
+fn handle_proppatch(fd, path, headers, body) {
+    if body == nil {
+        send_error(fd, 400, "Bad Request")
+        return
+    }
+    if is_arr(stat_of(path)) == 0 {
+        send_error(fd, 404, "Not Found")
+        return
+    }
+    if lock_conflict(path, hdr(headers, "If"), 1) == 1 {
+        xml_error(fd, 423, "Locked",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:error xmlns:D=\"DAV:\"><D:lock-token-submitted/></D:error>")
+        return
+    }
+    let href = href_of(path, is_dir(stat_of(path)))
+    let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">"
+    xml = xml + "<D:response><D:href>" + xml_escape(href) + "</D:href>"
+    xml = xml + "<D:propstat><D:prop/>"
+    xml = xml + "<D:status>HTTP/1.1 403 Forbidden</D:status>"
+    xml = xml + "<D:responsedescription>Live properties are read-only and dead properties are not persisted on this server.</D:responsedescription>"
+    xml = xml + "</D:propstat></D:response></D:multistatus>"
+    send_response(fd, 207, "Multi-Status", "application/xml; charset=utf-8", "", xml)
+}
+
+# ---------------- 请求分发 ----------------
+
+fn handle_connection(fd) {
+    let req = read_headers(fd)
+    if req == nil {
+        return
+    }
+    let headers = req.at(0)
+    let left = req.at(1)
+
+    let lines = split(headers, "\r\n")
+    let first = ""
+    if lines.length > 0 {
+        first = lines.at(0)
+    }
+    let parts = split(first, " ")
+    if parts.length < 2 {
+        send_error(fd, 400, "Bad Request")
+        return
+    }
+    let method = upper(parts.at(0))
+    let target = parts.at(1)
+
+    let uid = authenticate(fd, headers)
+    if uid < 0 {
+        return
+    }
+
+    let path = decode_path(target)
+    if path == nil {
+        send_error(fd, 400, "Bad Request")
+        return
+    }
+
+    if method == "OPTIONS" {
+        let extra = "Allow: OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK\r\n"
+        extra = extra + "DAV: 1, 2\r\nMS-Author-Via: DAV\r\nAccept-Ranges: none\r\n"
+        send_response(fd, 200, "OK", "", extra, "")
+        return
+    }
+
+    let cl = hdr(headers, "Content-Length")
+    let clen = 0
+    if cl != nil {
+        clen = to_int(cl)
+    }
+
+    if method == "PROPFIND" {
+        if clen > 4096 {
+            send_error(fd, 413, "Payload Too Large")
+            return
+        }
+        let body = ""
+        if clen > 0 {
+            body = read_body(fd, left, clen)
+            if body == nil {
+                send_error(fd, 400, "Bad Request")
+                return
+            }
+        }
+        handle_propfind(fd, path, headers, body)
+        return
+    }
+
+    if method == "GET" {
+        handle_get(fd, path, headers, 0)
+        return
+    }
+
+    if method == "HEAD" {
+        handle_get(fd, path, headers, 1)
+        return
+    }
+
+    if method == "PUT" {
+        handle_put(fd, path, headers, left)
+        return
+    }
+
+    if method == "DELETE" {
+        handle_delete(fd, path, headers)
+        return
+    }
+
+    if method == "MKCOL" {
+        let body = ""
+        if clen > 0 {
+            body = read_body(fd, left, clen)
+            if body == nil {
+                send_error(fd, 400, "Bad Request")
+                return
+            }
+        }
+        handle_mkcol(fd, path, headers, body, clen)
+        return
+    }
+
+    if method == "MOVE" {
+        handle_move_copy(fd, path, headers, 1)
+        return
+    }
+
+    if method == "COPY" {
+        handle_move_copy(fd, path, headers, 0)
+        return
+    }
+
+    if method == "LOCK" {
+        if clen > 4096 {
+            send_error(fd, 413, "Payload Too Large")
+            return
+        }
+        let body = ""
+        if clen > 0 {
+            body = read_body(fd, left, clen)
+            if body == nil {
+                send_error(fd, 400, "Bad Request")
+                return
+            }
+        }
+        handle_lock(fd, path, headers, body, clen)
+        return
+    }
+
+    if method == "UNLOCK" {
+        handle_unlock(fd, path, headers)
+        return
+    }
+
+    if method == "PROPPATCH" {
+        if clen > 4096 {
+            send_error(fd, 413, "Payload Too Large")
+            return
+        }
+        let body = ""
+        if clen > 0 {
+            body = read_body(fd, left, clen)
+            if body == nil {
+                send_error(fd, 400, "Bad Request")
+                return
+            }
+        }
+        handle_proppatch(fd, path, headers, body)
+        return
+    }
+
+    let extra = "Allow: OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK\r\n"
+    send_response(fd, 405, "Method Not Allowed", "text/plain; charset=utf-8", extra,
+                  "405 Method Not Allowed\n")
+}
+
+fn main() {
+    println("[webdav] Ring3 WebDAV service starting")
+    while 1 {
+        let fd = net.accept()
+        if is_int(fd) == 1 {
+            if fd < 0 {
+                time.sleep(10)
+            } else {
+                handle_connection(fd)
+                net.close(fd)
+            }
+        } else {
+            time.sleep(10)
+        }
+    }
+}
+
+on start {
+    main()
+}

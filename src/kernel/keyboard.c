@@ -131,6 +131,15 @@ static void kb_ring_push(uint8_t sc) {
     }
 }
 
+/* 远程控制注入入口：与 USB HID 注入共用同一个环形缓冲，因此
+ * TTY 的 kb_read_char、GUI 的 gui_keyboard_poll 都能读到，
+ * 并且 Shift/Caps/Num 的状态机保持连续。输入合法性（进程能力）
+ * 由 syscall 层负责，这里只做扫描码写入。 */
+void kb_inject_scancode(uint8_t scancode, int down, int extended) {
+    if (extended) kb_ring_push(0xE0);
+    kb_ring_push(down ? scancode : (uint8_t)(scancode | 0x80u));
+}
+
 /* HID Usage ID（Keyboard page 0x07）→ PS/2 Set 1 键码。
  * 返回 0 表示忽略；*ext = 1 表示需要先发 0xE0 前缀。 */
 static uint8_t hid_usage_to_sc(uint8_t usage, uint8_t *ext) {

@@ -113,6 +113,44 @@ int  net_tcp_send(const void *data, uint32_t len, uint32_t timeout_ms);
 int  net_tcp_recv(void *buf, uint32_t buflen, uint32_t timeout_ms);
 void net_tcp_close(void);
 
+/* TCP 服务端（WebDAV 使用）。
+ *
+ * 协议栈仍然只有一条同步执行流：net_tcp_listen 登记端口后，收到的
+ * SYN 会被分配到一个固定的 4 槽连接池并回 SYN|ACK；调用方用
+ * net_tcp_server_active/readable 轮询，不需要 accept 阻塞。
+ * 每个连接有独立的 16KB 接收环，HTTP 请求体按块读取，不会把整段
+ * 上传缓存在内存里。
+ *
+ * 错误语义：
+ *   net_tcp_server_recv  >0 字节数，0 当前无数据，-1 连接已关闭；
+ *   net_tcp_server_send  ==len 成功，-1 失败；
+ *   net_tcp_server_active 只对已建立（或半关闭）的连接返回 1。 */
+#define NET_TCP_SERVER_MAX 4
+/* 同时监听的端口数：WebDAV(8080) 与远程控制(8443) 并存。 */
+#define NET_TCP_LISTEN_MAX 2
+
+int  net_tcp_listen(uint16_t port);
+/* 带所有者版本的监听：同一端口只允许同一个进程重复监听；
+ * 被其他进程占用时返回 -1（不会悄悄抢走别人的端口）。 */
+int  net_tcp_listen_ex(uint16_t port, int owner_pid);
+void net_tcp_unlisten(void);
+/* 只关闭某一个端口：另一个服务的监听与会话不受影响。 */
+void net_tcp_unlisten_port(uint16_t port);
+int  net_tcp_listen_port(void);
+/* 服务端连接槽的本地端口（accept 时校验归属）。 */
+int  net_tcp_server_local_port(int conn);
+
+/* 槽位是否存放着一个已建立/半关闭的服务端连接 */
+int  net_tcp_server_active(int conn);
+/* 是否有待读取数据或对端已关闭（可用于轮询） */
+int  net_tcp_server_readable(int conn);
+int  net_tcp_server_recv(int conn, void *buf, uint32_t buflen);
+int  net_tcp_server_send(int conn, const void *data, uint32_t len,
+                         uint32_t timeout_ms);
+void net_tcp_server_close(int conn);
+void net_tcp_server_peer(int conn, uint32_t *ip_out, uint16_t *port_out);
+int  net_tcp_server_count(void);
+
 /* HTTP/HTTPS GET（GUI 浏览器）。
  * out/cap 是响应体缓冲（建议 >= 64KB），头部会在缓冲内就地前移覆盖。
  * status_out 返回 HTTP 状态码（拿不到时为 0），ctype_out 返回 Content-Type。
