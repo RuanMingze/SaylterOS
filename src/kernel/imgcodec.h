@@ -27,6 +27,10 @@ void  img_free(void *ptr);
 int img_inflate(const uint8_t *src, int src_len,
                 uint8_t *dst, int dst_cap, int *dst_len);
 
+/* raw DEFLATE（无 zlib 头，ZIP 解压用）。 */
+int img_inflate_raw(const uint8_t *src, int src_len,
+                    uint8_t *dst, int dst_cap, int *dst_len);
+
 /* PNG：支持 8/16 位、灰度/RGB/调色板/灰度+Alpha/RGBA、tRNS。 */
 int img_png_decode(const uint8_t *data, int size, ImgBitmap *out);
 

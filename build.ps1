@@ -504,6 +504,73 @@ if (!(Test-Path "$bld\rcd_blob.o")) {
 Write-Host ("  OK rcd remote daemon (image {0}, bss {1}, entry +0x{2:X})" -f `
             $rcdImageSize, $rcdBssSize, $rcdEntryOff)
 
+# ---- Ring3 静态网站服务（sited，Pro） ----
+$siteObj = "$bld\sited_main.o"
+& $x64gcc @svcCflags -c -o $siteObj 'src\user\sited.c' 2>&1 | ForEach-Object { Write-Host $_ }
+if (!(Test-Path $siteObj)) {
+    Write-Host '  SITE DAEMON COMPILE FAILED' -ForegroundColor Red
+    exit 1
+}
+
+$siteElf = "$bld\sited.elf"
+$siteRaw = "$bld\sited.raw.bin"
+& $x64gcc '-nostdlib', '-m64', '-no-pie', '-Wl,--build-id=none' `
+    '-T', 'src\user\sited.ld' `
+    -o $siteElf $siteObj 2>&1 | ForEach-Object { Write-Host $_ }
+if (!(Test-Path $siteElf)) {
+    Write-Host '  SITE DAEMON LINK FAILED' -ForegroundColor Red
+    exit 1
+}
+& $x64objcopy -O binary $siteElf $siteRaw 2>&1 | Out-Null
+
+$siteSyms = @{}
+foreach ($line in (& $x64nm $siteElf)) {
+    if ($line -match '^([0-9A-Fa-f]+)\s+\S\s+(\S+)$') {
+        $siteSyms[$Matches[2]] = [Convert]::ToUInt64($Matches[1], 16)
+    }
+}
+foreach ($sym in @('_start', '__bss_start', '__bss_end')) {
+    if (-not $siteSyms.ContainsKey($sym)) {
+        Write-Host ("  SITE DAEMON MISSING SYMBOL: {0}" -f $sym) -ForegroundColor Red
+        exit 1
+    }
+}
+$siteLoad = [Convert]::ToUInt64('400000000000', 16)
+$siteImageSize = (Get-Item $siteRaw).Length
+$siteEntryOff = $siteSyms['_start'] - $siteLoad
+$siteBssSize = $siteSyms['__bss_end'] - $siteSyms['__bss_start']
+if ($siteSyms['_start'] -lt $siteLoad -or $siteEntryOff -ge $siteImageSize) {
+    Write-Host '  SITE DAEMON ENTRY OUT OF RANGE' -ForegroundColor Red
+    exit 1
+}
+
+$sitePacked = "$bld\sited.bin"
+$siteRawBytes = [System.IO.File]::ReadAllBytes((Resolve-Path $siteRaw).Path)
+$siteHdr = New-Object byte[] 40
+[Array]::Copy([System.Text.Encoding]::ASCII.GetBytes('SLYZSVC1'), 0, $siteHdr, 0, 8)
+[Array]::Copy([BitConverter]::GetBytes([uint32]1), 0, $siteHdr, 8, 4)
+[Array]::Copy([BitConverter]::GetBytes([uint32]40), 0, $siteHdr, 12, 4)
+[Array]::Copy([BitConverter]::GetBytes([uint64]0x400000000000), 0, $siteHdr, 16, 8)
+[Array]::Copy([BitConverter]::GetBytes([uint32]$siteImageSize), 0, $siteHdr, 24, 4)
+[Array]::Copy([BitConverter]::GetBytes([uint32]$siteBssSize), 0, $siteHdr, 28, 4)
+[Array]::Copy([BitConverter]::GetBytes([uint32]$siteEntryOff), 0, $siteHdr, 32, 4)
+$siteOut = New-Object byte[] (40 + $siteRawBytes.Length)
+[Array]::Copy($siteHdr, 0, $siteOut, 0, 40)
+[Array]::Copy($siteRawBytes, 0, $siteOut, 40, $siteRawBytes.Length)
+[System.IO.File]::WriteAllBytes((Join-Path (Get-Location) $sitePacked), $siteOut)
+
+& $x64objcopy -I binary -O elf64-x86-64 -B i386:x86-64 `
+    --rename-section '.data=.rodata,alloc,load,readonly,data,contents' `
+    --redefine-sym "_binary_build_sited_bin_start=sited_blob" `
+    --redefine-sym "_binary_build_sited_bin_end=sited_blob_end" `
+    $sitePacked "$bld\sited_blob.o" 2>&1 | Out-Null
+if (!(Test-Path "$bld\sited_blob.o")) {
+    Write-Host '  SITE DAEMON EMBED FAILED' -ForegroundColor Red
+    exit 1
+}
+Write-Host ("  OK sited static site (image {0}, bss {1}, entry +0x{2:X})" -f `
+            $siteImageSize, $siteBssSize, $siteEntryOff)
+
 # ---- Windows PE64 运行时 shim + 示例 exe（EXE 兼容 Phase 1） ----
 # peruntime.dll 是用户态 libc/kernel32 的替身，固定加载到 0x400001000000；
 # 内核通过导出表把 exe 的导入符号绑定到它。示例 exe 用同一套 ucrt64
@@ -745,7 +812,7 @@ $elfLinkArgs = @('-m64', '-mabi=ms', '-nostdlib', '-nostartfiles', '-static', '-
     "$bld\entry64.o" "$bld\tty.o" "$bld\keyboard.o" "$bld\mouse.o" `
     "$bld\vbe.o" "$bld\shell.o" "$bld\font16x32.o" "$bld\kernel.o" "$bld\reboot.o" "$bld\editor.o" "$bld\ui.o" "$bld\html.o" "$bld\image.o" "$bld\inflate.o" "$bld\png_dec.o" "$bld\jpeg_dec.o" "$bld\svg_dec.o" "$bld\audio.o" "$bld\crypto.o" "$bld\x509.o" "$bld\tls.o" "$bld\slys.o" "$bld\slyz3_tty.o" "$bld\gui_core.o" "$bld\gui_dwm.o" "$bld\gui_taskbar.o" "$bld\gui_dialog.o" "$bld\gui.o" "$bld\gui_slyz.o" "$bld\acpi.o" `
     "$bld\apic.o" "$bld\smp.o" "$bld\ap_tramp.o" `
-    "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\task.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\slyzd_blob.o" "$bld\rcd_blob.o" "$bld\pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" `
+    "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\task.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\slyzd_blob.o" "$bld\rcd_blob.o" "$bld\sited_blob.o" "$bld\pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" `
     "$bld\unicode.o" "$bld\ime.o" "$bld\ime_pinyin.o" "$bld\ime_words.o" "$bld\font_cjk.o" "$bld\slyertype.o" "$bld\debug.o" `    "$bld\net.o" "$bld\netcmds.o" "$bld\system_cfg.o" "$bld\lang.o" `
     "$bld\slyzfs2_bridge.o" `
     "$bld\js_value.o" "$bld\js_lex.o" "$bld\js_parse.o" "$bld\js_exec.o" "$bld\js_builtin.o" "$bld\js_builtin2.o" "$bld\js_regex.o" "$bld\js_dom.o" `

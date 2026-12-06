@@ -257,4 +257,14 @@ uint32_t process_remote_kickall(void);
 /* 被控端上报会话状态（0 = 无连接，1 = 已连接）。 */
 void process_remote_note(int connected, uint32_t sessions, uint32_t last_error);
 
+/* ============================================================
+ * 静态网站服务（Pro，sited）
+ * ------------------------------------------------------------
+ * 与 WebDAV/远程控制并列的第三个 Ring3 服务，拥有
+ * PROC_CAP_NET | PROC_CAP_FS_SHARE，在 srv\www 沙箱内提供静态站点。 */
+int  process_site_start_embedded(uint16_t port);
+int  process_site_running(void);
+int  process_site_pid(void);
+void process_site_stop(void);
+
 #endif /* PROCESS_H */

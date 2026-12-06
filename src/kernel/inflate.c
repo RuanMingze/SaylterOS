@@ -196,6 +196,36 @@ static int inf_dynamic(Inf *s) {
     return inf_block(s, &lit, &dist);
 }
 
+static int inf_run(Inf *s) {
+    for (;;) {
+        int final = inf_getbits(s, 1);
+        int type = inf_getbits(s, 2);
+        if (s->err) return 0;
+
+        if (type == 0) {
+            inf_align(s);
+            if (s->in_pos + 4 > s->in_len) return 0;
+            int len = s->in[s->in_pos] | (s->in[s->in_pos + 1] << 8);
+            int nlen = s->in[s->in_pos + 2] | (s->in[s->in_pos + 3] << 8);
+            s->in_pos += 4;
+            if ((len ^ 0xFFFF) != nlen) return 0;
+            if (s->in_pos + len > s->in_len) return 0;
+            if (s->out_pos + len > s->out_cap) return 0;
+            for (int i = 0; i < len; i++) s->out[s->out_pos++] = s->in[s->in_pos++];
+        } else if (type == 1) {
+            if (!inf_fixed(s)) return 0;
+        } else if (type == 2) {
+            if (!inf_dynamic(s)) return 0;
+        } else {
+            return 0;
+        }
+
+        if (s->err) return 0;
+        if (final) break;
+    }
+    return 1;
+}
+
 int img_inflate(const uint8_t *src, int src_len,
                 uint8_t *dst, int dst_cap, int *dst_len) {
     if (!src || src_len < 2 || !dst || dst_cap <= 0) return 0;
@@ -216,33 +246,28 @@ int img_inflate(const uint8_t *src, int src_len,
     s.out_pos = 0;
     s.err = 0;
 
-    for (;;) {
-        int final = inf_getbits(&s, 1);
-        int type = inf_getbits(&s, 2);
-        if (s.err) return 0;
+    if (!inf_run(&s)) return 0;
+    if (dst_len) *dst_len = s.out_pos;
+    return 1;
+}
 
-        if (type == 0) {
-            inf_align(&s);
-            if (s.in_pos + 4 > s.in_len) return 0;
-            int len = s.in[s.in_pos] | (s.in[s.in_pos + 1] << 8);
-            int nlen = s.in[s.in_pos + 2] | (s.in[s.in_pos + 3] << 8);
-            s.in_pos += 4;
-            if ((len ^ 0xFFFF) != nlen) return 0;
-            if (s.in_pos + len > s.in_len) return 0;
-            if (s.out_pos + len > s.out_cap) return 0;
-            for (int i = 0; i < len; i++) dst[s.out_pos++] = s.in[s.in_pos++];
-        } else if (type == 1) {
-            if (!inf_fixed(&s)) return 0;
-        } else if (type == 2) {
-            if (!inf_dynamic(&s)) return 0;
-        } else {
-            return 0;
-        }
+/* ZIP 使用 raw DEFLATE（无 zlib 头），单独暴露给站点部署使用。 */
+int img_inflate_raw(const uint8_t *src, int src_len,
+                    uint8_t *dst, int dst_cap, int *dst_len) {
+    if (!src || src_len <= 0 || !dst || dst_cap <= 0) return 0;
 
-        if (s.err) return 0;
-        if (final) break;
-    }
+    Inf s;
+    s.in = src;
+    s.in_len = src_len;
+    s.in_pos = 0;
+    s.bitbuf = 0;
+    s.bitcnt = 0;
+    s.out = dst;
+    s.out_cap = dst_cap;
+    s.out_pos = 0;
+    s.err = 0;
 
+    if (!inf_run(&s)) return 0;
     if (dst_len) *dst_len = s.out_pos;
     return 1;
 }

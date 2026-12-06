@@ -97,6 +97,8 @@ extern const unsigned char slyzd_blob_end[];
 /* 远程控制被控端镜像（Ring3 rcd，TLS 1.3 PSK 服务端）。 */
 extern const unsigned char rcd_blob[];
 extern const unsigned char rcd_blob_end[];
+extern const unsigned char sited_blob[];
+extern const unsigned char sited_blob_end[];
 
 /* ---------- 串口（shell.c 提供） ---------- */
 extern void kserial_puts(const char *s);
@@ -219,6 +221,14 @@ static uint32_t g_remote_conn;
 static uint32_t g_remote_sessions;
 static uint32_t g_remote_last_error;
 static uint16_t g_remote_port;
+
+/* 静态网站服务（Pro）：与 WebDAV/远程控制并列的第三个常驻服务。 */
+static struct Process *g_site;
+static int      g_site_wanted;
+static uint32_t g_site_wake_ms;
+static uint32_t g_site_restart_ms;
+static uint16_t g_site_port;
+static int      g_service_cursor;
 
 extern int g_mx;
 extern int g_my;
@@ -1288,6 +1298,7 @@ static int fs_path_take(struct Process *p, uint64_t va, char *out, int cap, int 
         if (for_write) return SAYLTER_EACCES;
         if (proc_has_cap(p, PROC_CAP_FS_SHARE)) {
             if (proc_strcmp_local(out, "etc\\webdav.cfg") == 0 ||
+                proc_strcmp_local(out, "etc\\site.cfg") == 0 ||
                 proc_strcmp_local(out, "system\\apps\\webdav.slyz3") == 0 ||
                 (ws_strncmp_local(out, "srv", 3) == 0 &&
                  (out[3] == '\0' || out[3] == '\\'))) {
@@ -1678,9 +1689,10 @@ static uint64_t sys_service_bind(struct Process *p, uint64_t path_va) {
         i++;
     }
     p->share_root[i] = '\0';
-    /* 沙箱生效的同时丢弃 root 凭证：之后必须先通过 SYS_AUTH_BASIC
-     * 认证并 SYS_FS_SETUID，才能再次访问文件。 */
-    p->fs_uid = 0xFFFFu;
+    /* WebDAV 有认证通道：绑定后丢弃 root 凭证，必须重新认证。
+     * 静态站点服务没有认证面，沙箱本身已限制在 srv\www，保留 uid 0
+     * 以便直接读取站点文件。 */
+    p->fs_uid = proc_has_cap(p, PROC_CAP_AUTH) ? 0xFFFFu : 0u;
     return 0;
 }
 
@@ -1708,7 +1720,9 @@ static uint64_t sys_net_listen(struct Process *p, uint64_t port) {
     if (!p->share_root[0] && !proc_has_cap(p, PROC_CAP_REMOTE)) {
         return (uint64_t)(int64_t)SAYLTER_EPERM;
     }
-    if (port < 1024u || port > 65535u) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    /* 站点服务需要占用 80；其余特权端口仍只允许 >= 1024。 */
+    if (port == 0 || port > 65535u) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    if (port < 1024u && port != 80u) return (uint64_t)(int64_t)SAYLTER_EINVAL;
     net_poll();
     if (net_tcp_listen_ex((uint16_t)port, p->pid) != 0) {
         return (uint64_t)(int64_t)SAYLTER_EIO;
@@ -2843,6 +2857,46 @@ static int service_poll_remote(struct CpuSched *cs, uint32_t now) {
     return 1;
 }
 
+/* 静态网站服务：崩溃后自动重启；未到唤醒时间时把时间片让给其他服务。 */
+static int service_poll_site(struct CpuSched *cs, uint32_t now) {
+    if (g_site && (g_site->state == PROC_EXITED ||
+                   g_site->state == PROC_FAULTED)) {
+        printk("[SITE] sited exit state=%d code=%d, restarting\n",
+               g_site->state, g_site->exit_code);
+        if (g_site->net_listen_port) {
+            net_tcp_unlisten_port(g_site->net_listen_port);
+        }
+        process_destroy(g_site);
+        g_site = 0;
+        g_site_restart_ms = now + 2000u;
+        return 0;
+    }
+
+    if (!g_site) {
+        if (now < g_site_restart_ms) return 0;
+        uint32_t len = (uint32_t)(sited_blob_end - sited_blob);
+        g_site = service_spawn(sited_blob, len, "sited", "srv\\www",
+                               PROC_CAP_NET | PROC_CAP_FS_SHARE);
+        if (!g_site) {
+            g_site_restart_ms = now + 5000u;
+            return 0;
+        }
+        g_site_wake_ms = 0;
+        printk("[SITE] sited restarted pid=%d\n", g_site->pid);
+        return 0;
+    }
+
+    if (g_site->state != PROC_READY) return 0;
+    if (g_site_wake_ms && (int32_t)(now - g_site_wake_ms) < 0) return 0;
+    g_site_wake_ms = 0;
+
+    service_enter(cs, g_site);
+    if (g_site->state == PROC_EXITED || g_site->state == PROC_FAULTED) {
+        g_site_restart_ms = g_uptime_ms + 2000u;
+    }
+    return 1;
+}
+
 void process_service_poll(void) {
     if (smp_current_cpu() != 0) return;
 
@@ -2851,10 +2905,23 @@ void process_service_poll(void) {
 
     uint32_t now = g_uptime_ms;
 
-    /* 远程控制被控端需要稳定的帧节奏，优先拿时间片；它未到唤醒时间
-     * 时再让 WebDAV 运行。两者各自独立重启，互不拖垮。 */
-    if (g_remote_wanted && service_poll_remote(cs, now)) return;
-    if (g_service_wanted) service_poll_webdav(cs, now);
+    /* 三个常驻服务轮转取时间片：远程控制需要稳定帧节奏，站点服务
+     * 需要及时响应请求，WebDAV 也不能被饿死。每个服务各自独立重启。 */
+    for (int k = 0; k < 3; k++) {
+        int which = (g_service_cursor + k) % 3;
+        int ran = 0;
+        if (which == 0 && g_remote_wanted) {
+            ran = service_poll_remote(cs, now);
+        } else if (which == 1 && g_site_wanted) {
+            ran = service_poll_site(cs, now);
+        } else if (which == 2 && g_service_wanted) {
+            ran = service_poll_webdav(cs, now);
+        }
+        if (ran) {
+            g_service_cursor = (which + 1) % 3;
+            return;
+        }
+    }
 }
 
 int process_service_running(void) {
@@ -2942,6 +3009,54 @@ void process_remote_note(int connected, uint32_t sessions, uint32_t last_error) 
     g_remote_conn = connected ? 1u : 0u;
     g_remote_sessions = sessions;
     g_remote_last_error = last_error;
+}
+
+/* ============================================================
+ * 静态网站服务（Pro）Supervisor
+ * ============================================================ */
+
+int process_site_start_embedded(uint16_t port) {
+    if (!g_ready) return -1;
+    if (port == 0) port = 80u;
+    g_site_port = port;
+    if (g_site) return g_site->pid;
+
+    uint32_t len = (uint32_t)(sited_blob_end - sited_blob);
+    g_site = service_spawn(sited_blob, len, "sited", "srv\\www",
+                           PROC_CAP_NET | PROC_CAP_FS_SHARE);
+    if (!g_site) {
+        printk("[SITE] cannot start sited service\n");
+        return -1;
+    }
+    g_site_wanted = 1;
+    g_site_wake_ms = 0;
+    g_site_restart_ms = 0;
+    printk("[SITE] sited pid=%d ring3 (port %u)\n", g_site->pid, (unsigned)port);
+    return g_site->pid;
+}
+
+int process_site_running(void) {
+    if (!g_site_wanted || !g_site) return 0;
+    return g_site->state == PROC_READY || g_site->state == PROC_RUNNING;
+}
+
+int process_site_pid(void) {
+    return g_site ? g_site->pid : -1;
+}
+
+void process_site_stop(void) {
+    g_site_wanted = 0;
+    if (g_site && g_site->net_listen_port) {
+        net_tcp_unlisten_port(g_site->net_listen_port);
+    } else if (g_site_port) {
+        net_tcp_unlisten_port(g_site_port);
+    }
+    if (g_site) {
+        process_destroy(g_site);
+        g_site = 0;
+    }
+    g_site_wake_ms = 0;
+    g_site_restart_ms = 0;
 }
 
 void process_service_set_program(const char *path) {

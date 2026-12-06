@@ -50,6 +50,7 @@
 #include "boot_screen.h"
 #include "sfc.h"
 #include "saylter_version.h"
+#include "imgcodec.h"
 
 /* ---- SlyzFS 目录项镜像结构 ----
  * 必须与 slyzfs.h 的 DirEntry 以及 bridge 层的 SlyzDirEntry 逐字节一致：
@@ -97,6 +98,8 @@ extern int  slyzfs_is_protected(const char* path);
 extern void* slyzfs_open(const char* path, const char* mode);
 extern int slyzfs_read(void* fh, uint8_t* buf, int n);
 extern int slyzfs_write(void* fh, const uint8_t* buf, int n);
+extern int slyzfs_seek(void* fh, uint32_t offset);
+extern int slyzfs_copy_file(const char* src, const char* dst);
 extern void slyzfs_close(void* fh);
 #ifdef SAYLTER_VBE
 #include "vbe.h"
@@ -815,6 +818,9 @@ static const char *help_text[] = {
     "  webdav [status|start|stop]      Ring3 WebDAV service",
     "  remote [status|enable|disable|start|stop|restart|kickall|key|rotate-key]",
     "                                  Ring3 remote control (TLS 1.3 PSK, off by default)",
+    "  site [status|enable|disable|start|stop|restart]",
+    "                                  Static website on port 80 (Pro, off by default)",
+    "  site deploy <dir|zip>           Publish srv\\upload\\... into srv\\www",
     0
 };
 
@@ -1381,7 +1387,7 @@ static const char *builtin_cmds[] = {
     "reboot","poweroff","shutdown","halt","acpi","powercfg","bootmode","mouse","ps","smp","cpu",
     "useradd","passwd","su","logout","chmod","chown",
     "proc","procselftest","usertest","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","serial","runexe","sfc",
-    "ip","ifconfig","curl","ping","nslookup","webdav","remote", 0
+    "ip","ifconfig","curl","ping","nslookup","webdav","remote","site", 0
 };
 
 /* 找最接近的内置命令，仅返回编辑距离 <= 2 的 */
@@ -4894,6 +4900,608 @@ static void remote_service_bootstrap(void) {
     }
 }
 
+/* ============================================================
+ * 静态网站服务（Pro）
+ * ------------------------------------------------------------
+ * shell 负责 etc\site.cfg 的读写、启停 Ring3 服务 sited，以及
+ * `site deploy`：把 srv\upload 下的目录或 ZIP 发布到 srv\www。
+ * ============================================================ */
+
+static int site_copy(char *dst, int cap, const char *src) {
+    int i = 0;
+    if (!dst || cap <= 0) return 0;
+    while (src && src[i] && i < cap - 1) { dst[i] = src[i]; i++; }
+    dst[i] = '\0';
+    return i;
+}
+
+static int site_cat(char *dst, int cap, const char *src) {
+    int n = 0;
+    while (dst && dst[n]) n++;
+    int i = 0;
+    while (src && src[i] && n + i < cap - 1) { dst[n + i] = src[i]; i++; }
+    if (dst) dst[n + i] = '\0';
+    return n + i;
+}
+
+static int site_cfg_read(uint32_t *enabled, uint32_t *port, uint32_t *listing) {
+    *enabled = 0;
+    *port = 80;
+    *listing = 1;
+
+    void *fh = slyzfs_open("etc\\site.cfg", "r");
+    if (!fh) return 0;
+    char buf[512];
+    int n = slyzfs_read(fh, (uint8_t *)buf, (int)sizeof(buf) - 1);
+    slyzfs_close(fh);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+
+    char line[128];
+    int li = 0;
+    for (int i = 0; ; i++) {
+        char c = buf[i];
+        if (c == '\r') continue;
+        if (c != '\n' && c != '\0') {
+            if (li < (int)sizeof(line) - 1) line[li++] = c;
+            continue;
+        }
+        line[li] = '\0';
+        li = 0;
+        int s = 0;
+        while (line[s] == ' ' || line[s] == '\t') s++;
+        if (line[s] && line[s] != '#') {
+            char *eq = line + s;
+            while (*eq && *eq != '=') eq++;
+            if (*eq == '=') {
+                *eq = '\0';
+                char *k = line + s;
+                char *v = eq + 1;
+                while (*v == ' ' || *v == '\t') v++;
+                int vl = cmd_strlen(v);
+                while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) v[--vl] = '\0';
+
+                if (cmd_strcmp(k, "enabled") == 0) {
+                    *enabled = (cmd_strcmp(v, "1") == 0 || cmd_strcmp(v, "true") == 0 ||
+                                cmd_strcmp(v, "on") == 0) ? 1u : 0u;
+                } else if (cmd_strcmp(k, "port") == 0) {
+                    uint32_t p = 0;
+                    int ok = (*v != '\0');
+                    for (char *q = v; *q; q++) {
+                        if (*q < '0' || *q > '9') { ok = 0; break; }
+                        p = p * 10u + (uint32_t)(*q - '0');
+                        if (p > 65535u) { ok = 0; break; }
+                    }
+                    if (ok && p > 0) *port = p;
+                } else if (cmd_strcmp(k, "listing") == 0) {
+                    *listing = (cmd_strcmp(v, "0") == 0 || cmd_strcmp(v, "false") == 0 ||
+                                cmd_strcmp(v, "off") == 0) ? 0u : 1u;
+                }
+            }
+        }
+        if (c == '\0') break;
+    }
+    return 1;
+}
+
+static int site_cfg_write(uint32_t enabled, uint32_t port, uint32_t listing) {
+    char buf[256];
+    int n = 0;
+    n = rbuf_add(buf, (int)sizeof(buf), n, "# SaylterOS static site\nenabled=");
+    n = rbuf_add_u32(buf, (int)sizeof(buf), n, enabled);
+    n = rbuf_add(buf, (int)sizeof(buf), n, "\nport=");
+    n = rbuf_add_u32(buf, (int)sizeof(buf), n, port);
+    n = rbuf_add(buf, (int)sizeof(buf), n,
+                 "\nroot=srv\\www\nindex=index.html\nlisting=");
+    n = rbuf_add_u32(buf, (int)sizeof(buf), n, listing);
+    n = rbuf_add(buf, (int)sizeof(buf), n, "\n");
+
+    void *fh = slyzfs_open("etc\\site.cfg", "w");
+    if (!fh) return 0;
+    int wrote = slyzfs_write(fh, (const uint8_t *)buf, n);
+    slyzfs_close(fh);
+    return wrote == n;
+}
+
+static void site_print_url(uint32_t port) {
+    struct NetInfo *ni = net_info();
+    char ip[16];
+    net_format_ipv4(ni ? ni->ip : 0, ip);
+    if (port == 80) printk("  url    : http://%s/\n", ip);
+    else printk("  url    : http://%s:%u/\n", ip, port);
+}
+
+static int site_norm_path(const char *in, char *out, int cap) {
+    const char *s = in;
+    while (s && (*s == ' ' || *s == '\t')) s++;
+    if (!s || !*s) return 0;
+    if (s[0] && s[1] == ':') {
+        char c = s[0];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if (c != 'c') return 0;
+        s += 2;
+    }
+    while (*s == '\\' || *s == '/') s++;
+
+    int o = 0;
+    while (*s) {
+        while (*s == '\\' || *s == '/') s++;
+        if (!*s) break;
+        char seg[256];
+        int sn = 0;
+        while (*s && *s != '\\' && *s != '/') {
+            unsigned char c = (unsigned char)*s++;
+            if (c < 0x20 || c == 0x7F || c == ':') return 0;
+            if (sn >= (int)sizeof(seg) - 1) return 0;
+            seg[sn++] = (char)c;
+        }
+        seg[sn] = '\0';
+        if (sn == 0 || (sn == 1 && seg[0] == '.')) continue;
+        if (sn == 2 && seg[0] == '.' && seg[1] == '.') return 0;
+        if (o + sn + 2 >= cap) return 0;
+        if (o > 0) out[o++] = '\\';
+        for (int k = 0; k < sn; k++) out[o++] = seg[k];
+    }
+    out[o] = '\0';
+    if (o < 3 || out[0] != 's' || out[1] != 'r' || out[2] != 'v') return 0;
+    if (out[3] != '\0' && out[3] != '\\') return 0;
+    return 1;
+}
+
+static void site_ensure_dir(const char *path) {
+    char tmp[300];
+    int n = site_copy(tmp, (int)sizeof(tmp), path);
+    if (n <= 0) return;
+    while (n > 0 && (tmp[n - 1] == '\\' || tmp[n - 1] == '/')) tmp[--n] = '\0';
+    if (n == 0) return;
+    for (int i = 1; tmp[i]; i++) {
+        if (tmp[i] == '\\') {
+            tmp[i] = '\0';
+            slyzfs_mkdir(tmp);
+            tmp[i] = '\\';
+        }
+    }
+    slyzfs_mkdir(tmp);
+}
+
+static int site_copy_tree(const char *src, const char *dst, int depth,
+                          uint32_t *files, uint32_t *dirs, uint32_t *bytes) {
+    if (depth > 16) return 0;
+
+    struct SlyzDirEntry *ents =
+        (struct SlyzDirEntry *)kmalloc((uint32_t)sizeof(struct SlyzDirEntry) * 64u);
+    if (!ents) return 0;
+    int n = slyzfs_list_dir(src, ents, 64);
+    if (n < 0) {
+        kfree(ents);
+        return 0;
+    }
+    if (n > 64) n = 64;
+
+    site_ensure_dir(dst);
+    for (int i = 0; i < n; i++) {
+        const char *name = ents[i].name;
+        if (!name[0]) continue;
+        if (name[0] == '.' && name[1] == '\0') continue;
+        if (name[0] == '.' && name[1] == '.' && name[2] == '\0') continue;
+
+        char sp[300], dp[300];
+        if (site_copy(sp, (int)sizeof(sp), src) >= (int)sizeof(sp) - 1) continue;
+        site_cat(sp, (int)sizeof(sp), "\\");
+        site_cat(sp, (int)sizeof(sp), name);
+        if (site_copy(dp, (int)sizeof(dp), dst) >= (int)sizeof(dp) - 1) continue;
+        site_cat(dp, (int)sizeof(dp), "\\");
+        site_cat(dp, (int)sizeof(dp), name);
+
+        if (ents[i].type == SLYZFS_DIR_DIR) {
+            (*dirs)++;
+            site_copy_tree(sp, dp, depth + 1, files, dirs, bytes);
+        } else {
+            if (slyzfs_copy_file(sp, dp) >= 0) {
+                (*files)++;
+                *bytes += ents[i].size;
+            }
+        }
+    }
+    kfree(ents);
+    return 1;
+}
+
+static uint32_t zip_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint16_t zip_u16(const uint8_t *p) {
+    return (uint16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8));
+}
+
+static int zip_read(void *fh, uint32_t off, void *buf, int n) {
+    if (slyzfs_seek(fh, off) != 0) return 0;
+    int got = 0;
+    while (got < n) {
+        int r = slyzfs_read(fh, (uint8_t *)buf + got, n - got);
+        if (r <= 0) return 0;
+        got += r;
+    }
+    return 1;
+}
+
+static int site_zip_name_ok(const char *name, int len) {
+    if (len <= 0 || len >= 255) return 0;
+    if (name[0] == '/' || name[0] == '\\' || name[0] == ':') return 0;
+    int start = 0;
+    for (int i = 0; i <= len; i++) {
+        if (i == len || name[i] == '/' || name[i] == '\\') {
+            int sl = i - start;
+            if (sl == 2 && name[start] == '.' && name[start + 1] == '.') return 0;
+            start = i + 1;
+        }
+        if (i < len) {
+            unsigned char c = (unsigned char)name[i];
+            if (c < 0x20 || c == 0x7F || c == ':') return 0;
+        }
+    }
+    return 1;
+}
+
+static int site_deploy_zip(const char *path, uint32_t *out_files,
+                           uint32_t *out_dirs, uint32_t *out_bytes) {
+    struct SlyzDirEntry st;
+    if (!slyzfs_stat(path, &st) || st.type != 1) return -1;
+    uint32_t size = st.size;
+    if (size < 22) return -1;
+
+    void *fh = slyzfs_open(path, "r");
+    if (!fh) return -1;
+
+    uint32_t tail_len = size < 65557u ? size : 65557u;
+    uint8_t *tail = (uint8_t *)kmalloc(tail_len);
+    if (!tail || !zip_read(fh, size - tail_len, tail, (int)tail_len)) {
+        if (tail) kfree(tail);
+        slyzfs_close(fh);
+        return -1;
+    }
+
+    int eocd = -1;
+    for (int i = (int)tail_len - 22; i >= 0; i--) {
+        if (zip_u32(tail + i) == 0x06054b50u) { eocd = i; break; }
+    }
+    if (eocd < 0) {
+        kfree(tail);
+        slyzfs_close(fh);
+        return -1;
+    }
+    uint32_t count = zip_u16(tail + eocd + 10);
+    uint32_t cd_size = zip_u32(tail + eocd + 12);
+    uint32_t cd_off = zip_u32(tail + eocd + 16);
+    kfree(tail);
+
+    if (cd_size == 0 || cd_size > 512u * 1024u || cd_off >= size ||
+        cd_size > size - cd_off || count == 0 || count > 4096u) {
+        slyzfs_close(fh);
+        return -1;
+    }
+    uint8_t *cd = (uint8_t *)kmalloc(cd_size);
+    if (!cd || !zip_read(fh, cd_off, cd, (int)cd_size)) {
+        if (cd) kfree(cd);
+        slyzfs_close(fh);
+        return -1;
+    }
+
+    uint32_t files = 0, dirs = 0, bytes = 0;
+    uint32_t pos = 0;
+    int unsafe = 0;
+    int failed = 0;
+
+    for (uint32_t idx = 0; idx < count; idx++) {
+        if (pos + 46u > cd_size || zip_u32(cd + pos) != 0x02014b50u) { failed++; break; }
+
+        uint16_t method = zip_u16(cd + pos + 10);
+        uint32_t csize = zip_u32(cd + pos + 20);
+        uint32_t usize = zip_u32(cd + pos + 24);
+        uint16_t nlen = zip_u16(cd + pos + 28);
+        uint16_t elen = zip_u16(cd + pos + 30);
+        uint16_t clen = zip_u16(cd + pos + 32);
+        uint32_t lho = zip_u32(cd + pos + 42);
+        uint32_t rec = 46u + (uint32_t)nlen + (uint32_t)elen + (uint32_t)clen;
+
+        if (pos + rec > cd_size || nlen == 0 || nlen >= 255u) { failed++; break; }
+
+        char name[256];
+        for (uint16_t i = 0; i < nlen; i++) name[i] = (char)cd[pos + 46u + i];
+        name[nlen] = '\0';
+        pos += rec;
+
+        if (!site_zip_name_ok(name, (int)nlen)) { unsafe = 1; break; }
+
+        char rel[256];
+        int rl = 0;
+        for (uint16_t i = 0; i < nlen && rl < (int)sizeof(rel) - 1; i++) {
+            rel[rl++] = (name[i] == '/') ? '\\' : name[i];
+        }
+        rel[rl] = '\0';
+
+        char dst[300];
+        site_copy(dst, (int)sizeof(dst), "srv\\www");
+        site_cat(dst, (int)sizeof(dst), "\\");
+        site_cat(dst, (int)sizeof(dst), rel);
+
+        if (name[nlen - 1] == '/') {
+            site_ensure_dir(dst);
+            dirs++;
+            continue;
+        }
+
+        if (csize > 4u * 1024u * 1024u || usize > 4u * 1024u * 1024u ||
+            lho >= size || bytes + usize > 256u * 1024u * 1024u) {
+            failed++;
+            continue;
+        }
+
+        uint8_t lh[30];
+        if (!zip_read(fh, lho, lh, 30) || zip_u32(lh) != 0x04034b50u) {
+            failed++;
+            continue;
+        }
+        uint32_t data_off = lho + 30u + (uint32_t)zip_u16(lh + 26) +
+                            (uint32_t)zip_u16(lh + 28);
+        if (data_off > size || csize > size - data_off) {
+            failed++;
+            continue;
+        }
+
+        uint8_t *comp = (uint8_t *)kmalloc(csize ? csize : 1);
+        if (!comp || !zip_read(fh, data_off, comp, (int)csize)) {
+            if (comp) kfree(comp);
+            failed++;
+            continue;
+        }
+
+        uint8_t *data = comp;
+        int data_len = (int)csize;
+        uint8_t *inflated = 0;
+
+        if (method == 0) {
+            if (csize != usize) {
+                kfree(comp);
+                failed++;
+                continue;
+            }
+        } else if (method == 8) {
+            inflated = (uint8_t *)kmalloc(usize ? usize : 1);
+            if (!inflated) {
+                kfree(comp);
+                failed++;
+                continue;
+            }
+            int got = 0;
+            if (!img_inflate_raw(comp, (int)csize, inflated, (int)usize, &got) ||
+                got != (int)usize) {
+                kfree(inflated);
+                kfree(comp);
+                failed++;
+                continue;
+            }
+            data = inflated;
+            data_len = (int)usize;
+        } else {
+            kfree(comp);
+            failed++;
+            continue;
+        }
+
+        char parent[300];
+        site_copy(parent, (int)sizeof(parent), dst);
+        for (int i = (int)sizeof(parent) - 1; i >= 0; i--) {
+            if (parent[i] == '\\') { parent[i] = '\0'; break; }
+            if (parent[i] == '\0') continue;
+        }
+        site_ensure_dir(parent);
+
+        void *out = slyzfs_open(dst, "w");
+        int wrote = -1;
+        if (out) {
+            wrote = slyzfs_write(out, data, data_len);
+            slyzfs_close(out);
+        }
+        if (wrote == data_len) {
+            files++;
+            bytes += (uint32_t)data_len;
+        } else {
+            failed++;
+        }
+
+        if (inflated) kfree(inflated);
+        kfree(comp);
+    }
+
+    kfree(cd);
+    slyzfs_close(fh);
+
+    if (unsafe) return -2;
+    *out_files = files;
+    *out_dirs = dirs;
+    *out_bytes = bytes;
+    return failed ? -3 : 0;
+}
+
+static int site_is_zip(const char *path) {
+    int n = 0;
+    while (path && path[n]) n++;
+    if (n < 4) return 0;
+    const char *e = path + n - 4;
+    return e[0] == '.' &&
+           (e[1] == 'z' || e[1] == 'Z') &&
+           (e[2] == 'i' || e[2] == 'I') &&
+           (e[3] == 'p' || e[3] == 'P');
+}
+
+static void cmd_site(const char *args) {
+    const struct AuthUser *me = auth_current();
+    if (!me || me->uid != 0) {
+        printk("site: permission denied (root only)\n");
+        return;
+    }
+
+    char work[24];
+    const char *p = args;
+    int n = 0;
+    while (p && (*p == ' ' || *p == '\t')) p++;
+    while (p && *p && *p != ' ' && *p != '\t' && n < (int)sizeof(work) - 1) {
+        work[n++] = *p++;
+    }
+    work[n] = '\0';
+    while (p && (*p == ' ' || *p == '\t')) p++;
+
+    uint32_t enabled = 0, port = 80, listing = 1;
+    site_cfg_read(&enabled, &port, &listing);
+
+    if (work[0] == '\0' || cmd_strcmp(work, "status") == 0) {
+        printk("site: %s\n",
+               process_site_running() ? "running in ring3" : "stopped");
+        printk("  pid    : %d\n", process_site_pid());
+        printk("  enabled: %u\n", enabled);
+        printk("  port   : %u\n", port);
+        printk("  root   : srv\\www\n");
+        printk("  index  : index.html\n");
+        printk("  listing: %u\n", listing);
+        printk("  config : etc\\site.cfg\n");
+        site_print_url(port);
+        return;
+    }
+
+    if (cmd_strcmp(work, "enable") == 0) {
+        if (!site_cfg_write(1, port, listing)) {
+            printk("site: cannot write etc\\site.cfg\n");
+            return;
+        }
+        if (process_site_running()) process_site_stop();
+        if (process_site_start_embedded((uint16_t)port) < 0) {
+            printk("site: service start failed\n");
+            return;
+        }
+        printk("site: enabled on port %u\n", port);
+        site_print_url(port);
+        return;
+    }
+
+    if (cmd_strcmp(work, "disable") == 0) {
+        site_cfg_write(0, port, listing);
+        process_site_stop();
+        printk("site: disabled\n");
+        return;
+    }
+
+    if (cmd_strcmp(work, "start") == 0) {
+        site_cfg_write(1, port, listing);
+        if (process_site_running()) process_site_stop();
+        if (process_site_start_embedded((uint16_t)port) >= 0) {
+            printk("site: started on port %u\n", port);
+            site_print_url(port);
+        } else {
+            printk("site: start failed\n");
+        }
+        return;
+    }
+
+    if (cmd_strcmp(work, "stop") == 0) {
+        process_site_stop();
+        printk("site: stopped\n");
+        return;
+    }
+
+    if (cmd_strcmp(work, "restart") == 0) {
+        process_site_stop();
+        site_cfg_write(1, port, listing);
+        if (process_site_start_embedded((uint16_t)port) >= 0) {
+            printk("site: restarted on port %u\n", port);
+            site_print_url(port);
+        } else {
+            printk("site: restart failed\n");
+        }
+        return;
+    }
+
+    if (cmd_strcmp(work, "deploy") == 0) {
+        if (!p || !*p) {
+            printk("usage: site deploy <srv\\path\\dir|srv\\path\\site.zip>\n");
+            return;
+        }
+        char src[256];
+        if (!site_norm_path(p, src, (int)sizeof(src))) {
+            printk("site: source must be a path under srv\\\n");
+            return;
+        }
+        if (cmd_strcmp(src, "srv\\www") == 0) {
+            printk("site: source is already the web root\n");
+            return;
+        }
+
+        struct SlyzDirEntry est;
+        if (!slyzfs_stat(src, &est)) {
+            printk("site: not found: %s\n", src);
+            return;
+        }
+
+        uint32_t files = 0, dirs = 0, bytes = 0;
+        if (est.type == SLYZFS_DIR_DIR) {
+            if (!site_copy_tree(src, "srv\\www", 0, &files, &dirs, &bytes)) {
+                printk("site: directory copy failed\n");
+                return;
+            }
+            printk("site: deployed %u files, %u dirs, %u bytes\n",
+                   files, dirs, bytes);
+        } else if (site_is_zip(src)) {
+            int rc = site_deploy_zip(src, &files, &dirs, &bytes);
+            if (rc == -2) {
+                printk("site: rejected unsafe path inside archive\n");
+                return;
+            }
+            if (rc == -1) {
+                printk("site: cannot read archive: %s\n", src);
+                return;
+            }
+            if (rc == -3) {
+                printk("site: deployed with skipped entries (%u files, %u bytes)\n",
+                       files, bytes);
+            } else {
+                printk("site: deployed %u files, %u dirs, %u bytes\n",
+                       files, dirs, bytes);
+            }
+        } else {
+            printk("site: source must be a directory or a .zip archive\n");
+            return;
+        }
+        site_print_url(port);
+        return;
+    }
+
+    printk("usage: site [status|enable|disable|start|stop|restart|deploy <path>]\n");
+}
+
+static void site_service_bootstrap(void) {
+    struct SlyzDirEntry ent;
+
+    if (!slyzfs_stat("srv", &ent)) slyzfs_mkdir("srv");
+    if (!slyzfs_stat("srv\\www", &ent)) slyzfs_mkdir("srv\\www");
+    if (!slyzfs_stat("etc", &ent)) slyzfs_mkdir("etc");
+
+    if (!slyzfs_stat("etc\\site.cfg", &ent)) {
+        site_cfg_write(0, 80, 1);
+        printk("[Site] disabled by default (etc\\site.cfg)\n");
+        return;
+    }
+
+    uint32_t enabled = 0, port = 80, listing = 1;
+    site_cfg_read(&enabled, &port, &listing);
+    if (!enabled) return;
+
+    if (process_site_start_embedded((uint16_t)port) < 0) {
+        printk("[Site] ring3 service could not start\n");
+    }
+}
+
 /* 执行命令，返回 1 表示执行了，0 表示未找到 */
 static int exec_cmd(const char *cmd, char *args) {
     /* GUI 终端：passwd / su / ask 通过图形模态框取输入（见 gui.c），
@@ -4992,6 +5600,7 @@ static int exec_cmd(const char *cmd, char *args) {
     else if (cmd_strcmp(cmd, "nslookup") == 0) netcmd_nslookup(args);
     else if (cmd_strcmp(cmd, "webdav") == 0)   cmd_webdav(args);
     else if (cmd_strcmp(cmd, "remote") == 0)   cmd_remote(args);
+    else if (cmd_strcmp(cmd, "site") == 0)     cmd_site(args);
     else return 0;
     return 1;
 }
@@ -5209,6 +5818,7 @@ void shell_main(void) {
     if (mount_ok || fresh_volume) {
         webdav_service_bootstrap();
         remote_service_bootstrap();
+        site_service_bootstrap();
     }
     boot_screen_stage("Starting system", 100);
 
