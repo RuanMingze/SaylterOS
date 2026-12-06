@@ -53,7 +53,7 @@ static int parse_pkcs1(const uint8_t *der, uint32_t len,
     if (!der_tlv(der, end, &q, &tag, &val, &vlen) || tag != 0x02) return 0;
     if (!der_tlv(der, end, &q, &tag, &val, &vlen) || tag != 0x02) return 0;
     strip_zeros(&val, &vlen);
-    if (vlen < 128 || vlen > 512) return 0;
+    if (vlen < 256 || vlen > 512) return 0;   /* 至少 RSA-2048 */
     *n = val;
     *n_len = vlen;
 
@@ -169,6 +169,7 @@ int site_pem_load(struct SitePem *out,
     }
 
     out->key_alloc = kder;
+    out->key_alloc_len = klen;
     out->cred.rsa_n = n;
     out->cred.rsa_n_len = n_len;
     out->cred.rsa_d = d;
@@ -185,8 +186,10 @@ void site_pem_free(struct SitePem *p) {
         }
     }
     if (p->key_alloc) {
+        m_zero(p->key_alloc, p->key_alloc_len);
         heap_release(p->key_alloc);
         p->key_alloc = 0;
+        p->key_alloc_len = 0;
     }
     m_zero(&p->cred, (uint32_t)sizeof(p->cred));
 }

@@ -539,6 +539,9 @@ struct Process *process_create(const char *name, uint32_t quota) {
     }
     p->auth_fail_count = 0;
     p->auth_lock_until = 0;
+    p->net_listen_port = 0;
+    p->net_listen_port2 = 0;
+    p->reserved_listen = 0;
 
     /* 初始用户上下文（首次 iretq 前由 process_enter 使用；之后由
      * 定时器抢占保存/恢复）。 */
@@ -954,6 +957,8 @@ void process_destroy(struct Process *p) {
     p->caps = 0;
     p->fs_uid = 0;
     p->share_root[0] = '\0';
+    p->net_listen_port = 0;
+    p->net_listen_port2 = 0;
 
     if (p->cr3) {
         /* 进程可能刚在别的 CPU 上退出，其 CR3 仍被该 CPU 缓存。
@@ -1296,6 +1301,13 @@ static int fs_path_take(struct Process *p, uint64_t va, char *out, int cap, int 
          * Slyz 程序，远程控制宿主只能看远程配置与配对密钥。
          * 绝不能把 etc\shadow 暴露给尚未建立沙箱的 Ring3 进程。 */
         if (for_write) return SAYLTER_EACCES;
+        /* 站点证书/私钥只授予带 PROC_CAP_SITE 的服务。 */
+        if (!proc_has_cap(p, PROC_CAP_SITE) &&
+            (proc_strcmp_local(out, "etc\\site.cfg") == 0 ||
+             proc_strcmp_local(out, "etc\\site.crt") == 0 ||
+             proc_strcmp_local(out, "etc\\site.key") == 0)) {
+            return SAYLTER_EACCES;
+        }
         if (proc_has_cap(p, PROC_CAP_FS_SHARE)) {
             if (proc_strcmp_local(out, "etc\\webdav.cfg") == 0 ||
                 proc_strcmp_local(out, "etc\\site.cfg") == 0 ||
@@ -1304,6 +1316,13 @@ static int fs_path_take(struct Process *p, uint64_t va, char *out, int cap, int 
                 proc_strcmp_local(out, "system\\apps\\webdav.slyz3") == 0 ||
                 (ws_strncmp_local(out, "srv", 3) == 0 &&
                  (out[3] == '\0' || out[3] == '\\'))) {
+                return 0;
+            }
+        }
+        if (proc_has_cap(p, PROC_CAP_SITE)) {
+            if (proc_strcmp_local(out, "etc\\site.cfg") == 0 ||
+                proc_strcmp_local(out, "etc\\site.crt") == 0 ||
+                proc_strcmp_local(out, "etc\\site.key") == 0) {
                 return 0;
             }
         }
@@ -1691,10 +1710,13 @@ static uint64_t sys_service_bind(struct Process *p, uint64_t path_va) {
         i++;
     }
     p->share_root[i] = '\0';
-    /* WebDAV 有认证通道：绑定后丢弃 root 凭证，必须重新认证。
-     * 静态站点服务没有认证面，沙箱本身已限制在 srv\www，保留 uid 0
-     * 以便直接读取站点文件。 */
-    p->fs_uid = proc_has_cap(p, PROC_CAP_AUTH) ? 0xFFFFu : 0u;
+    /* 只有站点能力位保留 uid 0（沙箱限制在 srv\www）；其余服务
+     * 绑定后一律丢弃 root 凭证，必须重新认证。 */
+    if (proc_has_cap(p, PROC_CAP_SITE) && !proc_has_cap(p, PROC_CAP_AUTH)) {
+        p->fs_uid = 0u;
+    } else {
+        p->fs_uid = 0xFFFFu;
+    }
     return 0;
 }
 
@@ -1722,10 +1744,12 @@ static uint64_t sys_net_listen(struct Process *p, uint64_t port) {
     if (!p->share_root[0] && !proc_has_cap(p, PROC_CAP_REMOTE)) {
         return (uint64_t)(int64_t)SAYLTER_EPERM;
     }
-    /* 站点服务需要占用 80/443；其余特权端口仍只允许 >= 1024。 */
+    /* 只有站点能力位可以占用 80/443；其余特权端口仍只允许 >= 1024。 */
     if (port == 0 || port > 65535u) return (uint64_t)(int64_t)SAYLTER_EINVAL;
-    if (port < 1024u && port != 80u && port != 443u) {
-        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    if (port < 1024u) {
+        int site_port = proc_has_cap(p, PROC_CAP_SITE) &&
+                        (port == 80u || port == 443u);
+        if (!site_port) return (uint64_t)(int64_t)SAYLTER_EACCES;
     }
     if (p->net_listen_port == (uint16_t)port ||
         p->net_listen_port2 == (uint16_t)port) return 0;
@@ -2880,6 +2904,9 @@ static int service_poll_site(struct CpuSched *cs, uint32_t now) {
         if (g_site->net_listen_port) {
             net_tcp_unlisten_port(g_site->net_listen_port);
         }
+        if (g_site->net_listen_port2) {
+            net_tcp_unlisten_port(g_site->net_listen_port2);
+        }
         process_destroy(g_site);
         g_site = 0;
         g_site_restart_ms = now + 2000u;
@@ -2890,7 +2917,7 @@ static int service_poll_site(struct CpuSched *cs, uint32_t now) {
         if (now < g_site_restart_ms) return 0;
         uint32_t len = (uint32_t)(sited_blob_end - sited_blob);
         g_site = service_spawn(sited_blob, len, "sited", "srv\\www",
-                               PROC_CAP_NET | PROC_CAP_FS_SHARE);
+                               PROC_CAP_NET | PROC_CAP_FS_SHARE | PROC_CAP_SITE);
         if (!g_site) {
             g_site_restart_ms = now + 5000u;
             return 0;
@@ -3037,7 +3064,7 @@ int process_site_start_embedded(uint16_t port) {
 
     uint32_t len = (uint32_t)(sited_blob_end - sited_blob);
     g_site = service_spawn(sited_blob, len, "sited", "srv\\www",
-                           PROC_CAP_NET | PROC_CAP_FS_SHARE);
+                           PROC_CAP_NET | PROC_CAP_FS_SHARE | PROC_CAP_SITE);
     if (!g_site) {
         printk("[SITE] cannot start sited service\n");
         return -1;

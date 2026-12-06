@@ -2001,7 +2001,7 @@ int rsa_sign_pss_sha256(const uint8_t *n, uint32_t n_len,
     uint32_t mod_bits = rsa_bit_length(n, n_len);
     uint32_t em_bits = mod_bits - 1u;
     uint32_t em_len = (em_bits + 7u) / 8u;
-    if (em_len > n_len || em_len < 34u) return 0;
+    if (em_len > n_len || em_len < 66u) return 0;   /* hLen + sLen + 2 */
 
     uint8_t salt[32];
     crypto_random(salt, sizeof(salt));

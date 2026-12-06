@@ -42,6 +42,8 @@
  * 在未绑定共享目录的情况下监听端口。默认关闭，只有内核加载的
  * rcd 服务镜像拥有。 */
 #define PROC_CAP_REMOTE    0x0008u
+/* 静态站点专用：允许监听 80/443，并读取站点 TLS 证书与私钥。 */
+#define PROC_CAP_SITE      0x0010u
 
 #define PROC_FS_FDS        16
 #define PROC_NET_FDS       8

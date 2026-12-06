@@ -12,6 +12,7 @@ struct SitePem {
     struct Tls13Cred cred;
     uint8_t *cert_alloc[SITE_PEM_MAX_CERTS];
     uint8_t *key_alloc;
+    uint32_t key_alloc_len;
 };
 
 /* 成功返回 0；证书或私钥格式错误返回 -1。 */

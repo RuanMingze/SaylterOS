@@ -25,8 +25,11 @@ HTTPS 证书从 SlyzFS 导入，固定路径：
 
 ```text
 etc\site.crt    PEM 证书（可包含多张，第一张为站点证书）
-etc\site.key    PEM 私钥（PKCS#8 或 PKCS#1，RSA 2048）
+etc\site.key    PEM 私钥（PKCS#8 或 PKCS#1，RSA >= 2048）
 ```
+
+`etc\site.crt` / `etc\site.key` 只对带 `PROC_CAP_SITE` 的站点服务可见；
+1024 位及以下的 RSA 私钥会被拒绝加载。
 
 推荐用 OpenSSL 生成自签名证书：
 
@@ -88,3 +91,6 @@ curl -i http://<guest-ip>/%2e%2e/etc%2fsite.cfg          # 400/404，不会越�
 site deploy srv/upload/site.zip                           # 解压到 srv\www
 openssl s_client -connect <guest-ip>:443 -tls1_3 -brief   # 查看证书与套件
 ```
+
+联调用的 `build\site-test.*` 素材只在 `build.ps1 -SiteTest`（或 debug 构建）
+时注入；release 构建即使目录里残留也会忽略并打印警告。

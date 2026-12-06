@@ -3,7 +3,8 @@
     [switch]$Crazy,
     [int]$ImageSizeGB = 0,
     [string]$ImagePath = '',
-    [switch]$LegacyInstaller
+    [switch]$LegacyInstaller,
+    [switch]$SiteTest
 )
 
 $bld = 'build'
@@ -1512,12 +1513,20 @@ $etcVersionFile = "$bld\etc-version.txt"
 Set-Content -LiteralPath $etcVersionFile -Value $OsVersion -NoNewline -Encoding Ascii
 $preload += "$etcVersionFile=C:\etc\version"
 
-# HTTPS/站点联调素材：仅当本地生成了测试文件时注入，不进入正式发行物。
-if (Test-Path "$bld\site-test.crt") { $preload += "$bld\site-test.crt=C:\etc\site.crt" }
-if (Test-Path "$bld\site-test.key") { $preload += "$bld\site-test.key=C:\etc\site.key" }
-if (Test-Path "$bld\site-test.cfg") { $preload += "$bld\site-test.cfg=C:\etc\site.cfg" }
-if (Test-Path "$bld\site-test-index.html") { $preload += "$bld\site-test-index.html=C:\srv\www\index.html" }
-if (Test-Path "$bld\site-test.zip") { $preload += "$bld\site-test.zip=C:\srv\upload\demo.zip" }
+# HTTPS/站点联调素材：仅在显式联调（-SiteTest）或 debug 构建注入。
+if ($SiteTest -or $buildMode -eq 'debug') {
+    if (Test-Path "$bld\site-test.crt") { $preload += "$bld\site-test.crt=C:\etc\site.crt" }
+    if (Test-Path "$bld\site-test.key") { $preload += "$bld\site-test.key=C:\etc\site.key" }
+    if (Test-Path "$bld\site-test.cfg") { $preload += "$bld\site-test.cfg=C:\etc\site.cfg" }
+    if (Test-Path "$bld\site-test-index.html") { $preload += "$bld\site-test-index.html=C:\srv\www\index.html" }
+    if (Test-Path "$bld\site-test.zip") { $preload += "$bld\site-test.zip=C:\srv\upload\demo.zip" }
+} else {
+    foreach ($f in @('site-test.crt','site-test.key','site-test.cfg','site-test.zip')) {
+        if (Test-Path "$bld\$f") {
+            Write-Host ("  WARN: debug asset {0} ignored in {1} build" -f $f, $buildMode) -ForegroundColor Yellow
+        }
+    }
+}
 & $gpp -std=c++17 -O2 '-Isrc\include' -o "$bld\mkfs2.exe" 'tools\mkfs2\mkfs2.cpp'
 if ($LASTEXITCODE -ne 0) {
     Write-Host '  MKFS2 BUILD FAILED' -ForegroundColor Red
