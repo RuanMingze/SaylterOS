@@ -126,8 +126,8 @@ void net_tcp_close(void);
  *   net_tcp_server_send  ==len 成功，-1 失败；
  *   net_tcp_server_active 只对已建立（或半关闭）的连接返回 1。 */
 #define NET_TCP_SERVER_MAX 4
-/* 同时监听的端口数：WebDAV(8080)、远程控制(8443)、站点(80) 并存。 */
-#define NET_TCP_LISTEN_MAX 3
+/* 同时监听的端口数：WebDAV(8080)、远程控制(8443)、站点(80/443) 并存。 */
+#define NET_TCP_LISTEN_MAX 4
 
 int  net_tcp_listen(uint16_t port);
 /* 带所有者版本的监听：同一端口只允许同一个进程重复监听；

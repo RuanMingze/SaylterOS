@@ -199,6 +199,17 @@ int rsa_encrypt_pkcs1(const uint8_t *n, uint32_t n_len,
                       const uint8_t *message, uint32_t message_len,
                       uint8_t *out);
 
+/* 私钥运算 out = in^d mod n（sited HTTPS 使用）。 */
+int rsa_private_op(const uint8_t *n, uint32_t n_len,
+                   const uint8_t *d, uint32_t d_len,
+                   const uint8_t *in, uint32_t in_len,
+                   uint8_t *out, uint32_t out_len);
+
+/* RSA-PSS 签名（TLS 1.3 CertificateVerify，盐长 32）。sig 长度 = n_len。 */
+int rsa_sign_pss_sha256(const uint8_t *n, uint32_t n_len,
+                        const uint8_t *d, uint32_t d_len,
+                        const uint8_t digest[32], uint8_t *sig);
+
 /* ============================================================
  * ECDSA P-256（prime256v1）验证
  * ------------------------------------------------------------

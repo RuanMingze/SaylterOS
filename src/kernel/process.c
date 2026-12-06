@@ -1299,6 +1299,8 @@ static int fs_path_take(struct Process *p, uint64_t va, char *out, int cap, int 
         if (proc_has_cap(p, PROC_CAP_FS_SHARE)) {
             if (proc_strcmp_local(out, "etc\\webdav.cfg") == 0 ||
                 proc_strcmp_local(out, "etc\\site.cfg") == 0 ||
+                proc_strcmp_local(out, "etc\\site.crt") == 0 ||
+                proc_strcmp_local(out, "etc\\site.key") == 0 ||
                 proc_strcmp_local(out, "system\\apps\\webdav.slyz3") == 0 ||
                 (ws_strncmp_local(out, "srv", 3) == 0 &&
                  (out[3] == '\0' || out[3] == '\\'))) {
@@ -1720,14 +1722,23 @@ static uint64_t sys_net_listen(struct Process *p, uint64_t port) {
     if (!p->share_root[0] && !proc_has_cap(p, PROC_CAP_REMOTE)) {
         return (uint64_t)(int64_t)SAYLTER_EPERM;
     }
-    /* 站点服务需要占用 80；其余特权端口仍只允许 >= 1024。 */
+    /* 站点服务需要占用 80/443；其余特权端口仍只允许 >= 1024。 */
     if (port == 0 || port > 65535u) return (uint64_t)(int64_t)SAYLTER_EINVAL;
-    if (port < 1024u && port != 80u) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    if (port < 1024u && port != 80u && port != 443u) {
+        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    }
+    if (p->net_listen_port == (uint16_t)port ||
+        p->net_listen_port2 == (uint16_t)port) return 0;
+    if (p->net_listen_port != 0 && p->net_listen_port2 != 0) {
+        return (uint64_t)(int64_t)SAYLTER_ENOSPC;
+    }
+
     net_poll();
     if (net_tcp_listen_ex((uint16_t)port, p->pid) != 0) {
         return (uint64_t)(int64_t)SAYLTER_EIO;
     }
-    p->net_listen_port = (uint16_t)port;
+    if (p->net_listen_port == 0) p->net_listen_port = (uint16_t)port;
+    else p->net_listen_port2 = (uint16_t)port;
     return 0;
 }
 
@@ -1740,7 +1751,9 @@ static uint64_t sys_net_accept(struct Process *p) {
         if (!net_tcp_server_readable(i)) continue;
         /* 连接槽必须属于本进程监听的端口，防止另一个服务
          * （WebDAV / 远程控制）accept 到不属于自己的会话。 */
-        if (net_tcp_server_local_port(i) != (int)p->net_listen_port) continue;
+        int lport = net_tcp_server_local_port(i);
+        if (lport != (int)p->net_listen_port &&
+            lport != (int)p->net_listen_port2) continue;
 
         int used = 0;
         for (int k = 0; k < PROC_NET_FDS; k++) {
@@ -1802,6 +1815,7 @@ static uint64_t sys_net_peer(struct Process *p, uint64_t fd, uint64_t out_va) {
     struct SaylterPeer peer;
     proc_memzero(&peer, (uint32_t)sizeof(peer));
     net_tcp_server_peer(slot, &peer.ip, &peer.port);
+    peer.reserved = (uint16_t)net_tcp_server_local_port(slot);
     if (user_write_buf(p, out_va, (const char *)&peer, (int)sizeof(peer)) != 0) {
         return (uint64_t)(int64_t)SAYLTER_EINVAL;
     }
@@ -3048,6 +3062,7 @@ void process_site_stop(void) {
     g_site_wanted = 0;
     if (g_site && g_site->net_listen_port) {
         net_tcp_unlisten_port(g_site->net_listen_port);
+        if (g_site->net_listen_port2) net_tcp_unlisten_port(g_site->net_listen_port2);
     } else if (g_site_port) {
         net_tcp_unlisten_port(g_site_port);
     }

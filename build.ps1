@@ -505,9 +505,23 @@ Write-Host ("  OK rcd remote daemon (image {0}, bss {1}, entry +0x{2:X})" -f `
             $rcdImageSize, $rcdBssSize, $rcdEntryOff)
 
 # ---- Ring3 静态网站服务（sited，Pro） ----
-$siteObj = "$bld\sited_main.o"
-& $x64gcc @svcCflags -c -o $siteObj 'src\user\sited.c' 2>&1 | ForEach-Object { Write-Host $_ }
-if (!(Test-Path $siteObj)) {
+$siteSources = @(
+    @{ Src = 'src\user\sited.c';      Obj = "$bld\sited_main.o" },
+    @{ Src = 'src\user\site_pem.c';   Obj = "$bld\sited_pem.o" },
+    @{ Src = 'src\user\remote_tls.c'; Obj = "$bld\sited_tls.o" },
+    @{ Src = 'src\kernel\crypto.c';   Obj = "$bld\sited_crypto.o" }
+)
+$siteCflags = @($svcCflags | Where-Object { $_ -ne '-O2' }) +
+    @('-Os', '-flto', '-ffunction-sections', '-fdata-sections',
+      '-DSITE_TLS_CERT', '-DSITE_TLS_X25519_ONLY')
+$siteObjs = @()
+$siteBuildFailed = $false
+foreach ($item in $siteSources) {
+    & $x64gcc @siteCflags -c -o $item.Obj $item.Src 2>&1 | ForEach-Object { Write-Host $_ }
+    if (!(Test-Path $item.Obj)) { $siteBuildFailed = $true }
+    $siteObjs += $item.Obj
+}
+if ($siteBuildFailed) {
     Write-Host '  SITE DAEMON COMPILE FAILED' -ForegroundColor Red
     exit 1
 }
@@ -515,8 +529,9 @@ if (!(Test-Path $siteObj)) {
 $siteElf = "$bld\sited.elf"
 $siteRaw = "$bld\sited.raw.bin"
 & $x64gcc '-nostdlib', '-m64', '-no-pie', '-Wl,--build-id=none' `
+    '-flto', '-Wl,--gc-sections' `
     '-T', 'src\user\sited.ld' `
-    -o $siteElf $siteObj 2>&1 | ForEach-Object { Write-Host $_ }
+    -o $siteElf @siteObjs 2>&1 | ForEach-Object { Write-Host $_ }
 if (!(Test-Path $siteElf)) {
     Write-Host '  SITE DAEMON LINK FAILED' -ForegroundColor Red
     exit 1
@@ -1496,6 +1511,13 @@ if (Test-Path "$bld\hello.slys") {
 $etcVersionFile = "$bld\etc-version.txt"
 Set-Content -LiteralPath $etcVersionFile -Value $OsVersion -NoNewline -Encoding Ascii
 $preload += "$etcVersionFile=C:\etc\version"
+
+# HTTPS/站点联调素材：仅当本地生成了测试文件时注入，不进入正式发行物。
+if (Test-Path "$bld\site-test.crt") { $preload += "$bld\site-test.crt=C:\etc\site.crt" }
+if (Test-Path "$bld\site-test.key") { $preload += "$bld\site-test.key=C:\etc\site.key" }
+if (Test-Path "$bld\site-test.cfg") { $preload += "$bld\site-test.cfg=C:\etc\site.cfg" }
+if (Test-Path "$bld\site-test-index.html") { $preload += "$bld\site-test-index.html=C:\srv\www\index.html" }
+if (Test-Path "$bld\site-test.zip") { $preload += "$bld\site-test.zip=C:\srv\upload\demo.zip" }
 & $gpp -std=c++17 -O2 '-Isrc\include' -o "$bld\mkfs2.exe" 'tools\mkfs2\mkfs2.cpp'
 if ($LASTEXITCODE -ne 0) {
     Write-Host '  MKFS2 BUILD FAILED' -ForegroundColor Red

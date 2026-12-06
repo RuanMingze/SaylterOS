@@ -819,7 +819,7 @@ static const char *help_text[] = {
     "  remote [status|enable|disable|start|stop|restart|kickall|key|rotate-key]",
     "                                  Ring3 remote control (TLS 1.3 PSK, off by default)",
     "  site [status|enable|disable|start|stop|restart]",
-    "                                  Static website on port 80 (Pro, off by default)",
+    "                                  Static site on HTTP 80 + HTTPS 443 (Pro, off by default)",
     "  site deploy <dir|zip>           Publish srv\\upload\\... into srv\\www",
     0
 };
@@ -4924,10 +4924,13 @@ static int site_cat(char *dst, int cap, const char *src) {
     return n + i;
 }
 
-static int site_cfg_read(uint32_t *enabled, uint32_t *port, uint32_t *listing) {
+static int site_cfg_read(uint32_t *enabled, uint32_t *port, uint32_t *listing,
+                         uint32_t *https, uint32_t *https_port) {
     *enabled = 0;
     *port = 80;
     *listing = 1;
+    *https = 1;
+    *https_port = 443;
 
     void *fh = slyzfs_open("etc\\site.cfg", "r");
     if (!fh) return 0;
@@ -4976,6 +4979,18 @@ static int site_cfg_read(uint32_t *enabled, uint32_t *port, uint32_t *listing) {
                 } else if (cmd_strcmp(k, "listing") == 0) {
                     *listing = (cmd_strcmp(v, "0") == 0 || cmd_strcmp(v, "false") == 0 ||
                                 cmd_strcmp(v, "off") == 0) ? 0u : 1u;
+                } else if (cmd_strcmp(k, "https") == 0) {
+                    *https = (cmd_strcmp(v, "0") == 0 || cmd_strcmp(v, "false") == 0 ||
+                              cmd_strcmp(v, "off") == 0) ? 0u : 1u;
+                } else if (cmd_strcmp(k, "https_port") == 0) {
+                    uint32_t p = 0;
+                    int ok = (*v != '\0');
+                    for (char *q = v; *q; q++) {
+                        if (*q < '0' || *q > '9') { ok = 0; break; }
+                        p = p * 10u + (uint32_t)(*q - '0');
+                        if (p > 65535u) { ok = 0; break; }
+                    }
+                    if (ok && p > 0) *https_port = p;
                 }
             }
         }
@@ -4984,13 +4999,18 @@ static int site_cfg_read(uint32_t *enabled, uint32_t *port, uint32_t *listing) {
     return 1;
 }
 
-static int site_cfg_write(uint32_t enabled, uint32_t port, uint32_t listing) {
-    char buf[256];
+static int site_cfg_write(uint32_t enabled, uint32_t port, uint32_t listing,
+                          uint32_t https, uint32_t https_port) {
+    char buf[320];
     int n = 0;
     n = rbuf_add(buf, (int)sizeof(buf), n, "# SaylterOS static site\nenabled=");
     n = rbuf_add_u32(buf, (int)sizeof(buf), n, enabled);
     n = rbuf_add(buf, (int)sizeof(buf), n, "\nport=");
     n = rbuf_add_u32(buf, (int)sizeof(buf), n, port);
+    n = rbuf_add(buf, (int)sizeof(buf), n, "\nhttp=1\nhttps=");
+    n = rbuf_add_u32(buf, (int)sizeof(buf), n, https);
+    n = rbuf_add(buf, (int)sizeof(buf), n, "\nhttps_port=");
+    n = rbuf_add_u32(buf, (int)sizeof(buf), n, https_port);
     n = rbuf_add(buf, (int)sizeof(buf), n,
                  "\nroot=srv\\www\nindex=index.html\nlisting=");
     n = rbuf_add_u32(buf, (int)sizeof(buf), n, listing);
@@ -5117,7 +5137,7 @@ static uint16_t zip_u16(const uint8_t *p) {
 }
 
 static int zip_read(void *fh, uint32_t off, void *buf, int n) {
-    if (slyzfs_seek(fh, off) != 0) return 0;
+    slyzfs_seek(fh, off);
     int got = 0;
     while (got < n) {
         int r = slyzfs_read(fh, (uint8_t *)buf + got, n - got);
@@ -5292,10 +5312,9 @@ static int site_deploy_zip(const char *path, uint32_t *out_files,
         }
 
         char parent[300];
-        site_copy(parent, (int)sizeof(parent), dst);
-        for (int i = (int)sizeof(parent) - 1; i >= 0; i--) {
+        int pl = site_copy(parent, (int)sizeof(parent), dst);
+        for (int i = pl - 1; i >= 0; i--) {
             if (parent[i] == '\\') { parent[i] = '\0'; break; }
-            if (parent[i] == '\0') continue;
         }
         site_ensure_dir(parent);
 
@@ -5354,10 +5373,14 @@ static void cmd_site(const char *args) {
     work[n] = '\0';
     while (p && (*p == ' ' || *p == '\t')) p++;
 
-    uint32_t enabled = 0, port = 80, listing = 1;
-    site_cfg_read(&enabled, &port, &listing);
+    uint32_t enabled = 0, port = 80, listing = 1, https = 1, https_port = 443;
+    site_cfg_read(&enabled, &port, &listing, &https, &https_port);
 
     if (work[0] == '\0' || cmd_strcmp(work, "status") == 0) {
+        struct SlyzDirEntry crt;
+        struct SlyzDirEntry key;
+        int has_cert = slyzfs_stat("etc\\site.crt", &crt) &&
+                       slyzfs_stat("etc\\site.key", &key);
         printk("site: %s\n",
                process_site_running() ? "running in ring3" : "stopped");
         printk("  pid    : %d\n", process_site_pid());
@@ -5366,13 +5389,15 @@ static void cmd_site(const char *args) {
         printk("  root   : srv\\www\n");
         printk("  index  : index.html\n");
         printk("  listing: %u\n", listing);
+        printk("  https  : %u (port %u, cert %s)\n", https, https_port,
+               has_cert ? "etc\\site.crt" : "missing");
         printk("  config : etc\\site.cfg\n");
         site_print_url(port);
         return;
     }
 
     if (cmd_strcmp(work, "enable") == 0) {
-        if (!site_cfg_write(1, port, listing)) {
+        if (!site_cfg_write(1, port, listing, https, https_port)) {
             printk("site: cannot write etc\\site.cfg\n");
             return;
         }
@@ -5387,14 +5412,14 @@ static void cmd_site(const char *args) {
     }
 
     if (cmd_strcmp(work, "disable") == 0) {
-        site_cfg_write(0, port, listing);
+        site_cfg_write(0, port, listing, https, https_port);
         process_site_stop();
         printk("site: disabled\n");
         return;
     }
 
     if (cmd_strcmp(work, "start") == 0) {
-        site_cfg_write(1, port, listing);
+        site_cfg_write(1, port, listing, https, https_port);
         if (process_site_running()) process_site_stop();
         if (process_site_start_embedded((uint16_t)port) >= 0) {
             printk("site: started on port %u\n", port);
@@ -5413,7 +5438,7 @@ static void cmd_site(const char *args) {
 
     if (cmd_strcmp(work, "restart") == 0) {
         process_site_stop();
-        site_cfg_write(1, port, listing);
+        site_cfg_write(1, port, listing, https, https_port);
         if (process_site_start_embedded((uint16_t)port) >= 0) {
             printk("site: restarted on port %u\n", port);
             site_print_url(port);
@@ -5488,13 +5513,13 @@ static void site_service_bootstrap(void) {
     if (!slyzfs_stat("etc", &ent)) slyzfs_mkdir("etc");
 
     if (!slyzfs_stat("etc\\site.cfg", &ent)) {
-        site_cfg_write(0, 80, 1);
+        site_cfg_write(0, 80, 1, 1, 443);
         printk("[Site] disabled by default (etc\\site.cfg)\n");
         return;
     }
 
-    uint32_t enabled = 0, port = 80, listing = 1;
-    site_cfg_read(&enabled, &port, &listing);
+    uint32_t enabled = 0, port = 80, listing = 1, https = 1, https_port = 443;
+    site_cfg_read(&enabled, &port, &listing, &https, &https_port);
     if (!enabled) return;
 
     if (process_site_start_embedded((uint16_t)port) < 0) {

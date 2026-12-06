@@ -14,6 +14,8 @@
 #include <stdint.h>
 #include "saylter_syscall.h"
 #include "ring3_lib.h"
+#include "remote_tls.h"
+#include "site_pem.h"
 
 #define SITE_CFG_PATH       "etc\\site.cfg"
 #define SITE_ROOT_DEF       "srv\\www"
@@ -29,6 +31,9 @@ struct SiteConfig {
     uint32_t enabled;
     uint32_t port;
     uint32_t listing;
+    uint32_t http;
+    uint32_t https;
+    uint32_t https_port;
     char     root[64];
     char     index[64];
 };
@@ -37,6 +42,11 @@ static struct SiteConfig    g_cfg;
 static uint8_t             *g_io;
 static struct SaylterStat  *g_list;
 static int                  g_listen_port;
+static struct SitePem       g_pem;
+static struct Tls13Conn    *g_tls;
+static int                  g_https_active;
+static int                  g_secure;
+static uint32_t             g_https_port;
 
 /* ============================================================
  * 小工具
@@ -55,13 +65,35 @@ static void append_u32(char *buf, int cap, uint32_t v) {
     buf[len] = '\0';
 }
 
+static int conn_recv(int fd, void *buf, int len) {
+    if (g_secure) return tls13_recv_app(g_tls, (uint8_t *)buf, (uint32_t)len);
+    return net_recv_fd(fd, buf, (uint32_t)len);
+}
+
+static void close_conn(int fd) {
+    if (g_secure) {
+        tls13_close_notify(g_tls);
+        tls13_conn_close(g_tls);
+        g_secure = 0;
+    } else {
+        net_close_fd(fd);
+    }
+}
+
 static int send_all(int fd, const void *data, int len) {
     const uint8_t *p = (const uint8_t *)data;
     int done = 0;
     while (done < len) {
-        int n = net_send_fd(fd, p + done, (uint32_t)(len - done));
-        if (n <= 0) return -1;
-        done += n;
+        if (g_secure) {
+            uint32_t chunk = (uint32_t)(len - done);
+            if (chunk > 16384u) chunk = 16384u;
+            if (tls13_send_app(g_tls, p + done, chunk) != 0) return -1;
+            done += (int)chunk;
+        } else {
+            int n = net_send_fd(fd, p + done, (uint32_t)(len - done));
+            if (n <= 0) return -1;
+            done += n;
+        }
     }
     return 0;
 }
@@ -125,6 +157,9 @@ static void config_defaults(void) {
     g_cfg.enabled = 0;
     g_cfg.port = SITE_PORT_DEF;
     g_cfg.listing = 1;
+    g_cfg.http = 1;
+    g_cfg.https = 1;
+    g_cfg.https_port = 443;
     s_copy(g_cfg.root, (int)sizeof(g_cfg.root), SITE_ROOT_DEF);
     s_copy(g_cfg.index, (int)sizeof(g_cfg.index), SITE_INDEX_DEF);
 }
@@ -181,6 +216,15 @@ static void config_parse(const char *text) {
             } else if (s_icmp(key, "listing") == 0) {
                 g_cfg.listing = (s_icmp(val, "0") == 0 || s_icmp(val, "false") == 0 ||
                                  s_icmp(val, "off") == 0) ? 0u : 1u;
+            } else if (s_icmp(key, "http") == 0) {
+                g_cfg.http = (s_icmp(val, "0") == 0 || s_icmp(val, "false") == 0 ||
+                              s_icmp(val, "off") == 0) ? 0u : 1u;
+            } else if (s_icmp(key, "https") == 0) {
+                g_cfg.https = (s_icmp(val, "0") == 0 || s_icmp(val, "false") == 0 ||
+                               s_icmp(val, "off") == 0) ? 0u : 1u;
+            } else if (s_icmp(key, "https_port") == 0) {
+                uint32_t v = 0;
+                if (parse_u32(val, &v) && v > 0 && v <= 65535u) g_cfg.https_port = v;
             } else if (s_icmp(key, "root") == 0) {
                 if (root_allowed(val)) s_copy(g_cfg.root, (int)sizeof(g_cfg.root), val);
             } else if (s_icmp(key, "index") == 0) {
@@ -462,7 +506,7 @@ static int read_request(int fd, char *buf, int cap) {
     uint32_t t0 = svc_now_ms();
     buf[0] = '\0';
     while (n < cap - 1) {
-        int r = net_recv_fd(fd, buf + n, (uint32_t)(cap - 1 - n));
+        int r = conn_recv(fd, buf + n, cap - 1 - n);
         if (r < 0) return -1;
         if (r == 0) {
             if ((int32_t)(svc_now_ms() - t0) > (int32_t)SITE_HEADER_TIMEOUT) return -1;
@@ -484,7 +528,7 @@ static int read_request(int fd, char *buf, int cap) {
 static void handle_client(int fd) {
     char req[SITE_REQ_MAX];
     if (read_request(fd, req, (int)sizeof(req)) < 0) {
-        net_close_fd(fd);
+        close_conn(fd);
         return;
     }
 
@@ -505,14 +549,14 @@ static void handle_client(int fd) {
 
     if (mi == 0 || ti == 0 || req[i] == '\0') {
         send_error(fd, 400, "Bad Request", 0);
-        net_close_fd(fd);
+        close_conn(fd);
         return;
     }
 
     int head_only = 0;
     if (s_icmp(method, "OPTIONS") == 0) {
         send_header(fd, 200, "OK", 0, 0, "Allow: GET, HEAD, OPTIONS\r\n");
-        net_close_fd(fd);
+        close_conn(fd);
         return;
     }
     if (s_icmp(method, "GET") == 0) {
@@ -521,7 +565,7 @@ static void handle_client(int fd) {
         head_only = 1;
     } else {
         send_error(fd, 405, "Method Not Allowed", 0);
-        net_close_fd(fd);
+        close_conn(fd);
         return;
     }
 
@@ -541,7 +585,7 @@ static void handle_client(int fd) {
     int trailing = 0;
     if (build_rel_path(path_in, rel, (int)sizeof(rel), &trailing) != 0) {
         send_error(fd, 400, "Bad Request", head_only);
-        net_close_fd(fd);
+        close_conn(fd);
         return;
     }
 
@@ -561,19 +605,19 @@ static void handle_client(int fd) {
     struct SaylterStat st;
     if (fs_stat_path(full, &st) != 0) {
         send_error(fd, 404, "Not Found", head_only);
-        net_close_fd(fd);
+        close_conn(fd);
         return;
     }
 
     if (st.type == 1) {
         serve_file(fd, full, head_only);
-        net_close_fd(fd);
+        close_conn(fd);
         return;
     }
 
     if (st.type != 2) {
         send_error(fd, 403, "Forbidden", head_only);
-        net_close_fd(fd);
+        close_conn(fd);
         return;
     }
 
@@ -591,7 +635,7 @@ static void handle_client(int fd) {
         s_cat(extra, (int)sizeof(extra), loc);
         s_cat(extra, (int)sizeof(extra), "\r\n");
         send_header(fd, 301, "Moved Permanently", "text/html; charset=utf-8", 0, extra);
-        net_close_fd(fd);
+        close_conn(fd);
         return;
     }
 
@@ -603,18 +647,18 @@ static void handle_client(int fd) {
     struct SaylterStat ist;
     if (fs_stat_path(index_path, &ist) == 0 && ist.type == 1) {
         serve_file(fd, index_path, head_only);
-        net_close_fd(fd);
+        close_conn(fd);
         return;
     }
 
     if (!g_cfg.listing) {
         send_error(fd, 403, "Forbidden", head_only);
-        net_close_fd(fd);
+        close_conn(fd);
         return;
     }
 
     serve_listing(fd, rel, full, head_only);
-    net_close_fd(fd);
+    close_conn(fd);
 }
 
 /* ============================================================
@@ -630,6 +674,21 @@ void __attribute__((section(".text.start"), noreturn)) _start(void) {
         for (;;) svc_wait(1000);
     }
 
+    /* 证书必须在 SYS_SERVICE_BIND 之前读取：绑定后只能访问站点根。 */
+    if (g_cfg.https) {
+        int cl = 0, kl = 0;
+        uint8_t *crt = fs_read_all("etc\\site.crt", &cl, (int)SITE_PEM_MAX_FILE);
+        uint8_t *key = fs_read_all("etc\\site.key", &kl, (int)SITE_PEM_MAX_FILE);
+        if (crt && key &&
+            site_pem_load(&g_pem, crt, (uint32_t)cl, key, (uint32_t)kl) == 0) {
+            g_https_active = 1;
+        } else {
+            svc_log("[sited] https off: bad etc\\site.crt or etc\\site.key\n");
+        }
+        if (crt) heap_release(crt);
+        if (key) heap_release(key);
+    }
+
     fs_mkdir_path("srv");
     fs_mkdir_path(g_cfg.root);
 
@@ -640,18 +699,41 @@ void __attribute__((section(".text.start"), noreturn)) _start(void) {
 
     g_io = (uint8_t *)heap_alloc(SITE_CHUNK);
     g_list = (struct SaylterStat *)heap_alloc((uint32_t)sizeof(struct SaylterStat) * SITE_LIST_MAX);
-    if (!g_io || !g_list) {
+    if (g_https_active) g_tls = (struct Tls13Conn *)heap_alloc((uint32_t)sizeof(struct Tls13Conn));
+    if (!g_io || !g_list || (g_https_active && !g_tls)) {
         svc_log("[sited] out of memory\n");
         for (;;) svc_wait(1000);
     }
 
-    if (net_listen_port((int)g_cfg.port) != 0) {
-        svc_log("[sited] listen failed\n");
+    int listened = 0;
+    if (g_cfg.http) {
+        if (net_listen_port((int)g_cfg.port) == 0) {
+            g_listen_port = (int)g_cfg.port;
+            listened++;
+            svc_log("[sited] http port ");
+            svc_log_int("", (long)g_listen_port);
+        } else {
+            svc_log("[sited] http listen failed\n");
+        }
+    }
+
+    if (g_https_active) {
+        g_https_port = g_cfg.https_port;
+        if (net_listen_port((int)g_https_port) == 0) {
+            listened++;
+            svc_log("[sited] https port ");
+            svc_log_int("", (long)g_https_port);
+        } else {
+            svc_log("[sited] https listen failed\n");
+            g_https_active = 0;
+        }
+    }
+
+    if (!listened) {
+        svc_log("[sited] no listening socket\n");
         for (;;) svc_wait(1000);
     }
-    g_listen_port = (int)g_cfg.port;
-    svc_log("[sited] listening on port ");
-    svc_log_int("", (long)g_listen_port);
+
     svc_log("[sited] root: ");
     svc_log(g_cfg.root);
     svc_log("\n");
@@ -662,7 +744,27 @@ void __attribute__((section(".text.start"), noreturn)) _start(void) {
             svc_wait(5);
             continue;
         }
+
+        struct SaylterPeer peer;
+        m_zero(&peer, (uint32_t)sizeof(peer));
+        int local = 0;
+        if (net_peer_fd(fd, &peer) == 0) local = (int)peer.reserved;
+
+        g_secure = 0;
+        if (g_https_active && local == (int)g_https_port) {
+            if (tls13_server_handshake_cert(g_tls, fd, &g_pem.cred, 12000) != 0) {
+                svc_log("[sited] tls handshake failed\n");
+                net_close_fd(fd);
+                continue;
+            }
+            g_secure = 1;
+        }
+
         handle_client(fd);
+        if (g_secure) {
+            tls13_conn_close(g_tls);
+            g_secure = 0;
+        }
         svc_yield();
     }
 }

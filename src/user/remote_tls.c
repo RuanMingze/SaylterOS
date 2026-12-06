@@ -251,7 +251,10 @@ struct ChInfo {
     uint8_t  sid_len;
     uint8_t  sid[32];
     uint8_t  peer_pub[65];
+    uint8_t  peer_x25519[32];
     int      has_p256;
+    int      has_x25519;
+    int      sig_ok;
     uint32_t trunc_len;        /* binder 覆盖的 ClientHello 前缀长度 */
     uint8_t  binder[32];
     int      has_psk;
@@ -265,7 +268,8 @@ static uint32_t rd24(const uint8_t *p) {
     return ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
 }
 
-static int ch_parse(const uint8_t *msg, uint32_t len, struct ChInfo *info) {
+static int ch_parse(const uint8_t *msg, uint32_t len, struct ChInfo *info,
+                    int cert_mode) {
     tls_zero(info, (uint32_t)sizeof(*info));
     if (len < 4 + 2 + 32 + 1) { info->error = RRP_ERR_PROTOCOL; return -1; }
     if (msg[0] != TLS13_HS_CLIENT_HELLO) { info->error = RRP_ERR_PROTOCOL; return -1; }
@@ -329,6 +333,15 @@ static int ch_parse(const uint8_t *msg, uint32_t len, struct ChInfo *info) {
                     if (rd16(ed + 1 + i) == 0x0304u) versions_ok = 1;
                 }
             }
+        } else if (etype == 13) {
+            if (elen >= 2) {
+                uint32_t n = rd16(ed);
+                if (2u + n <= elen) {
+                    for (uint32_t i = 0; i + 1 < n; i += 2) {
+                        if (rd16(ed + 2 + i) == 0x0804u) info->sig_ok = 1;
+                    }
+                }
+            }
         } else if (etype == 45) {
             if (elen >= 1) {
                 uint32_t n = ed[0];
@@ -350,6 +363,9 @@ static int ch_parse(const uint8_t *msg, uint32_t len, struct ChInfo *info) {
                     if (group == 0x0017u && klen == 65u && ed[q] == 0x04u) {
                         m_copy(info->peer_pub, ed + q, 65);
                         info->has_p256 = 1;
+                    } else if (group == 0x001Du && klen == 32u) {
+                        m_copy(info->peer_x25519, ed + q, 32);
+                        info->has_x25519 = 1;
                     }
                     q += klen;
                 }
@@ -395,7 +411,17 @@ static int ch_parse(const uint8_t *msg, uint32_t len, struct ChInfo *info) {
         pos += elen;
     }
 
-    if (!versions_ok || !modes_ok || !info->has_p256 || !info->has_psk) {
+    if (!versions_ok) { info->error = RRP_ERR_PROTOCOL; return -1; }
+    if (cert_mode) {
+#ifdef SITE_TLS_X25519_ONLY
+        if (!info->sig_ok || !info->has_x25519) {
+#else
+        if (!info->sig_ok || (!info->has_p256 && !info->has_x25519)) {
+#endif
+            info->error = RRP_ERR_PROTOCOL;
+            return -1;
+        }
+    } else if (!modes_ok || !info->has_p256 || !info->has_psk) {
         info->error = RRP_ERR_PROTOCOL;
         return -1;
     }
@@ -406,13 +432,14 @@ static int ch_parse(const uint8_t *msg, uint32_t len, struct ChInfo *info) {
  * 握手
  * ============================================================ */
 
-int tls13_server_handshake(struct Tls13Conn *c, int fd,
-                           const uint8_t psk[RRP_PSK_BYTES],
-                           uint32_t timeout_ms) {
-    if (!c || !psk || fd < 0) return -1;
+static int tls_handshake(struct Tls13Conn *c, int fd, const uint8_t *psk,
+                         const struct Tls13Cred *cred, uint32_t timeout_ms) {
+    int cert_mode = cred != 0;
+    if (!c || fd < 0 || (!psk && !cert_mode)) return -1;
     tls_zero(c, (uint32_t)sizeof(*c));
     c->fd = fd;
     if (timeout_ms == 0) timeout_ms = TLS_MAX_HANDSHAKE_MS;
+    uint8_t th[32], expect[32];
 
     uint8_t *ch = c->wbuf;   /* ClientHello 绝对长度 < 16KB */
     uint8_t inner = 0;
@@ -424,46 +451,71 @@ int tls13_server_handshake(struct Tls13Conn *c, int fd,
 
     /* 一条记录可能包含多个握手消息；本协议的客户端只发 ClientHello。 */
     struct ChInfo ci;
-    if (ch_parse(ch, (uint32_t)n, &ci) != 0) {
+    if (ch_parse(ch, (uint32_t)n, &ci, cert_mode) != 0) {
         c->error = ci.error ? ci.error : RRP_ERR_PROTOCOL;
         return -1;
     }
 
-    /* 校验 PSK binder。这是外部预共享密钥，按 RFC 8446 使用 ext binder。 */
-    uint8_t early_secret[32];
-    tls13_extract(0, 0, psk, RRP_PSK_BYTES, early_secret);
-
-    uint8_t binder_key[32], finished_key[32];
     uint8_t empty_hash[32];
     sha256_buf("", 0, empty_hash);
-    tls13_expand_label(early_secret, "ext binder", empty_hash, 32, binder_key, 32);
-    tls13_expand_label(binder_key, "finished", 0, 0, finished_key, 32);
+    uint8_t early_secret[32];
 
-    uint8_t th[32], expect[32];
-    sha256_buf(ch, ci.trunc_len, th);
-    hmac_sha256(finished_key, 32, th, 32, expect);
-    if (!crypto_equal(expect, ci.binder, 32)) {
-        c->error = RRP_ERR_PROTOCOL;
-        tls_zero(early_secret, sizeof(early_secret));
-        return -1;
+    if (psk) {
+        /* 外部预共享密钥，按 RFC 8446 使用 ext binder。 */
+        tls13_extract(0, 0, psk, RRP_PSK_BYTES, early_secret);
+        uint8_t binder_key[32], finished_key[32];
+        tls13_expand_label(early_secret, "ext binder", empty_hash, 32, binder_key, 32);
+        tls13_expand_label(binder_key, "finished", 0, 0, finished_key, 32);
+
+        sha256_buf(ch, ci.trunc_len, th);
+        hmac_sha256(finished_key, 32, th, 32, expect);
+        if (!crypto_equal(expect, ci.binder, 32)) {
+            c->error = RRP_ERR_PROTOCOL;
+            tls_zero(early_secret, sizeof(early_secret));
+            return -1;
+        }
+    } else {
+        /* 无 PSK：RFC 8446 规定 IKM 为 Hash.length 个零字节。 */
+        uint8_t zero_psk[32];
+        tls_zero(zero_psk, sizeof(zero_psk));
+        tls13_extract(0, 0, zero_psk, sizeof(zero_psk), early_secret);
     }
 
-    /* 生成服务端 P-256 临时密钥。 */
+    /* 生成服务端临时密钥：优先 X25519，其次 P-256。 */
     uint8_t priv[32];
-    uint8_t pub_x[32], pub_y[32];
-    int have_key = 0;
-    for (int tries = 0; tries < 32 && !have_key; tries++) {
-        crypto_random(priv, sizeof(priv));
-        priv[0] &= 0x7Fu;   /* 保证小于曲线阶的近似，失败会重试 */
-        if (p256_public_key(priv, pub_x, pub_y)) have_key = 1;
-    }
-    if (!have_key) {
-        c->error = RRP_ERR_INTERNAL;
-        return -1;
-    }
-
+    uint8_t pub_x[32], pub_y[32], pub_x25519[32];
     uint8_t shared[32];
-    if (!p256_shared_secret(priv, ci.peer_pub + 1, ci.peer_pub + 33, shared)) {
+    int group = 0;
+
+    if (ci.has_x25519) {
+        crypto_random(priv, sizeof(priv));
+        x25519_public(pub_x25519, priv);
+        if (!x25519_shared(shared, priv, ci.peer_x25519)) {
+            c->error = RRP_ERR_PROTOCOL;
+            return -1;
+        }
+        group = 0x001D;
+    }
+#ifndef SITE_TLS_X25519_ONLY
+    else {
+        int have_key = 0;
+        for (int tries = 0; tries < 32 && !have_key; tries++) {
+            crypto_random(priv, sizeof(priv));
+            priv[0] &= 0x7Fu;
+            if (p256_public_key(priv, pub_x, pub_y)) have_key = 1;
+        }
+        if (!have_key) {
+            c->error = RRP_ERR_INTERNAL;
+            return -1;
+        }
+        if (!p256_shared_secret(priv, ci.peer_pub + 1, ci.peer_pub + 33, shared)) {
+            c->error = RRP_ERR_PROTOCOL;
+            return -1;
+        }
+        group = 0x0017;
+    }
+#endif
+    if (!group) {
         c->error = RRP_ERR_PROTOCOL;
         return -1;
     }
@@ -494,19 +546,28 @@ int tls13_server_handshake(struct Tls13Conn *c, int fd,
     sh[p++] = 0x00; sh[p++] = 2;
     sh[p++] = 0x03; sh[p++] = 0x04;
 
-    /* key_share: secp256r1 + uncompressed point */
+    /* key_share */
     sh[p++] = 0x00; sh[p++] = 51;
-    sh[p++] = 0x00; sh[p++] = 69;
-    sh[p++] = 0x00; sh[p++] = 0x17;
-    sh[p++] = 0x00; sh[p++] = 65;
-    sh[p++] = 0x04;
-    m_copy(sh + p, pub_x, 32); p += 32;
-    m_copy(sh + p, pub_y, 32); p += 32;
+    if (group == 0x001D) {
+        sh[p++] = 0x00; sh[p++] = 36;
+        sh[p++] = 0x00; sh[p++] = 0x1D;
+        sh[p++] = 0x00; sh[p++] = 32;
+        m_copy(sh + p, pub_x25519, 32); p += 32;
+    } else {
+        sh[p++] = 0x00; sh[p++] = 69;
+        sh[p++] = 0x00; sh[p++] = 0x17;
+        sh[p++] = 0x00; sh[p++] = 65;
+        sh[p++] = 0x04;
+        m_copy(sh + p, pub_x, 32); p += 32;
+        m_copy(sh + p, pub_y, 32); p += 32;
+    }
 
-    /* pre_shared_key: selected_identity = 0 */
-    sh[p++] = 0x00; sh[p++] = 41;
-    sh[p++] = 0x00; sh[p++] = 2;
-    sh[p++] = 0x00; sh[p++] = 0x00;
+    if (psk) {
+        /* pre_shared_key: selected_identity = 0 */
+        sh[p++] = 0x00; sh[p++] = 41;
+        sh[p++] = 0x00; sh[p++] = 2;
+        sh[p++] = 0x00; sh[p++] = 0x00;
+    }
 
     uint32_t ext_len = p - ext_start;
     sh[ext_len_pos] = (uint8_t)(ext_len >> 8);
@@ -550,6 +611,84 @@ int tls13_server_handshake(struct Tls13Conn *c, int fd,
     if (tls_send_record(c, TLS13_CT_HANDSHAKE, ee, 6) != 0) return -1;
     sha256_update(&c->transcript, ee, 6);
 
+    if (cert_mode) {
+        /* Certificate：context 为空，随后是证书链列表。 */
+        uint32_t need = 4u + 1u + 3u;
+        for (uint32_t i = 0; i < cred->cert_count; i++) {
+            need += 3u + cred->cert_len[i] + 2u;
+        }
+        uint8_t *cm = (uint8_t *)heap_alloc(need);
+        if (!cm) {
+            c->error = RRP_ERR_INTERNAL;
+            return -1;
+        }
+        uint32_t q = 0;
+        uint32_t body = need - 4u;
+        uint32_t list_len = body - 4u;
+        cm[q++] = TLS13_HS_CERTIFICATE;
+        cm[q++] = (uint8_t)(body >> 16);
+        cm[q++] = (uint8_t)(body >> 8);
+        cm[q++] = (uint8_t)body;
+        cm[q++] = 0;
+        cm[q++] = (uint8_t)(list_len >> 16);
+        cm[q++] = (uint8_t)(list_len >> 8);
+        cm[q++] = (uint8_t)list_len;
+        for (uint32_t i = 0; i < cred->cert_count; i++) {
+            uint32_t cl = cred->cert_len[i];
+            cm[q++] = (uint8_t)(cl >> 16);
+            cm[q++] = (uint8_t)(cl >> 8);
+            cm[q++] = (uint8_t)cl;
+            m_copy(cm + q, cred->cert[i], cl);
+            q += cl;
+            cm[q++] = 0;
+            cm[q++] = 0;
+        }
+        if (tls_send_record(c, TLS13_CT_HANDSHAKE, cm, need) != 0) {
+            heap_release(cm);
+            return -1;
+        }
+        sha256_update(&c->transcript, cm, need);
+        heap_release(cm);
+
+        /* CertificateVerify：64 空格 + 固定标签 + 0x00 + transcript hash。 */
+        struct Sha256Ctx cv_ctx = c->transcript;
+        uint8_t cvh[32];
+        sha256_final(&cv_ctx, cvh);
+
+        uint8_t tosign[130];
+        for (int i = 0; i < 64; i++) tosign[i] = 0x20;
+        static const char label[] = "TLS 1.3, server CertificateVerify";
+        m_copy(tosign + 64, label, 33);
+        tosign[97] = 0x00;
+        m_copy(tosign + 98, cvh, 32);
+
+        uint8_t digest[32];
+        sha256_buf(tosign, (uint32_t)sizeof(tosign), digest);
+
+        uint8_t sig[512];
+        if (cred->rsa_n_len > sizeof(sig) ||
+            !rsa_sign_pss_sha256(cred->rsa_n, cred->rsa_n_len,
+                                 cred->rsa_d, cred->rsa_d_len, digest, sig)) {
+            c->error = RRP_ERR_INTERNAL;
+            return -1;
+        }
+
+        uint32_t sig_len = cred->rsa_n_len;
+        uint8_t cvm[4 + 2 + 2 + 512];
+        uint32_t cl = 4u + sig_len;
+        cvm[0] = TLS13_HS_CERT_VERIFY;
+        cvm[1] = 0;
+        cvm[2] = (uint8_t)(cl >> 8);
+        cvm[3] = (uint8_t)cl;
+        cvm[4] = 0x08;
+        cvm[5] = 0x04;
+        cvm[6] = (uint8_t)(sig_len >> 8);
+        cvm[7] = (uint8_t)sig_len;
+        m_copy(cvm + 8, sig, sig_len);
+        if (tls_send_record(c, TLS13_CT_HANDSHAKE, cvm, 8u + sig_len) != 0) return -1;
+        sha256_update(&c->transcript, cvm, 8u + sig_len);
+    }
+
     /* server Finished */
     uint8_t sf_key[32], sf_verify[32];
     tls13_expand_label(s_hs, "finished", 0, 0, sf_key, 32);
@@ -566,9 +705,15 @@ int tls13_server_handshake(struct Tls13Conn *c, int fd,
     /* 应用密钥：RFC 8446 §7.1 使用 CH..server Finished 的 transcript。
      * 先派生、暂不切换，等 client Finished 校验通过后再换收发密钥。 */
     uint8_t master[32];
-    uint8_t zero_ikm[1] = { 0 };
+    uint8_t zero_ikm[32];
+    tls_zero(zero_ikm, sizeof(zero_ikm));
     tls13_expand_label(hs_secret, "derived", empty_hash, 32, derived, 32);
-    tls13_extract(derived, 32, zero_ikm, 0, master);
+    if (cert_mode) {
+        tls13_extract(derived, 32, zero_ikm, sizeof(zero_ikm), master);
+    } else {
+        /* 兼容既有远程控制客户端的历史实现。 */
+        tls13_extract(derived, 32, zero_ikm, 0, master);
+    }
 
     struct Sha256Ctx app_ctx = c->transcript;
     sha256_final(&app_ctx, th);
@@ -622,6 +767,20 @@ int tls13_server_handshake(struct Tls13Conn *c, int fd,
     return 0;
 }
 
+int tls13_server_handshake(struct Tls13Conn *c, int fd,
+                           const uint8_t psk[RRP_PSK_BYTES],
+                           uint32_t timeout_ms) {
+    if (!psk) return -1;
+    return tls_handshake(c, fd, psk, 0, timeout_ms);
+}
+
+int tls13_server_handshake_cert(struct Tls13Conn *c, int fd,
+                                const struct Tls13Cred *cred,
+                                uint32_t timeout_ms) {
+    if (!cred || cred->cert_count == 0 || !cred->rsa_n || !cred->rsa_d) return -1;
+    return tls_handshake(c, fd, 0, cred, timeout_ms);
+}
+
 /* ============================================================
  * 应用数据
  * ============================================================ */
@@ -646,6 +805,14 @@ int tls13_send_app(struct Tls13Conn *c, const uint8_t *data, uint32_t len) {
     if (!c || !c->handshaked) return -1;
     if (len > TLS13_MAX_PLAIN) return -1;
     return tls_send_record(c, TLS13_CT_APPDATA, data, len);
+}
+
+void tls13_close_notify(struct Tls13Conn *c) {
+    if (!c || !c->handshaked) return;
+    uint8_t alert[2];
+    alert[0] = 1;   /* warning */
+    alert[1] = 0;   /* close_notify */
+    tls_send_record(c, TLS13_CT_ALERT, alert, 2);
 }
 
 void tls13_conn_close(struct Tls13Conn *c) {

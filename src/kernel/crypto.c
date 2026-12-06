@@ -1973,6 +1973,72 @@ int rsa_verify_pss_sha256(const uint8_t *n, uint32_t n_len,
     return crypto_equal(h, h2, 32);
 }
 
+/* 私钥运算：out = in^d mod n。in 左补零到 n_len。 */
+int rsa_private_op(const uint8_t *n, uint32_t n_len,
+                   const uint8_t *d, uint32_t d_len,
+                   const uint8_t *in, uint32_t in_len,
+                   uint8_t *out, uint32_t out_len) {
+    if (!n || !d || !in || !out) return 0;
+    if (n_len == 0 || n_len > CRYPTO_BN_LIMBS * 4) return 0;
+    if (d_len == 0 || d_len > CRYPTO_BN_LIMBS * 4) return 0;
+    if (in_len > n_len || out_len < n_len) return 0;
+
+    uint8_t em[CRYPTO_BN_LIMBS * 4];
+    c_memzero(em, sizeof(em));
+    c_memcpy(em + (n_len - in_len), in, in_len);
+    rsa_modexp(out, out_len, em, n_len, d, d_len, n, n_len);
+    c_memzero(em, sizeof(em));
+    return 1;
+}
+
+/* EMSA-PSS-ENCODE + RSA 私钥运算（salt 长度 = 32）。 */
+int rsa_sign_pss_sha256(const uint8_t *n, uint32_t n_len,
+                        const uint8_t *d, uint32_t d_len,
+                        const uint8_t digest[32], uint8_t *sig) {
+    if (!n || !d || !digest || !sig) return 0;
+    if (n_len == 0 || n_len > CRYPTO_BN_LIMBS * 4) return 0;
+
+    uint32_t mod_bits = rsa_bit_length(n, n_len);
+    uint32_t em_bits = mod_bits - 1u;
+    uint32_t em_len = (em_bits + 7u) / 8u;
+    if (em_len > n_len || em_len < 34u) return 0;
+
+    uint8_t salt[32];
+    crypto_random(salt, sizeof(salt));
+
+    uint8_t mprime[72];
+    c_memzero(mprime, 8);
+    c_memcpy(mprime + 8, digest, 32);
+    c_memcpy(mprime + 40, salt, 32);
+    uint8_t h[32];
+    sha256_buf(mprime, sizeof(mprime), h);
+
+    uint32_t db_len = em_len - 32u - 1u;
+    uint8_t db[CRYPTO_BN_LIMBS * 4];
+    c_memzero(db, sizeof(db));
+    db[db_len - 32u - 1u] = 0x01;
+    c_memcpy(db + db_len - 32u, salt, 32);
+
+    uint8_t mask[CRYPTO_BN_LIMBS * 4];
+    mgf1_sha256(h, 32, mask, db_len);
+    for (uint32_t i = 0; i < db_len; i++) db[i] ^= mask[i];
+    db[0] &= (uint8_t)(0xFFu >> (8u * em_len - em_bits));
+
+    uint8_t em[CRYPTO_BN_LIMBS * 4];
+    c_memzero(em, sizeof(em));
+    uint8_t *p = em + (n_len - em_len);
+    c_memcpy(p, db, db_len);
+    c_memcpy(p + db_len, h, 32);
+    p[db_len + 32] = 0xBC;
+
+    int ok = rsa_private_op(n, n_len, d, d_len, p, em_len, sig, n_len);
+    c_memzero(db, sizeof(db));
+    c_memzero(mask, sizeof(mask));
+    c_memzero(mprime, sizeof(mprime));
+    c_memzero(salt, sizeof(salt));
+    return ok;
+}
+
 /* ============================================================
  * ECDSA P-256（prime256v1）
  * ------------------------------------------------------------

@@ -37,7 +37,20 @@
 #define TLS13_HS_CLIENT_HELLO   1u
 #define TLS13_HS_SERVER_HELLO   2u
 #define TLS13_HS_ENCRYPTED_EXT  8u
+#define TLS13_HS_CERTIFICATE    11u
+#define TLS13_HS_CERT_VERIFY    15u
 #define TLS13_HS_FINISHED       20u
+
+/* HTTPS 证书凭据：最多 4 张证书链 + RSA 私钥 (n, d)。 */
+struct Tls13Cred {
+    const uint8_t *cert[4];
+    uint32_t       cert_len[4];
+    uint32_t       cert_count;
+    const uint8_t *rsa_n;
+    uint32_t       rsa_n_len;
+    const uint8_t *rsa_d;
+    uint32_t       rsa_d_len;
+};
 
 struct Tls13Conn {
     int      fd;
@@ -73,6 +86,11 @@ int tls13_server_handshake(struct Tls13Conn *c, int fd,
                            const uint8_t psk[RRP_PSK_BYTES],
                            uint32_t timeout_ms);
 
+/* 证书模式（TLS 1.3 + rsa_pss_rsae_sha256，X25519 或 P-256）。 */
+int tls13_server_handshake_cert(struct Tls13Conn *c, int fd,
+                                const struct Tls13Cred *cred,
+                                uint32_t timeout_ms);
+
 /* 非阻塞读取一条应用数据记录。
  * 返回 >0 = 明文字节数；0 = 数据还没到齐；-1 = 连接关闭或协议错误。 */
 int tls13_recv_app(struct Tls13Conn *c, uint8_t *out, uint32_t cap);
@@ -80,6 +98,9 @@ int tls13_recv_app(struct Tls13Conn *c, uint8_t *out, uint32_t cap);
 /* 发送一条或多条应用数据记录。len <= TLS13_MAX_PLAIN 时一条记录。
  * 成功返回 0。 */
 int tls13_send_app(struct Tls13Conn *c, const uint8_t *data, uint32_t len);
+
+/* 发送 close_notify 后再由调用方关闭 TCP。 */
+void tls13_close_notify(struct Tls13Conn *c);
 
 /* 关闭并擦除密钥材料。 */
 void tls13_conn_close(struct Tls13Conn *c);

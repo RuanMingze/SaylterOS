@@ -131,6 +131,7 @@ struct Process {
     /* 本进程通过 SYS_NET_LISTEN 打开的监听端口（0 = 未监听）。
      * 服务停止/崩溃时据此只关闭自己的端口，不影响另一个服务。 */
     uint16_t net_listen_port;
+    uint16_t net_listen_port2;   /* 站点服务同时监听 HTTP/HTTPS 两个端口 */
     uint16_t reserved_listen;
 };
 
