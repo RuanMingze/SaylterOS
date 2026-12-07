@@ -51,6 +51,7 @@
 #include "sfc.h"
 #include "saylter_version.h"
 #include "imgcodec.h"
+#include "vdisk.h"
 
 /* ---- SlyzFS 目录项镜像结构 ----
  * 必须与 slyzfs.h 的 DirEntry 以及 bridge 层的 SlyzDirEntry 逐字节一致：
@@ -821,6 +822,8 @@ static const char *help_text[] = {
     "  site [status|enable|disable|start|stop|restart]",
     "                                  Static site on HTTP 80 + HTTPS 443 (Pro, off by default)",
     "  site deploy <dir|zip>           Publish srv\\upload\\... into srv\\www",
+    "  vdisk [status|create|format|mount|umount]",
+    "                                  Pro virtual disk mounted as E: (sparse file)",
     0
 };
 
@@ -1387,7 +1390,7 @@ static const char *builtin_cmds[] = {
     "reboot","poweroff","shutdown","halt","acpi","powercfg","bootmode","mouse","ps","smp","cpu",
     "useradd","passwd","su","logout","chmod","chown",
     "proc","procselftest","usertest","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","serial","runexe","sfc",
-    "ip","ifconfig","curl","ping","nslookup","webdav","remote","site", 0
+    "ip","ifconfig","curl","ping","nslookup","webdav","remote","site","vdisk", 0
 };
 
 /* 找最接近的内置命令，仅返回编辑距离 <= 2 的 */
@@ -5505,6 +5508,94 @@ static void cmd_site(const char *args) {
     printk("usage: site [status|enable|disable|start|stop|restart|deploy <path>]\n");
 }
 
+static void cmd_vdisk(const char *args) {
+    const struct AuthUser *me = auth_current();
+    if (!me || me->uid != 0) {
+        printk("vdisk: permission denied (root only)\n");
+        return;
+    }
+
+    char work[24];
+    const char *p = args;
+    int n = 0;
+    while (p && (*p == ' ' || *p == '\t')) p++;
+    while (p && *p && *p != ' ' && *p != '\t' && n < (int)sizeof(work) - 1) {
+        work[n++] = *p++;
+    }
+    work[n] = '\0';
+    while (p && (*p == ' ' || *p == '\t')) p++;
+
+    char name[32];
+    int ni = 0;
+    while (p && *p && *p != ' ' && *p != '\t' && ni < (int)sizeof(name) - 1) {
+        name[ni++] = *p++;
+    }
+    name[ni] = '\0';
+    while (p && (*p == ' ' || *p == '\t')) p++;
+
+    if (work[0] == '\0' || cmd_strcmp(work, "status") == 0) {
+        if (!vdisk_mounted()) {
+            printk("vdisk: not mounted (E: unavailable)\n");
+            printk("  use: vdisk mount <name>\n");
+            return;
+        }
+        uint32_t sec = vdisk_sectors();
+        uint32_t used = vdisk_used_sectors();
+        printk("vdisk: %s mounted at E:\n", vdisk_name());
+        printk("  size  : %u MB\n", sec / 2048u);
+        printk("  used  : %u MB\n", used / 2048u);
+        return;
+    }
+
+    if (cmd_strcmp(work, "create") == 0) {
+        uint32_t mb = 0;
+        int oknum = (*p != '\0');
+        for (; *p; p++) {
+            if (*p < '0' || *p > '9') { oknum = 0; break; }
+            mb = mb * 10u + (uint32_t)(*p - '0');
+        }
+        if (!name[0] || !oknum || mb < 8 || mb > 2048) {
+            printk("usage: vdisk create <name> <MB 8..2048>\n");
+            return;
+        }
+        if (!vdisk_create(name, mb)) {
+            printk("vdisk: create failed\n");
+            return;
+        }
+        printk("vdisk: created srv\\vdisks\\%s.vdisk (%u MB)\n", name, mb);
+        printk("  next: vdisk format %s\n", name);
+        return;
+    }
+
+    if (cmd_strcmp(work, "format") == 0) {
+        if (!name[0]) { printk("usage: vdisk format <name>\n"); return; }
+        if (!vdisk_format(name)) {
+            printk("vdisk: format failed\n");
+            return;
+        }
+        printk("vdisk: %s formatted and mounted at E:\n", name);
+        return;
+    }
+
+    if (cmd_strcmp(work, "mount") == 0) {
+        if (!name[0]) { printk("usage: vdisk mount <name>\n"); return; }
+        if (!vdisk_mount(name)) {
+            printk("vdisk: mount failed\n");
+            return;
+        }
+        printk("vdisk: %s mounted at E:\n", name);
+        return;
+    }
+
+    if (cmd_strcmp(work, "umount") == 0 || cmd_strcmp(work, "unmount") == 0) {
+        vdisk_umount();
+        printk("vdisk: unmounted\n");
+        return;
+    }
+
+    printk("usage: vdisk [status|create <name> <MB>|format <name>|mount <name>|umount]\n");
+}
+
 static void site_service_bootstrap(void) {
     struct SlyzDirEntry ent;
 
@@ -5626,6 +5717,7 @@ static int exec_cmd(const char *cmd, char *args) {
     else if (cmd_strcmp(cmd, "webdav") == 0)   cmd_webdav(args);
     else if (cmd_strcmp(cmd, "remote") == 0)   cmd_remote(args);
     else if (cmd_strcmp(cmd, "site") == 0)     cmd_site(args);
+    else if (cmd_strcmp(cmd, "vdisk") == 0)    cmd_vdisk(args);
     else return 0;
     return 1;
 }

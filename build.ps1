@@ -730,10 +730,10 @@ function Need-BuildFile([string]$out, [string[]]$srcs) {
     return $false
 }
 
-foreach ($f in @('keyboard','mouse','font16x32','reboot','acpi','sha256','auth','slyzvm','mem','task','bsod','system_cfg','lang','apic','smp','vm','cpu','process','unicode','ime','ime_pinyin','ime_words','font_cjk','slys','nvme','pe','sysreg','img_src','slyzfs_ro','sfc')) {
+foreach ($f in @('keyboard','mouse','font16x32','reboot','acpi','sha256','auth','slyzvm','mem','task','bsod','system_cfg','lang','apic','smp','vm','cpu','process','unicode','ime','ime_pinyin','ime_words','font_cjk','slys','nvme','pe','sysreg','img_src','slyzfs_ro')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfArgs $f
 }
-foreach ($f in @('tty','editor','ui','html','image','inflate','png_dec','jpeg_dec','audio','crypto','x509','tls','net','netcmds','slyzvm3','slyz3_tty','slyzui','gpu','usb_msc','ehci_msc','ahci','blk','slyertype','debug','install_marker','install_core','install_text','install_region')) {
+foreach ($f in @('tty','ui','html','image','inflate','png_dec','jpeg_dec','audio','crypto','x509','tls','net','slyzvm3','slyz3_tty','slyzui','gpu','usb_msc','ehci_msc','ahci','blk','slyertype','debug')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfFastArgs $f
 }
 # 含浮点的文件：SSE2 允许 XMM 传参/返回值（见 $cfFastFp 注释）
@@ -743,6 +743,9 @@ foreach ($f in @('svg_dec','mp3','js_value','js_lex','js_parse','js_exec','js_bu
 Build-CFile "$bld\faultlab.o" "src\kernel\faultlab.c" $cfFpArgs 'faultlab'
 foreach ($f in @('kernel','shell')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfVbeArgs $f
+}
+foreach ($f in @('editor','netcmds','sfc','install_core','install_text','install_region','install_marker')) {
+    Build-CFile "$bld\$f.o" "src\kernel\$f.c" ($cfArgs + '-Os') $f
 }
 Build-CFile "$bld\vbe.o" "src\kernel\vbe.c" $cfVbeFastSseArgs 'vbe'
 # gui.c 是整套图形会话（启动页/登录/桌面/文件管理器/编辑器），
@@ -755,6 +758,7 @@ foreach ($f in @('gui_core','gui_dwm','gui_taskbar','gui_dialog','gui','gui_inst
 # 同样放在绘制热路径，使用 -O2 编译。
 Build-CFile "$bld\gui_slyz.o" "src\kernel\gui_slyz.c" $cfVbeFastArgs 'gui_slyz'
 Build-CFile "$bld\slyzfs2_bridge.o" "src\fs\slyzfs2_bridge.c" $cfArgs 'slyzfs2_bridge'
+Build-CFile "$bld\vdisk.o" "src\kernel\vdisk.c" ($cfArgs + '-Os') 'vdisk'
 
 
 
@@ -830,7 +834,7 @@ $elfLinkArgs = @('-m64', '-mabi=ms', '-nostdlib', '-nostartfiles', '-static', '-
     "$bld\apic.o" "$bld\smp.o" "$bld\ap_tramp.o" `
     "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\task.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\slyzd_blob.o" "$bld\rcd_blob.o" "$bld\sited_blob.o" "$bld\pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" `
     "$bld\unicode.o" "$bld\ime.o" "$bld\ime_pinyin.o" "$bld\ime_words.o" "$bld\font_cjk.o" "$bld\slyertype.o" "$bld\debug.o" `    "$bld\net.o" "$bld\netcmds.o" "$bld\system_cfg.o" "$bld\lang.o" `
-    "$bld\slyzfs2_bridge.o" `
+    "$bld\slyzfs2_bridge.o" "$bld\vdisk.o" `
     "$bld\js_value.o" "$bld\js_lex.o" "$bld\js_parse.o" "$bld\js_exec.o" "$bld\js_builtin.o" "$bld\js_builtin2.o" "$bld\js_regex.o" "$bld\js_dom.o" `
     "$bld\acpica_osl.o" "$bld\acpica_glue.o" "$bld\i2c_tp.o" $acpicaObjs "$bld\gpu.o" "$bld\usb_msc.o" "$bld\ehci_msc.o" "$bld\ahci.o" "$bld\nvme.o" "$bld\blk.o" "$bld\install_marker.o" "$bld\install_core.o" "$bld\install_text.o" "$bld\install_region.o" "$bld\gui_install.o" "$bld\img_src.o" "$bld\slyzfs_ro.o" "$bld\sfc.o" $fontEmbedObj `
     -T linker.ld 2>&1 | ForEach-Object { Write-Host $_ }
@@ -1262,6 +1266,29 @@ if (Need-BuildFile "$bld\slyzfs2.slys" @('src\fs\slyzfs2.slyz3', "$bld\slyz3c.ex
     $fsMod = Get-Item "$bld\slyzfs2.bin"
     Write-Host ("  OK slyzfs2.slys ({0}B image + 64B header, bss 48MB)" -f $fsMod.Length) -ForegroundColor Green
 }
+# SlydxFS：与 SlyzFS 同源的第二实例，独立基址/堆，仅 Pro 虚拟盘使用。
+if (Need-BuildFile "$bld\slydxfs.slys" @('src\fs\slyzfs2.slyz3', "$bld\slyz3c.exe", "$bld\mkslys.exe")) {
+    $dxAsm = "$bld\slydxfs.asm"
+    $out = & "$bld\slyz3c.exe" compile 'src\fs\slyzfs2.slyz3' -o $dxAsm `
+        --baremetal --entry slyzfs_call --org 0x07000000 --heap 8388608 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host '  SLYDXFS MODULE COMPILE FAILED' -ForegroundColor Red
+        $out | Select-Object -Last 20 | ForEach-Object { Write-Host "    $_" }
+        exit 1
+    }
+    $out = & $nasm -f bin -o "$bld\slydxfs.bin" $dxAsm 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host '  SLYDXFS MODULE ASSEMBLE FAILED' -ForegroundColor Red
+        exit 1
+    }
+    & "$bld\mkslys.exe" "$bld\slydxfs.bin" "$bld\slydxfs.slys" "slydxfs" `
+        "0x07000000" "0x0" "8388608"
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path "$bld\slydxfs.slys")) {
+        Write-Host '  SLYDXFS MODULE PACK FAILED' -ForegroundColor Red
+        exit 1
+    }
+    Write-Host ("  OK slydxfs.slys ({0}B, org 0x07000000)" -f (Get-Item "$bld\slydxfs.bin").Length) -ForegroundColor Green
+}
 $moduleSectors = [int][math]::Ceiling((Get-Item "$bld\slyzfs2.slys").Length / 512)
 if (($SECTOR_KERNEL * 512 + $kernelBytes) -gt ($SECTOR_MODULE * 512)) {
     Write-Host '  MODULE OVERLAPS KERNEL: move SECTOR_MODULE higher' -ForegroundColor Red
@@ -1478,6 +1505,7 @@ $preload = @(
     "$bld\apps\slyzfs.slyz=C:\system\apps\slyzfs.slyz",
     "$bld\apps\sylfault_tty.slyz=C:\system\apps\sylfault-tty.slyz",
     "$bld\apps\webdav.slyz=C:\system\apps\webdav.slyz3",
+    "$bld\slydxfs.slys=C:\system\apps\slydxfs.slys",
     "$bld\pehello.exe=C:\system\apps\hello.exe",
     "$bld\peclock.exe=C:\system\apps\clock.exe",
     "$bld\pecrash.exe=C:\system\apps\crash.exe",

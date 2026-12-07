@@ -34,9 +34,31 @@ extern void kserial_dec32(uint32_t v);
 typedef void *(*SlysFsStartFn)(const struct SlysFsApi *api);
 
 static SlysFsCall g_call;
+static SlysFsCall g_vcall;      /* SlydxFS（虚拟盘）模块实例 */
+static int g_virtual;           /* pick_drive: e: 选择虚拟实例 */
 static int g_loaded;
 static int g_quiet;
 static int g_recovery_mode;
+
+#define SFS_VIRT_BIT 0x40000000ll
+
+static int sfs_path_op(int op) {
+    return (op >= 7 && op <= 14) || (op >= 19 && op <= 22) || op == 27;
+}
+
+#define SFS_CALL(op,a,b,c,d) \
+    ((g_virtual && g_vcall && sfs_path_op((int)(op))) \
+        ? g_vcall((op), (a), (b), (c), (d)) \
+        : g_call((op), (a), (b), (c), (d)))
+
+static int64_t vh_call(int64_t raw, int64_t op,
+                       int64_t b, int64_t c, int64_t d) {
+    if (raw & SFS_VIRT_BIT) {
+        if (!g_vcall) return 0;
+        return g_vcall(op, raw & ~SFS_VIRT_BIT, b, c, d);
+    }
+    return g_call(op, raw, b, c, d);
+}
 
 /* ============================================================
  * 内核服务
@@ -151,15 +173,29 @@ static int module_init(void) {
 static int pick_drive(const char **path) {
     const char *p = *path;
     int drive = 0;
+    g_virtual = 0;
     if (p && p[0] && p[1] == ':') {
         char c = (char)(p[0] | 0x20);
         if (c == 'r') drive = 1;
         else if (c == 'd') drive = 2;
+        else if (c == 'e') { drive = 0; g_virtual = 1; }
         p += 2;
         if (*p == '\\' || *p == '/') p++;
     }
     *path = p ? p : "";
     return drive;
+}
+
+/* SlydxFS（虚拟盘）实例挂载/卸载。仅 Pro 版 vdisk 使用。 */
+int slyzfs_vdisk_attach(SlysFsCall call) {
+    g_vcall = call;
+    g_virtual = 0;
+    return call ? 1 : 0;
+}
+
+void slyzfs_vdisk_detach(void) {
+    g_vcall = 0;
+    g_virtual = 0;
 }
 
 static int volume_writable(int drive) {
@@ -189,7 +225,7 @@ int slyzfs_bridge_init(void) {
 
 int slyzfs_try_mount(void) {
     if (!module_init()) return 0;
-    int64_t seen = g_call(SFS_OP_MOUNT_ALL, 0, 0, 0, 0);
+    int64_t seen = SFS_CALL(SFS_OP_MOUNT_ALL, 0, 0, 0, 0);
     if (seen == 0) {
         printk("[SlyzFS] module could not mount any volume\n");
         return 0;
@@ -201,7 +237,7 @@ int slyzfs_try_mount(void) {
 
 int slyzfs_format_and_mount(void) {
     if (!module_init()) return 0;
-    if (g_call(SFS_OP_FORMAT_DISK, 0, 0, 0, 0) == 0) {
+    if (SFS_CALL(SFS_OP_FORMAT_DISK, 0, 0, 0, 0) == 0) {
         printk("[SlyzFS] format failed\n");
         return 0;
     }
@@ -210,13 +246,13 @@ int slyzfs_format_and_mount(void) {
 
 void slyzfs_unmount(void) {
     if (!g_loaded) return;
-    g_call(SFS_OP_FLUSH, 0, 0, 0, 0);
-    g_call(SFS_OP_UNMOUNT_VOLUME, 0, 0, 0, 0);
+    SFS_CALL(SFS_OP_FLUSH, 0, 0, 0, 0);
+    SFS_CALL(SFS_OP_UNMOUNT_VOLUME, 0, 0, 0, 0);
 }
 
 int slyzfs_flush(void) {
     if (!g_loaded) return 0;
-    return (int)g_call(SFS_OP_FLUSH, 0, 0, 0, 0);
+    return (int)SFS_CALL(SFS_OP_FLUSH, 0, 0, 0, 0);
 }
 
 /* ============================================================
@@ -227,21 +263,21 @@ int slyzfs_mkdir(const char *path) {
     if (!g_loaded || !path) return 0;
     int drive = pick_drive(&path);
     if (!volume_writable(drive)) return 0;
-    return (int)g_call(SFS_OP_MKDIR, drive, (int64_t)(uintptr_t)path, 0, 0);
+    return (int)SFS_CALL(SFS_OP_MKDIR, drive, (int64_t)(uintptr_t)path, 0, 0);
 }
 
 int slyzfs_rmdir(const char *path) {
     if (!g_loaded || !path) return 0;
     int drive = pick_drive(&path);
     if (!volume_writable(drive)) return 0;
-    return (int)g_call(SFS_OP_RMDIR, drive, (int64_t)(uintptr_t)path, 0, 0);
+    return (int)SFS_CALL(SFS_OP_RMDIR, drive, (int64_t)(uintptr_t)path, 0, 0);
 }
 
 int slyzfs_list_dir(const char *path, struct SlysDirEntry *out, int out_max) {
     if (!g_loaded || !out || out_max <= 0) return -1;
     const char *rel = path ? path : "";
     int drive = pick_drive(&rel);
-    return (int)g_call(SFS_OP_LIST, drive, (int64_t)(uintptr_t)rel,
+    return (int)SFS_CALL(SFS_OP_LIST, drive, (int64_t)(uintptr_t)rel,
                        (int64_t)(uintptr_t)out, out_max);
 }
 
@@ -249,7 +285,7 @@ int slyzfs_stat(const char *path, struct SlysDirEntry *out) {
     if (!g_loaded || !out || !path) return 0;
     const char *rel = path;
     int drive = pick_drive(&rel);
-    return (int)g_call(SFS_OP_STAT, drive, (int64_t)(uintptr_t)rel,
+    return (int)SFS_CALL(SFS_OP_STAT, drive, (int64_t)(uintptr_t)rel,
                        (int64_t)(uintptr_t)out, 0);
 }
 
@@ -262,7 +298,7 @@ int slyzfs_create(const char *path) {
     const char *rel = path;
     int drive = pick_drive(&rel);
     if (!volume_writable(drive)) return 0;
-    return (int)g_call(SFS_OP_CREATE, drive, (int64_t)(uintptr_t)rel, 0, 0);
+    return (int)SFS_CALL(SFS_OP_CREATE, drive, (int64_t)(uintptr_t)rel, 0, 0);
 }
 
 int slyzfs_remove(const char *path) {
@@ -270,7 +306,7 @@ int slyzfs_remove(const char *path) {
     const char *rel = path;
     int drive = pick_drive(&rel);
     if (!volume_writable(drive)) return 0;
-    return (int)g_call(SFS_OP_REMOVE, drive, (int64_t)(uintptr_t)rel, 0, 0);
+    return (int)SFS_CALL(SFS_OP_REMOVE, drive, (int64_t)(uintptr_t)rel, 0, 0);
 }
 
 /* 句柄直接编码成指针：模块返回 1..32，桥接层加上一个非零基址，
@@ -285,8 +321,10 @@ void *slyzfs_open(const char *path, const char *mode) {
     if (mode[0] == 'w') m = 1;
     else if (mode[0] == 'a') m = 2;
     if (m != 0 && !volume_writable(drive)) return 0;
-    int64_t h = g_call(SFS_OP_OPEN, drive, (int64_t)(uintptr_t)rel, m, 0);
+    int virt = g_virtual;
+    int64_t h = SFS_CALL(SFS_OP_OPEN, drive, (int64_t)(uintptr_t)rel, m, 0);
     if (h <= 0) return 0;
+    if (virt) h |= SFS_VIRT_BIT;
     return (void *)(uintptr_t)(h + HANDLE_BIAS);
 }
 
@@ -296,25 +334,25 @@ int slyzfs_read(void *fh, uint8_t *buf, int n) {
         /* 恢复环境允许读 C: 与 R:，模块本身不区分，这里不做限制。 */
     }
     int64_t h = (int64_t)(uintptr_t)fh - HANDLE_BIAS;
-    return (int)g_call(SFS_OP_READ, h, (int64_t)(uintptr_t)buf, n, 0);
+    return (int)vh_call(h, SFS_OP_READ, (int64_t)(uintptr_t)buf, n, 0);
 }
 
 int slyzfs_write(void *fh, const uint8_t *buf, int n) {
     if (!g_loaded || !fh || !buf || n <= 0) return 0;
     int64_t h = (int64_t)(uintptr_t)fh - HANDLE_BIAS;
-    return (int)g_call(SFS_OP_WRITE, h, (int64_t)(uintptr_t)buf, n, 0);
+    return (int)vh_call(h, SFS_OP_WRITE, (int64_t)(uintptr_t)buf, n, 0);
 }
 
 int slyzfs_seek(void *fh, uint32_t offset) {
     if (!g_loaded || !fh) return 0;
     int64_t h = (int64_t)(uintptr_t)fh - HANDLE_BIAS;
-    return (int)g_call(SFS_OP_SEEK, h, offset, 0, 0);
+    return (int)vh_call(h, SFS_OP_SEEK, offset, 0, 0);
 }
 
 void slyzfs_close(void *fh) {
     if (!g_loaded || !fh) return;
     int64_t h = (int64_t)(uintptr_t)fh - HANDLE_BIAS;
-    g_call(SFS_OP_CLOSE, h, 0, 0, 0);
+    vh_call(h, SFS_OP_CLOSE, 0, 0, 0);
 }
 
 /* 同卷改名/移动：只改父目录索引项，1 秒内完成，与文件大小无关。 */
@@ -326,7 +364,7 @@ int slyzfs_rename(const char *old_path, const char *new_path) {
     int db = pick_drive(&b);
     if (da != db) return 0;
     if (!volume_writable(da)) return 0;
-    return (int)g_call(SFS_OP_RENAME, da, (int64_t)(uintptr_t)a,
+    return (int)SFS_CALL(SFS_OP_RENAME, da, (int64_t)(uintptr_t)a,
                        (int64_t)(uintptr_t)b, 0);
 }
 
@@ -374,7 +412,7 @@ int slyzfs_usage(uint32_t *total_clusters, uint32_t *used_clusters,
                  uint32_t *cluster_bytes) {
     if (!g_loaded) return 0;
     uint32_t info[3] = { 0, 0, 0 };
-    if (g_call(SFS_OP_USAGE, 0, (int64_t)(uintptr_t)info, 0, 0) == 0) {
+    if (SFS_CALL(SFS_OP_USAGE, 0, (int64_t)(uintptr_t)info, 0, 0) == 0) {
         return 0;
     }
     if (total_clusters) *total_clusters = info[0];
@@ -402,7 +440,7 @@ int slyzfs_chmod(const char *path, int mode) {
     int drive = pick_drive(&rel);
     if (!volume_writable(drive)) return 0;
     if (mode < 0 || mode > 07777) return 0;
-    return (int)g_call(SFS_OP_CHMOD, drive, (int64_t)(uintptr_t)rel, mode, 0);
+    return (int)SFS_CALL(SFS_OP_CHMOD, drive, (int64_t)(uintptr_t)rel, mode, 0);
 }
 
 int slyzfs_chown(const char *path, int uid) {
@@ -411,7 +449,7 @@ int slyzfs_chown(const char *path, int uid) {
     int drive = pick_drive(&rel);
     if (!volume_writable(drive)) return 0;
     if (uid < 0 || uid > 255) return 0;
-    return (int)g_call(SFS_OP_CHOWN, drive, (int64_t)(uintptr_t)rel, uid, 0);
+    return (int)SFS_CALL(SFS_OP_CHOWN, drive, (int64_t)(uintptr_t)rel, uid, 0);
 }
 
 int slyzfs_set_protected(const char *path, int on) {
@@ -419,7 +457,7 @@ int slyzfs_set_protected(const char *path, int on) {
     const char *rel = path;
     int drive = pick_drive(&rel);
     if (!volume_writable(drive)) return 0;
-    return (int)g_call(SFS_OP_PROTECT, drive, (int64_t)(uintptr_t)rel,
+    return (int)SFS_CALL(SFS_OP_PROTECT, drive, (int64_t)(uintptr_t)rel,
                        on != 0, 0);
 }
 
@@ -427,17 +465,17 @@ int slyzfs_is_protected(const char *path) {
     if (!g_loaded || !path) return 0;
     const char *rel = path;
     int drive = pick_drive(&rel);
-    return (int)g_call(SFS_OP_IS_PROTECTED, drive, (int64_t)(uintptr_t)rel, 0, 0);
+    return (int)SFS_CALL(SFS_OP_IS_PROTECTED, drive, (int64_t)(uintptr_t)rel, 0, 0);
 }
 
 int slyzfs_fault_read(void *out) {
     if (!g_loaded || !out) return 0;
-    return (int)g_call(SFS_OP_FAULT_READ, 0, (int64_t)(uintptr_t)out, 0, 0);
+    return (int)SFS_CALL(SFS_OP_FAULT_READ, 0, (int64_t)(uintptr_t)out, 0, 0);
 }
 
 int slyzfs_fault_write(const void *in) {
     if (!g_loaded || !in) return 0;
-    return (int)g_call(SFS_OP_FAULT_WRITE, 0, (int64_t)(uintptr_t)in, 0, 0);
+    return (int)SFS_CALL(SFS_OP_FAULT_WRITE, 0, (int64_t)(uintptr_t)in, 0, 0);
 }
 
 /* ============================================================
@@ -497,7 +535,7 @@ static void part_set_label(char *dst, const char *src, int cap) {
 
 static int part_mounted(int drive) {
     uint32_t info[4] = { 0, 0, 0, 0 };
-    return g_call(SFS_OP_VOLUME_INFO, drive,
+    return SFS_CALL(SFS_OP_VOLUME_INFO, drive,
                   (int64_t)(uintptr_t)info, 0, 0) != 0;
 }
 
@@ -638,7 +676,7 @@ int slyzfs_part_add(int drive, uint32_t sectors, const char *label) {
         return -1;
     }
 
-    int64_t rc = g_call(SFS_OP_FORMAT_VOLUME, drive, start, count,
+    int64_t rc = SFS_CALL(SFS_OP_FORMAT_VOLUME, drive, start, count,
                         (int64_t)(uintptr_t)use_label);
     if (rc == 0) {
         /* 格式化失败：撤销表项，避免留下一个不可挂载的分区。 */
@@ -652,7 +690,7 @@ int slyzfs_part_add(int drive, uint32_t sectors, const char *label) {
         return -1;
     }
 
-    if (g_call(SFS_OP_MOUNT_VOLUME, drive, start, count, 0) == 0) {
+    if (SFS_CALL(SFS_OP_MOUNT_VOLUME, drive, start, count, 0) == 0) {
         printk("[PART] volume was formatted but mount failed\n");
         return -1;
     }
@@ -671,7 +709,7 @@ int slyzfs_part_delete(int drive) {
     if (!spt_read(&t)) return -1;
     if (t.entries[drive].type == 0) return -1;
 
-    g_call(SFS_OP_UNMOUNT_VOLUME, drive, 0, 0, 0);
+    SFS_CALL(SFS_OP_UNMOUNT_VOLUME, drive, 0, 0, 0);
 
     t.entries[drive].type = 0;
     t.entries[drive].flags = 0;
@@ -696,15 +734,15 @@ int slyzfs_part_format(int drive, const char *label) {
     const char *use_label = (label && *label) ? label : e->label;
     if (!use_label || !*use_label) use_label = "VOLUME";
 
-    g_call(SFS_OP_UNMOUNT_VOLUME, drive, 0, 0, 0);
-    int64_t rc = g_call(SFS_OP_FORMAT_VOLUME, drive, e->start_lba,
+    SFS_CALL(SFS_OP_UNMOUNT_VOLUME, drive, 0, 0, 0);
+    int64_t rc = SFS_CALL(SFS_OP_FORMAT_VOLUME, drive, e->start_lba,
                         e->sector_count, (int64_t)(uintptr_t)use_label);
     if (rc == 0) return -1;
 
     part_set_label(e->label, use_label, (int)sizeof(e->label));
     if (!spt_write(&t)) return -1;
 
-    if (g_call(SFS_OP_MOUNT_VOLUME, drive, e->start_lba,
+    if (SFS_CALL(SFS_OP_MOUNT_VOLUME, drive, e->start_lba,
                e->sector_count, 0) == 0) {
         return -1;
     }
@@ -720,7 +758,7 @@ int slyzfs_part_mount(int drive) {
     struct SlysPartEntry *e = &t.entries[drive];
     if (e->type < 1 || e->type > 3) return -1;
 
-    if (g_call(SFS_OP_MOUNT_VOLUME, drive, e->start_lba,
+    if (SFS_CALL(SFS_OP_MOUNT_VOLUME, drive, e->start_lba,
                e->sector_count, 0) == 0) {
         return -1;
     }
@@ -735,8 +773,8 @@ int slyzfs_part_unmount(int drive) {
         printk("[PART] refusing to unmount the boot volume C:\n");
         return -1;
     }
-    g_call(SFS_OP_FLUSH, 0, 0, 0, 0);
-    g_call(SFS_OP_UNMOUNT_VOLUME, drive, 0, 0, 0);
+    SFS_CALL(SFS_OP_FLUSH, 0, 0, 0, 0);
+    SFS_CALL(SFS_OP_UNMOUNT_VOLUME, drive, 0, 0, 0);
     blk_flush();
     return 0;
 }
