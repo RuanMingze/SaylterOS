@@ -824,6 +824,7 @@ static const char *help_text[] = {
     "  site deploy <dir|zip>           Publish srv\\upload\\... into srv\\www",
     "  vdisk [status|create|format|mount|umount]",
     "                                  Pro virtual disk mounted as E: (sparse file)",
+    "  font [status|get <url> [name.ttf]]  Download a smooth font into system\\fonts",
     0
 };
 
@@ -1390,7 +1391,7 @@ static const char *builtin_cmds[] = {
     "reboot","poweroff","shutdown","halt","acpi","powercfg","bootmode","mouse","ps","smp","cpu",
     "useradd","passwd","su","logout","chmod","chown",
     "proc","procselftest","usertest","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","serial","runexe","sfc",
-    "ip","ifconfig","curl","ping","nslookup","webdav","remote","site","vdisk", 0
+    "ip","ifconfig","curl","ping","nslookup","webdav","remote","site","vdisk","font", 0
 };
 
 /* 找最接近的内置命令，仅返回编辑距离 <= 2 的 */
@@ -5508,6 +5509,130 @@ static void cmd_site(const char *args) {
     printk("usage: site [status|enable|disable|start|stop|restart|deploy <path>]\n");
 }
 
+static int font_name_from_url(const char *url, char *out, int cap) {
+    const char *base = url;
+    for (const char *p = url; p && *p; p++) {
+        if (*p == '/') base = p + 1;
+    }
+    int n = 0;
+    while (base[n] && base[n] != '?' && base[n] != '#' && n < cap - 1) {
+        char c = base[n];
+        if (c == '\\' || c == ':' || c == '"' || c == '*' ||
+            c == '<' || c == '>' || c == '|') return 0;
+        out[n] = c;
+        n++;
+    }
+    out[n] = '\0';
+    if (n == 0) return 0;
+    if (out[0] == '.' ) return 0;
+    for (int i = 0; out[i]; i++) {
+        if (out[i] == '.' && out[i + 1] == '.' && out[i + 2] == '.') return 0;
+    }
+    return 1;
+}
+
+static void cmd_font(const char *args) {
+    const struct AuthUser *me = auth_current();
+    if (!me || me->uid != 0) {
+        printk("font: permission denied (root only)\n");
+        return;
+    }
+
+    char work[16];
+    const char *p = args;
+    int n = 0;
+    while (p && (*p == ' ' || *p == '\t')) p++;
+    while (p && *p && *p != ' ' && *p != '\t' && n < (int)sizeof(work) - 1) {
+        work[n++] = *p++;
+    }
+    work[n] = '\0';
+    while (p && (*p == ' ' || *p == '\t')) p++;
+
+    if (work[0] == '\0' || cmd_strcmp(work, "status") == 0) {
+        struct SlyzDirEntry ent;
+        int has = slyzfs_stat("system\\fonts\\ubuntu-mono.ttf", &ent);
+        printk("font: %s\n", has ? "smooth font present" : "smooth font missing");
+        printk("  path : system\\fonts\\ubuntu-mono.ttf\n");
+        printk("  engine: %s\n", slyertype_available() ? "active" : "off");
+        printk("  toggle: ttyfont smooth\n");
+        return;
+    }
+
+    if (cmd_strcmp(work, "get") != 0) {
+        printk("usage: font [status|get <url> [name.ttf]]\n");
+        return;
+    }
+    if (!p || !*p) {
+        printk("usage: font get <url> [name.ttf]\n");
+        return;
+    }
+
+    char url[512];
+    int ui = 0;
+    while (*p && *p != ' ' && *p != '\t' && ui < (int)sizeof(url) - 1) {
+        url[ui++] = *p++;
+    }
+    url[ui] = '\0';
+    while (*p == ' ' || *p == '\t') p++;
+
+    char fname[64];
+    if (*p) {
+        int fi = 0;
+        while (*p && *p != ' ' && *p != '\t' && fi < (int)sizeof(fname) - 1) {
+            fname[fi++] = *p++;
+        }
+        fname[fi] = '\0';
+    } else if (!font_name_from_url(url, fname, (int)sizeof(fname))) {
+        printk("font: cannot derive file name, pass it explicitly\n");
+        return;
+    }
+
+    const uint32_t cap = 2u * 1024u * 1024u;
+    char *buf = (char *)kmalloc(cap);
+    if (!buf) {
+        printk("font: out of memory\n");
+        return;
+    }
+    int status = 0;
+    char ctype[64];
+    printk("font: downloading %s\n", url);
+    int len = net_http_get(url, buf, (int)cap, &status, ctype, (int)sizeof(ctype));
+    if (len <= 0 || status != 200) {
+        printk("font: download failed (http %d)\n", status);
+        kfree(buf);
+        return;
+    }
+
+    struct SlyzDirEntry ent;
+    if (!slyzfs_stat("system", &ent)) slyzfs_mkdir("system");
+    if (!slyzfs_stat("system\\fonts", &ent)) slyzfs_mkdir("system\\fonts");
+
+    char path[128];
+    cmd_strcpy(path, "system\\fonts\\");
+    int pi = cmd_strlen(path);
+    for (int i = 0; fname[i] && pi < (int)sizeof(path) - 1; i++) path[pi++] = fname[i];
+    path[pi] = '\0';
+
+    void *fh = slyzfs_open(path, "w");
+    if (!fh) {
+        printk("font: cannot write %s\n", path);
+        kfree(buf);
+        return;
+    }
+    int wrote = slyzfs_write(fh, (const uint8_t *)buf, len);
+    slyzfs_close(fh);
+    kfree(buf);
+
+    if (wrote != len) {
+        printk("font: write failed (%d/%d)\n", wrote, len);
+        return;
+    }
+    printk("font: saved %s (%d bytes)\n", path, len);
+    if (cmd_strcmp(fname, "ubuntu-mono.ttf") == 0) {
+        printk("font: reboot to load it, then run `ttyfont smooth`\n");
+    }
+}
+
 static void cmd_vdisk(const char *args) {
     const struct AuthUser *me = auth_current();
     if (!me || me->uid != 0) {
@@ -5718,6 +5843,7 @@ static int exec_cmd(const char *cmd, char *args) {
     else if (cmd_strcmp(cmd, "remote") == 0)   cmd_remote(args);
     else if (cmd_strcmp(cmd, "site") == 0)     cmd_site(args);
     else if (cmd_strcmp(cmd, "vdisk") == 0)    cmd_vdisk(args);
+    else if (cmd_strcmp(cmd, "font") == 0)     cmd_font(args);
     else return 0;
     return 1;
 }
