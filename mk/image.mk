@@ -8,14 +8,15 @@ $(BUILD)/pm.bin: $(ROOT)/src/boot/pm.asm $(BUILD)/kernel.bin
 	$(NASM) -f bin -DKERNEL_SECTORS=$(KERNEL_SECTORS) -o $@ $<
 
 PRELOAD := \
+  build/apps/webdav.slyz=C:\\system\\apps\\webdav.slyz3 \
   build/slydxfs.slys=C:\\system\\apps\\slydxfs.slys \
   build/slyzfs2.slys=C:\\system\\apps\\slyzfs2.slys
 
-$(BUILD)/saylter-ide.img: $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/pm.bin \
+$(BUILD)/saylter-make.img: $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/pm.bin \
   $(BUILD)/kernel.bin $(BUILD)/slyzfs2.slys $(BUILD)/slyzfs2.bin \
-  $(BUILD)/mkfs2$(EXE) $(BUILD)/slydxfs.slys
-	cd $(ROOT) && $(PYTHON) tools/mkimage.py build/saylter-ide.img \
+  $(BUILD)/mkfs2$(EXE) $(BUILD)/slydxfs.slys $(BUILD)/apps/webdav.slyz
+	cd $(ROOT) && $(PYTHON) tools/mkimage.py build/saylter-make.img \
 	  build/boot.bin build/stage2.bin build/pm.bin build/kernel.bin \
 	  build/slyzfs2.slys build/slyzfs2.bin build/mkfs2$(EXE) $(PRELOAD)
 
-image: $(BUILD)/saylter-ide.img
+image: $(BUILD)/saylter-make.img

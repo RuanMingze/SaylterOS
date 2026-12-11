@@ -24,7 +24,7 @@ make modules    # slyzfs2.slys (org 0x04000000) + slydxfs.slys (org 0x07000000)
 ## 镜像
 
 ```text
-make image      # build/saylter-ide.img（128MB，BIOS 可启动）
+make image      # build/saylter-make.img（128MB，BIOS 可启动）
 ```
 
 `tools/mkimage.py` 负责写 boot/stage2/pm/kernel/模块到固定 LBA，

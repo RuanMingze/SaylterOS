@@ -5,14 +5,15 @@ BUILD := $(ROOT)/build
 include $(ROOT)/mk/config.mk
 include $(ROOT)/mk/tools.mk
 include $(ROOT)/mk/modules.mk
+include $(ROOT)/mk/apps.mk
 include $(ROOT)/mk/services.mk
 include $(ROOT)/mk/prebuilt.mk
 include $(ROOT)/mk/kernel.mk
 include $(ROOT)/mk/image.mk
 
-.PHONY: all tools modules services prebuilt kernel image clean help
+.PHONY: all tools modules apps services prebuilt kernel image clean help
 
-all: tools modules services prebuilt kernel image
+all: tools modules apps services prebuilt kernel image
 
 help:
 	@echo "make tools     - 构建宿主工具"
