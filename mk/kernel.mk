@@ -27,7 +27,26 @@ KOBJS := \
   $(BUILD)/install_text.o $(BUILD)/install_region.o $(BUILD)/gui_install.o \
   $(BUILD)/img_src.o $(BUILD)/slyzfs_ro.o $(BUILD)/sfc.o \
   $(BUILD)/font_embed.o
-ACPICA_OBJS := $(wildcard $(BUILD)/acpica/*.o)
+CF_ACPI := $(CF_BASE) -D__SAYLTEROS__ \
+  -I$(ROOT)/third_party/acpica/source/include -O2
+
+ACPI_ROOT := third_party/acpica/source/components
+ACPI_SRCS := $(shell cd $(ROOT) && find $(ACPI_ROOT) -name '*.c' ! -name 'rsdump.c')
+ACPICA_OBJS := $(foreach s,$(ACPI_SRCS),$(BUILD)/acpica/$(subst /,_,$(patsubst $(ACPI_ROOT)/%.c,%.o,$(s))))
+
+define acpi_rule
+$(BUILD)/acpica/$(subst /,_,$(patsubst $(ACPI_ROOT)/%.c,%.o,$(1))): $(ROOT)/$(1)
+	@mkdir -p $(BUILD)/acpica
+	$(CROSS_CC) $(CF_ACPI) -c -o $$@ $$<
+endef
+$(foreach s,$(ACPI_SRCS),$(eval $(call acpi_rule,$(s))))
+
+$(BUILD)/acpica_osl.o: $(ROOT)/src/kernel/acpica_osl.c
+	$(CROSS_CC) $(CF_ACPI) -c -o $@ $<
+$(BUILD)/acpica_glue.o: $(ROOT)/src/kernel/acpica_glue.c
+	$(CROSS_CC) $(CF_ACPI) -c -o $@ $<
+$(BUILD)/i2c_tp.o: $(ROOT)/src/kernel/i2c_tp.c
+	$(CROSS_CC) $(CF_ACPI) -c -o $@ $<
 
 $(BUILD)/%.o: $(ROOT)/src/kernel/%.c
 	$(CROSS_CC) $(CFLAGS) -c -o $@ $<

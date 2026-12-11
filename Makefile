@@ -6,11 +6,12 @@ include $(ROOT)/mk/config.mk
 include $(ROOT)/mk/tools.mk
 include $(ROOT)/mk/modules.mk
 include $(ROOT)/mk/services.mk
+include $(ROOT)/mk/prebuilt.mk
 include $(ROOT)/mk/kernel.mk
 
-.PHONY: all tools modules services kernel clean help
+.PHONY: all tools modules services prebuilt kernel clean help
 
-all: tools modules services kernel
+all: tools modules services prebuilt kernel
 
 help:
 	@echo "make tools     - 构建宿主工具"

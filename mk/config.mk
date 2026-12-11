@@ -35,6 +35,7 @@ CROSS_OBJCOPY ?= $(if $(X64_ROOT),$(X64_ROOT)/bin/$(X64_PREFIX)objcopy,$(X64_PRE
 CROSS_NM      ?= $(if $(X64_ROOT),$(X64_ROOT)/bin/$(X64_PREFIX)nm,$(X64_PREFIX)nm)
 NASM    ?= $(shell command -v nasm 2>/dev/null || echo nasm)
 PYTHON  ?= $(shell command -v python3 2>/dev/null || command -v python 2>/dev/null || echo python)
+PE_CC   ?= $(shell command -v x86_64-w64-mingw32-gcc 2>/dev/null || echo $(HOST_CC))
 
 CF_SVC := -ffreestanding -nostdlib -m64 -mcmodel=large -fno-pic -fno-pie \
   -fno-builtin -fno-stack-protector -mno-red-zone -mno-sse -mno-sse2 \
