@@ -31,7 +31,9 @@ CF_ACPI := $(CF_BASE) -D__SAYLTEROS__ \
   -I$(ROOT)/third_party/acpica/source/include -O2
 
 ACPI_ROOT := third_party/acpica/source/components
-ACPI_SRCS := $(shell cd $(ROOT) && find $(ACPI_ROOT) -name '*.c' ! -name 'rsdump.c')
+ACPI_SRCS := $(filter-out $(ACPI_ROOT)/%/rsdump.c $(ACPI_ROOT)/rsdump.c, \
+  $(patsubst $(ROOT)/%,%, \
+    $(wildcard $(ROOT)/$(ACPI_ROOT)/*.c) $(wildcard $(ROOT)/$(ACPI_ROOT)/*/*.c)))
 ACPICA_OBJS := $(foreach s,$(ACPI_SRCS),$(BUILD)/acpica/$(subst /,_,$(patsubst $(ACPI_ROOT)/%.c,%.o,$(s))))
 
 define acpi_rule
@@ -47,6 +49,8 @@ $(BUILD)/acpica_glue.o: $(ROOT)/src/kernel/acpica_glue.c
 	$(CROSS_CC) $(CF_ACPI) -c -o $@ $<
 $(BUILD)/i2c_tp.o: $(ROOT)/src/kernel/i2c_tp.c
 	$(CROSS_CC) $(CF_ACPI) -c -o $@ $<
+
+CFLAGS := $(CF_BASE)
 
 $(BUILD)/%.o: $(ROOT)/src/kernel/%.c
 	$(CROSS_CC) $(CFLAGS) -c -o $@ $<

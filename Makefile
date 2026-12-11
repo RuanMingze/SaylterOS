@@ -8,10 +8,11 @@ include $(ROOT)/mk/modules.mk
 include $(ROOT)/mk/services.mk
 include $(ROOT)/mk/prebuilt.mk
 include $(ROOT)/mk/kernel.mk
+include $(ROOT)/mk/image.mk
 
-.PHONY: all tools modules services prebuilt kernel clean help
+.PHONY: all tools modules services prebuilt kernel image clean help
 
-all: tools modules services prebuilt kernel
+all: tools modules services prebuilt kernel image
 
 help:
 	@echo "make tools     - 构建宿主工具"

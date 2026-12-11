@@ -21,13 +21,18 @@ make modules    # slyzfs2.slys (org 0x04000000) + slydxfs.slys (org 0x07000000)
 
 产物在 `build/`，与 `build.ps1` 共用同一目录，但两边互不调用。
 
-## 后续阶段
+## 镜像
 
 ```text
-make services   # rcd / sited / webdav 服务镜像与 objcopy 嵌入
-make kernel     # 内核对象 + 链接 kernel.elf/bin
-make image      # 版本块、IDE 镜像、SFS 预置、UEFI ESP、ISO
+make image      # build/saylter-ide.img（128MB，BIOS 可启动）
 ```
 
-镜像阶段将用 Python 脚本 `tools/mkimage.py` 复刻现有组装逻辑，
-不再依赖 PowerShell 的 `Write-Sector`/`mkfs2` 调用。
+`tools/mkimage.py` 负责写 boot/stage2/pm/kernel/模块到固定 LBA，
+再调用 `mkfs2` 格式化 SFS 并预置 `system\apps\slydxfs.slys` 等文件。
+已实测可启动到登录界面。
+
+## 与 build.ps1 的差异（待补）
+
+- UEFI ESP、安装器与 ISO 尚未迁移；
+- 预置内容目前是最小集（模块），桌面字体/应用/壁纸等完整预置清单待补；
+- 版本固化块（LBA18）由 build.ps1 写入，Make 镜像暂留空。
