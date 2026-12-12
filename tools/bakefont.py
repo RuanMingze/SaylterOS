@@ -9,46 +9,104 @@
   数据区：逐字形 cell_w*cell_h 字节 alpha
 
 排版规则：
-  - 字号按单元格高度取 0.82 em，宽度上限由单元格宽度决定；
+  - 字号按单元格高度取 0.82 em，宽度上限由单元格宽度决定
+    （Ubuntu Mono 的 advance 是 0.6 em，16px 宽最多容纳 26px 字号）；
   - 所有字符共享同一个基线，用 anchor="ls" 直接落在基线上。
     不能用"字形墨迹底部对齐基线"的做法：y/g/p 这类带下伸部的
     字母会被整体上移，看起来像浮在中间；
   - 水平位置按字体的固定 advance 居中，而不是每个字形各自居中，
     否则 ink 宽度不同的字符会左右抖动。
+
+字重规则：
+  Ubuntu Mono Regular 在 26px 下笔画只有 2px，经抗锯齿降采样后
+  灰度被摊薄，终端里看起来"发虚、太细"。这里做两件事：
+    1. 4 倍超采样渲染，再做形态学膨胀（MaxFilter）后再降采样，
+       等效把笔画加粗 0.25~0.75 像素，且边缘仍是平滑覆盖率；
+    2. gamma 提升，把中间灰度往前景推，减少"灰蒙蒙"的观感。
+  加粗量按字号递增：小字号笔画本来就细，膨胀过头会糊成一团。
 """
 import os
 import struct
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-# 字号相对单元格高度的比例。再大就会超过单元格宽度
-# （Ubuntu Mono 的 advance 是 0.6 em，16px 宽最多容纳约 26px 字号）。
+# 字号相对单元格高度的比例。再大就会超过单元格宽度。
 CELL_H_TO_PX = 0.82
+
+# 超采样倍数。4 倍下 MaxFilter(5) 等效原始尺度 0.5 像素膨胀。
+SUPERSAMPLE = 4
+
+# 覆盖率 gamma：1.0 为原样，越小越实。
+ALPHA_GAMMA = 0.85
+
+
+def px_for_cell(cell_h):
+    return max(8, int(cell_h * CELL_H_TO_PX))
+
+
+def dilation_for_cell(cell_h):
+    """返回超采样画布上的 MaxFilter 半径（奇数），1 表示不膨胀。"""
+    if cell_h >= 48:
+        return 7
+    if cell_h >= 32:
+        return 5
+    if cell_h >= 24:
+        return 3
+    return 1
 
 
 def face_metrics(font_path, cell_w, cell_h):
-    px = max(8, int(cell_h * CELL_H_TO_PX))
-    font = ImageFont.truetype(font_path, px)
-    asc, desc = font.getmetrics()
+    """返回 (4x 字体, 原始 px, 基线 y, 笔起点 x)，均为原始像素尺度。"""
+    px = px_for_cell(cell_h)
+    font4 = ImageFont.truetype(font_path, px * SUPERSAMPLE)
+
+    asc4, desc4 = font4.getmetrics()
+    asc = asc4 / SUPERSAMPLE
+    desc = desc4 / SUPERSAMPLE
     span = asc + desc
-    baseline = int((cell_h - span) / 2) + asc
+
+    baseline = (cell_h - span) / 2.0 + asc
     if baseline < asc:
         baseline = asc
     if baseline > cell_h - desc:
         baseline = cell_h - desc
-    advance = font.getlength("M")
+
+    advance = font4.getlength("M") / SUPERSAMPLE
     x0 = (cell_w - advance) / 2.0
-    return font, px, baseline, x0
+    return font4, px, baseline, x0
+
+
+def topoint(lut):
+    return lut
+
+
+def gamma_lut(gamma):
+    return [min(255, int((i / 255.0) ** gamma * 255)) for i in range(256)]
 
 
 def bake_size(font_path, cell_w, cell_h, first, count):
-    font, _px, baseline, x0 = face_metrics(font_path, cell_w, cell_h)
+    font4, _px, baseline, x0 = face_metrics(font_path, cell_w, cell_h)
+    radius = dilation_for_cell(cell_h)
+    lut = gamma_lut(ALPHA_GAMMA)
+
+    # 画布四周留 1 原始像素的余量：膨胀在画布边缘会被 Pillow 缩小邻域，
+    # 造成字形贴边处只朝内加粗。留边后四向一致，再裁回单元格。
+    pad = 1
+    canvas_w = (cell_w + pad * 2) * SUPERSAMPLE
+    canvas_h = (cell_h + pad * 2) * SUPERSAMPLE
+    crop_box = (pad * SUPERSAMPLE, pad * SUPERSAMPLE,
+                (pad + cell_w) * SUPERSAMPLE, (pad + cell_h) * SUPERSAMPLE)
+
     glyphs = []
     for cp in range(first, first + count):
-        img = Image.new("L", (cell_w, cell_h), 0)
-        draw = ImageDraw.Draw(img)
-        draw.text((x0, baseline), chr(cp), font=font, anchor="ls", fill=255)
-        glyphs.append(img.tobytes())
+        big = Image.new("L", (canvas_w, canvas_h), 0)
+        draw = ImageDraw.Draw(big)
+        draw.text(((x0 + pad) * SUPERSAMPLE, (baseline + pad) * SUPERSAMPLE),
+                  chr(cp), font=font4, anchor="ls", fill=255)
+        if radius > 1:
+            big = big.filter(ImageFilter.MaxFilter(radius))
+        img = big.crop(crop_box).resize((cell_w, cell_h), Image.LANCZOS)
+        glyphs.append(img.point(lut).tobytes())
     return b"".join(glyphs)
 
 
@@ -123,7 +181,7 @@ def main():
     for cw, ch in sizes:
         payloads.append(bake_size(font_path, cw, ch, first, count))
         _font, px, baseline, x0 = face_metrics(font_path, cw, ch)
-        metrics.append((cw, ch, px, baseline, x0))
+        metrics.append((cw, ch, px, baseline, x0, dilation_for_cell(ch)))
 
     header = b"SLYFSF01" + struct.pack("<II", 1, len(sizes))
     dir_size = len(sizes) * 24
@@ -144,9 +202,9 @@ def main():
             f.write(blob)
     print("wrote", out, os.path.getsize(out), "bytes")
 
-    for cw, ch, px, baseline, x0 in metrics:
-        print("  cell {}x{} -> {}px, baseline={}, pen_x={:.2f}".format(
-            cw, ch, px, baseline, x0))
+    for cw, ch, px, baseline, x0, dil in metrics:
+        print("  cell {}x{} -> {}px, baseline={:.2f}, pen_x={:.2f}, dilate={}".format(
+            cw, ch, px, baseline, x0, dil))
 
     prev_dir = os.path.join(root, "assets", "fonts", "preview")
     os.makedirs(prev_dir, exist_ok=True)
