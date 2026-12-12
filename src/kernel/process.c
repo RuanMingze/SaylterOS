@@ -31,6 +31,20 @@
 #include "smp.h"
 #include "apic.h"
 #include "sysreg.h"
+#include "slysfs.h"
+#include "mem.h"
+
+/* SlyzFS 桥接接口：文件系统本体是 src/fs/slyzfs2.slyz3 编译出的模块，
+ * 内核只持有转发句柄。Track 01 的 P0 阶段由 syscall 直接调用桥接层，
+ * 句柄表已经按进程隔离；P1 阶段把这一层换成向 FS 服务进程发 IPC。 */
+extern void *slyzfs_open(const char *path, const char *mode);
+extern int   slyzfs_read(void *fh, uint8_t *buf, int n);
+extern int   slyzfs_write(void *fh, const uint8_t *buf, int n);
+extern int   slyzfs_seek(void *fh, uint32_t offset);
+extern void  slyzfs_close(void *fh);
+extern int   slyzfs_stat(const char *path, struct SlysDirEntry *out);
+extern int   slyzfs_list_dir(const char *path, struct SlysDirEntry *out, int out_max);
+extern int   slyzfs_remove(const char *path);
 
 /* ---------- 串口（shell.c 提供） ---------- */
 extern void kserial_puts(const char *s);
@@ -45,6 +59,8 @@ extern const unsigned char schedspin_blob[];
 extern const unsigned char schedspin_blob_end[];
 extern const unsigned char schedtalk_blob[];
 extern const unsigned char schedtalk_blob_end[];
+extern const unsigned char fdtest_blob[];
+extern const unsigned char fdtest_blob_end[];
 
 /* ---------- usermode.asm ---------- */
 extern int  process_enter(struct Process *p);
@@ -416,6 +432,15 @@ struct Process *process_create(const char *name, uint32_t quota) {
     p->fb_size = 0;
     p->heap_brk = USER_HEAP_BASE;
     p->teb_va = 0;
+    for (int i = 0; i < PROC_MAX_FDS; i++) {
+        p->files[i].fh = 0;
+        p->files[i].flags = 0;
+        p->files[i].pos = 0;
+        p->files[i].size = 0;
+        p->files[i].mode = 0;
+        p->files[i].type = 0;
+    }
+    p->files_open = 0;
     p->kernel_stack_top = (uint64_t)(uintptr_t)&g_kstacks[p->pid][PROC_KSTACK_SIZE];
     proc_strcpy(p->name, name ? name : "process", PROC_NAME_MAX);
 
@@ -812,6 +837,22 @@ void process_destroy(struct Process *p) {
     p->heap_brk = USER_HEAP_BASE;
     p->teb_va = 0;
     p->name[0] = '\0';
+
+    /* 进程退出：把它打开的每个文件句柄还给 SlyzFS 模块。
+     * 这里必须无条件遍历整张表，不能依赖 files_open 计数——
+     * 计数器只用于统计，句柄的真实状态以 fh 指针为准。 */
+    for (int i = 0; i < PROC_MAX_FDS; i++) {
+        if (p->files[i].fh) {
+            slyzfs_close(p->files[i].fh);
+        }
+        p->files[i].fh = 0;
+        p->files[i].flags = 0;
+        p->files[i].pos = 0;
+        p->files[i].size = 0;
+        p->files[i].mode = 0;
+        p->files[i].type = 0;
+    }
+    p->files_open = 0;
 }
 
 void process_dump(void) {
@@ -1013,6 +1054,251 @@ static int user_write_buf(struct Process *p, uint64_t va, const char *src, int l
     return 0;
 }
 
+/* ============================================================
+ * 每进程文件句柄表（Track 01）
+ * ------------------------------------------------------------
+ * 句柄号是进程私有命名空间：两个进程打开同一个文件都得到 0，
+ * 但各自持有独立的 SlyzFS 句柄与独立读写偏移。任何进程都无法
+ * 用"别人的句柄号"访问文件，因此不存在跨进程句柄越权。
+ *
+ * 现在这一层是「syscall → SlyzFS 桥接」的同步调用。等文件系统
+ * 模块搬到 ring3 服务进程后，只需要把下面的 open/read/write/
+ * close/stat/list 改成 IPC 请求，syscall 语义和用户程序都不用改。
+ * ============================================================ */
+
+/* 路径合法性：拒绝控制字符、超长、以及任何 ".." 目录段。
+ * 文件名里出现 ".." 字母组合不算越权，只有被分隔符包住的
+ * 独立段才是目录穿越。 */
+static int proc_path_sane(const char *path) {
+    if (!path || !path[0]) return 0;
+
+    int len = 0;
+    while (path[len]) {
+        unsigned char c = (unsigned char)path[len];
+        if (c < 0x20u || c == 0x7Fu) return 0;
+        len++;
+        if (len > 120) return 0;
+    }
+
+    int seg = 0;
+    for (int i = 0; i <= len; i++) {
+        char c = (i < len) ? path[i] : '\\';
+        if (c == '\\' || c == '/') {
+            if (i - seg == 2 && path[seg] == '.' && path[seg + 1] == '.') {
+                return 0;
+            }
+            seg = i + 1;
+        }
+    }
+    return 1;
+}
+
+/* 取路径最后一段（不含盘符与目录）。 */
+static void proc_path_basename(const char *path, char *out, int cap) {
+    int start = 0;
+    int n = 0;
+
+    for (int i = 0; path[i]; i++) {
+        if (path[i] == '\\' || path[i] == '/') start = i + 1;
+    }
+    if (cap <= 0) return;
+    while (path[start + n] && n < cap - 1) {
+        out[n] = path[start + n];
+        n++;
+    }
+    out[n] = '\0';
+}
+
+static int proc_file_slot(struct Process *p) {
+    for (int i = 0; i < PROC_MAX_FDS; i++) {
+        if (!p->files[i].fh) return i;
+    }
+    return -1;
+}
+
+/* 打开文件，返回进程内句柄号或负错误码。自测直接调用它，
+ * 不经过 int 0x80，因此不需要伪造用户态上下文。 */
+static int proc_file_open(struct Process *p, const char *path, int mode) {
+    if (!p) return SAYLTER_EINVAL;
+    if (mode != (int)SAYLTER_O_RDONLY && mode != (int)SAYLTER_O_WRONLY) {
+        return SAYLTER_EINVAL;
+    }
+    if (!proc_path_sane(path)) return SAYLTER_EINVAL;
+
+    int slot = proc_file_slot(p);
+    if (slot < 0) return SAYLTER_ENOSPC;
+
+    void *fh = slyzfs_open(path, mode == 0 ? "r" : "w");
+    if (!fh) return SAYLTER_ENOENT;
+
+    struct ProcFile *pf = &p->files[slot];
+    pf->fh = fh;
+    pf->flags = (mode == 0) ? PROC_FD_READ : PROC_FD_WRITE;
+    pf->pos = 0;
+    pf->size = 0;
+    pf->mode = 0;
+    pf->type = SAYLTER_TYPE_FILE;
+    proc_path_basename(path, pf->name, (int)sizeof(pf->name));
+
+    struct SlysDirEntry st;
+    if (slyzfs_stat(path, &st)) {
+        pf->size = st.size;
+        pf->mode = st.mode;
+        pf->type = st.type ? st.type : SAYLTER_TYPE_FILE;
+    }
+
+    p->files_open++;
+    return slot;
+}
+
+static int proc_file_read(struct Process *p, int fd, uint8_t *buf, int len) {
+    if (!p || fd < 0 || fd >= PROC_MAX_FDS || len <= 0) return SAYLTER_EBADF;
+
+    struct ProcFile *pf = &p->files[fd];
+    if (!pf->fh) return SAYLTER_EBADF;
+    if (!(pf->flags & PROC_FD_READ)) return SAYLTER_EACCES;
+
+    int n = slyzfs_read(pf->fh, buf, len);
+    if (n < 0) return SAYLTER_EIO;
+    pf->pos += (uint32_t)n;
+    return n;
+}
+
+static int proc_file_write(struct Process *p, int fd, const uint8_t *buf, int len) {
+    if (!p || fd < 0 || fd >= PROC_MAX_FDS || len <= 0) return SAYLTER_EBADF;
+
+    struct ProcFile *pf = &p->files[fd];
+    if (!pf->fh) return SAYLTER_EBADF;
+    if (!(pf->flags & PROC_FD_WRITE)) return SAYLTER_EACCES;
+
+    int n = slyzfs_write(pf->fh, buf, len);
+    if (n < 0) return SAYLTER_EIO;
+    pf->pos += (uint32_t)n;
+    if (pf->pos > pf->size) pf->size = pf->pos;
+    return n;
+}
+
+static int proc_file_close(struct Process *p, int fd) {
+    if (!p || fd < 0 || fd >= PROC_MAX_FDS) return SAYLTER_EBADF;
+
+    struct ProcFile *pf = &p->files[fd];
+    if (!pf->fh) return SAYLTER_EBADF;
+
+    slyzfs_close(pf->fh);
+    pf->fh = 0;
+    pf->flags = 0;
+    pf->pos = 0;
+    pf->size = 0;
+    pf->mode = 0;
+    pf->type = 0;
+    pf->name[0] = '\0';
+    if (p->files_open > 0) p->files_open--;
+    return 0;
+}
+
+static int proc_file_stat(struct Process *p, int fd, struct SaylterFileStat *out) {
+    int i;
+
+    if (!p || !out || fd < 0 || fd >= PROC_MAX_FDS) return SAYLTER_EBADF;
+
+    struct ProcFile *pf = &p->files[fd];
+    if (!pf->fh) return SAYLTER_EBADF;
+
+    out->size = pf->size;
+    out->mode = pf->mode;
+    out->type = pf->type;
+    out->mtime = 0;
+    for (i = 0; i < (int)sizeof(out->name) - 1 && pf->name[i]; i++) {
+        out->name[i] = pf->name[i];
+    }
+    out->name[i] = '\0';
+    return 0;
+}
+
+static int proc_file_seek(struct Process *p, int fd, uint32_t offset) {
+    if (!p || fd < 0 || fd >= PROC_MAX_FDS) return SAYLTER_EBADF;
+
+    struct ProcFile *pf = &p->files[fd];
+    if (!pf->fh) return SAYLTER_EBADF;
+    if (!(pf->flags & PROC_FD_READ)) return SAYLTER_EACCES;
+
+    if (!slyzfs_seek(pf->fh, offset)) return SAYLTER_EIO;
+    pf->pos = offset;
+    return (int)offset;
+}
+
+/* 从用户态读一段数据到内核缓冲。返回 0 = 成功。 */
+static int user_read_buf(struct Process *p, uint64_t va, char *dst, int len) {
+    if (!p || len < 0) return -1;
+    if (!user_range_ok(p, va, (uint64_t)len)) return -1;
+    for (int i = 0; i < len; i++) {
+        uint32_t phys = vm_user_phys(p->cr3, va + (uint64_t)i);
+        if (!phys) return -1;
+        dst[i] = *(const char *)(uintptr_t)phys;
+    }
+    return 0;
+}
+
+/* SYS_READ：分块搬运，单次最多 8MB，避免用户态传一个巨大长度
+ * 让内核长时间占住 CPU。 */
+static uint64_t sys_read_file(struct Process *p, uint64_t fd, uint64_t va,
+                              uint64_t len) {
+    uint8_t chunk[512];
+    uint64_t done = 0;
+    int err = 0;
+
+    if (!p) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    if (len > (8u * 1024u * 1024u)) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+
+    while (done < len) {
+        uint64_t want = len - done;
+        if (want > sizeof(chunk)) want = sizeof(chunk);
+
+        int n = proc_file_read(p, (int)fd, chunk, (int)want);
+        if (n < 0) { err = n; break; }
+        if (n == 0) break;
+
+        if (user_write_buf(p, va + done, (const char *)chunk, n) != 0) {
+            err = SAYLTER_EINVAL;
+            break;
+        }
+        done += (uint64_t)n;
+        if ((uint64_t)n < want) break;
+    }
+
+    if (err && done == 0) return (uint64_t)(int64_t)err;
+    return done;
+}
+
+static uint64_t sys_write_file(struct Process *p, uint64_t fd, uint64_t va,
+                               uint64_t len) {
+    uint8_t chunk[512];
+    uint64_t done = 0;
+    int err = 0;
+
+    if (!p) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    if (len > (8u * 1024u * 1024u)) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+
+    while (done < len) {
+        uint64_t want = len - done;
+        if (want > sizeof(chunk)) want = sizeof(chunk);
+
+        if (user_read_buf(p, va + done, (char *)chunk, (int)want) != 0) {
+            err = SAYLTER_EINVAL;
+            break;
+        }
+
+        int n = proc_file_write(p, (int)fd, chunk, (int)want);
+        if (n < 0) { err = n; break; }
+
+        done += (uint64_t)n;
+        if ((uint64_t)n < want) break;
+    }
+
+    if (err && done == 0) return (uint64_t)(int64_t)err;
+    return done;
+}
+
 uint64_t syscall_dispatch(struct SysFrame *f) {
     struct CpuSched *cs = cpu_sched();
     struct Process *p = cs->current;
@@ -1151,6 +1437,109 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
         f->rax = old;
         break;
     }
+
+    case SYS_OPEN: {
+        char path[128];
+        if (!p || user_copy_str(p, f->rdi, path, (int)sizeof(path)) < 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        f->rax = (uint64_t)(int64_t)proc_file_open(p, path, (int)f->rsi);
+        break;
+    }
+
+    case SYS_READ:
+        f->rax = sys_read_file(p, f->rdi, f->rsi, f->rdx);
+        break;
+
+    case SYS_WRITEFILE:
+        f->rax = sys_write_file(p, f->rdi, f->rsi, f->rdx);
+        break;
+
+    case SYS_CLOSE:
+        f->rax = (uint64_t)(int64_t)proc_file_close(p, (int)f->rdi);
+        break;
+
+    case SYS_FSTAT: {
+        struct SaylterFileStat st;
+        int r = proc_file_stat(p, (int)f->rdi, &st);
+        if (r < 0) {
+            f->rax = (uint64_t)(int64_t)r;
+            break;
+        }
+        if (user_write_buf(p, f->rsi, (const char *)&st, (int)sizeof(st)) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        f->rax = 0;
+        break;
+    }
+
+    case SYS_READDIR: {
+        char path[128];
+        uint64_t cap = f->rdx;
+        int listed;
+        int written = 0;
+
+        if (!p || user_copy_str(p, f->rdi, path, (int)sizeof(path)) < 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        if (!proc_path_sane(path)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        if (cap == 0) {
+            f->rax = 0;
+            break;
+        }
+        if (cap > 32u) cap = 32u;
+
+        struct SlysDirEntry *ents =
+            (struct SlysDirEntry *)kmalloc((uint32_t)(sizeof(struct SlysDirEntry) * cap));
+        if (!ents) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_ENOSPC;
+            break;
+        }
+
+        listed = slyzfs_list_dir(path, ents, (int)cap);
+        if (listed < 0) {
+            kfree(ents);
+            f->rax = (uint64_t)(int64_t)SAYLTER_EIO;
+            break;
+        }
+
+        for (int i = 0; i < listed && (uint64_t)i < cap; i++) {
+            struct SaylterDirEntry de;
+            uint8_t *raw = (uint8_t *)&de;
+
+            for (uint32_t k = 0; k < sizeof(de); k++) raw[k] = 0;
+            de.type = ents[i].type;
+            de.size = ents[i].size;
+            de.mtime = ents[i].modified_ts;
+            de.mode = ents[i].mode;
+            de.uid = ents[i].uid;
+            de.gid = ents[i].gid;
+
+            for (uint32_t k = 0; k < sizeof(de.name) - 1 && ents[i].name[k]; k++) {
+                de.name[k] = ents[i].name[k];
+            }
+
+            if (user_write_buf(p, f->rsi + (uint64_t)i * sizeof(de),
+                               (const char *)&de, (int)sizeof(de)) != 0) {
+                break;
+            }
+            written++;
+        }
+
+        kfree(ents);
+        f->rax = (uint64_t)written;
+        break;
+    }
+
+    case SYS_SEEK:
+        f->rax = (uint64_t)(int64_t)proc_file_seek(p, (int)f->rdi, (uint32_t)f->rsi);
+        break;
 
     default:
         f->rax = (uint64_t)-1;
@@ -1350,13 +1739,160 @@ int process_selftest(void) {
     return 1;
 }
 
+/* ============================================================
+ * 句柄隔离自测（Track 01）
+ * ------------------------------------------------------------
+ * 用两个真实 Process 对象验证四件事：
+ *   1. 句柄号是进程私有命名空间，两个进程各自从 0 开始；
+ *   2. 打开同一文件时，两个进程的读写偏移互相独立；
+ *   3. 关闭只影响当前进程，另一个进程的句柄仍然有效；
+ *   4. 关闭后槽位归还，进程销毁不泄漏 SlyzFS 句柄。
+ * ============================================================ */
+int process_fd_selftest(void) {
+    static const char tmp_path[] = "fdtest.tmp";
+    static const char payload[] = "fdtest-payload-0123456789";
+
+    if (!g_ready) {
+        printk("fdtest: process subsystem not initialized\n");
+        return 0;
+    }
+
+    struct Process *a = process_create("fd-a", 0);
+    struct Process *b = process_create("fd-b", 0);
+    if (!a || !b) {
+        printk("fdtest: FAIL (process_create)\n");
+        if (a) process_destroy(a);
+        if (b) process_destroy(b);
+        return 0;
+    }
+
+    int pass = 1;
+    int fd;
+    int w;
+
+    /* 1) A 创建并写入临时文件 */
+    fd = proc_file_open(a, tmp_path, (int)SAYLTER_O_WRONLY);
+    w = (fd >= 0)
+      ? proc_file_write(a, fd, (const uint8_t *)payload, (int)sizeof(payload) - 1)
+      : -1;
+    if (fd >= 0) proc_file_close(a, fd);
+    if (w != (int)sizeof(payload) - 1) {
+        printk("fdtest: write %d (expect %d)\n", w, (int)sizeof(payload) - 1);
+        pass = 0;
+    }
+
+    /* 2) 两个进程各自打开同一文件：都得到 0，但实例与偏移独立 */
+    int fa = proc_file_open(a, tmp_path, (int)SAYLTER_O_RDONLY);
+    int fb = proc_file_open(b, tmp_path, (int)SAYLTER_O_RDONLY);
+    if (fa != 0 || fb != 0) {
+        printk("fdtest: fd numbering fa=%d fb=%d (expect 0/0)\n", fa, fb);
+        pass = 0;
+    }
+
+    char ba[16];
+    char bb[16];
+    for (int i = 0; i < 16; i++) { ba[i] = 0; bb[i] = 0; }
+
+    int na = (fa >= 0) ? proc_file_read(a, fa, (uint8_t *)ba, 8) : -1;
+    int nb = (fb >= 0) ? proc_file_read(b, fb, (uint8_t *)bb, 8) : -1;
+    if (na != 8 || nb != 8) {
+        printk("fdtest: read na=%d nb=%d (expect 8/8)\n", na, nb);
+        pass = 0;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (ba[i] != payload[i]) pass = 0;
+        if (bb[i] != payload[i]) pass = 0;
+    }
+
+    /* 3) A 关闭后：A 的句柄失效，B 的句柄与偏移不受影响 */
+    proc_file_close(a, fa);
+    int again = proc_file_read(a, fa, (uint8_t *)ba, 4);
+    int still = proc_file_read(b, fb, (uint8_t *)bb + 8, 4);
+    if (again != SAYLTER_EBADF) {
+        printk("fdtest: closed handle read %d (expect EBADF)\n", again);
+        pass = 0;
+    }
+    if (still != 4) {
+        printk("fdtest: peer read after close %d (expect 4)\n", still);
+        pass = 0;
+    }
+
+    /* 4) 未使用的槽位在两个进程里都必须是 EBADF */
+    int hole_a = proc_file_read(a, 5, (uint8_t *)ba, 4);
+    int hole_b = proc_file_read(b, 5, (uint8_t *)bb, 4);
+    if (hole_a != SAYLTER_EBADF || hole_b != SAYLTER_EBADF) {
+        printk("fdtest: empty slot %d/%d (expect EBADF)\n", hole_a, hole_b);
+        pass = 0;
+    }
+
+    /* 5) 关闭 B，两个进程的计数都应归零 */
+    proc_file_close(b, fb);
+    if (a->files_open != 0 || b->files_open != 0) {
+        printk("fdtest: files_open a=%u b=%u (expect 0/0)\n",
+               (unsigned int)a->files_open, (unsigned int)b->files_open);
+        pass = 0;
+    }
+
+    process_destroy(a);
+    process_destroy(b);
+
+    slyzfs_remove(tmp_path);
+
+    printk("fdtest: handle isolation %s\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+/* 通用入口：把一段内嵌扁平镜像加载成 ring3 进程并运行到退出。
+ * 返回退出码；-1 = 子系统未就绪，-2 = 创建失败，-3 = 加载失败，
+ * -4 = 用户态故障（内核已接管并回收进程）。 */
+int process_run_blob(const char *name, const unsigned char *image, uint32_t len) {
+    if (!g_ready || !image || len == 0) return -1;
+
+    struct Process *p = process_create(name ? name : "blob", 0);
+    if (!p) {
+        printk("%s: create failed\n", name ? name : "blob");
+        return -2;
+    }
+    if (!process_load_image(p, image, len)) {
+        printk("%s: load image failed\n", name ? name : "blob");
+        process_destroy(p);
+        return -3;
+    }
+
+    p->user_rip = USER_BASE;
+    g_crash.valid = 0;
+
+    int status = process_run(p);
+    int faulted = (p->state == PROC_FAULTED);
+    if (faulted) {
+        printk("%s: crashed vector=%u rip=0x%x cr2=0x%x\n",
+               name ? name : "blob",
+               (unsigned int)g_crash.vector,
+               (unsigned int)g_crash.rip,
+               (unsigned int)g_crash.cr2);
+    }
+    process_destroy(p);
+    return faulted ? -4 : status;
+}
+
+/* 文件句柄闭环测试：先跑 ring3 程序验证 syscall 路径，
+ * 再跑内核侧隔离自测验证两个进程的句柄互不影响。 */
+int process_run_fdtest(void) {
+    uint32_t len = (uint32_t)(fdtest_blob_end - fdtest_blob);
+
+    int rc = process_run_blob("fdtest", fdtest_blob, len);
+    if (rc != 0) {
+        printk("fdtest: ring3 program failed (rc=%d)\n", rc);
+        return 0;
+    }
+    return process_fd_selftest();
+}
+
 int process_run_usertest(void) {
     if (!g_ready) {
         printk("usertest: process subsystem not initialized\n");
         return 0;
-    }
-
-    uint32_t len = (uint32_t)(userdemo_blob_end - userdemo_blob);
+    }    uint32_t len = (uint32_t)(userdemo_blob_end - userdemo_blob);
 
     /* 崩溃后允许 GUI 弹窗选择"重启 / 关闭"；加一个连续崩溃上限，
      * 避免用户在弹窗里不断重启一个必然崩溃的程序把系统拖死。 */

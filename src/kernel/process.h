@@ -33,6 +33,23 @@
 #define PROC_QUOTA_DEFAULT (4u * 1024u * 1024u)
 #define PROC_NAME_MAX      32
 
+/* 每进程文件句柄表。
+ * 句柄号就是数组下标，所以两个进程各自从 0 开始，天然互不影响；
+ * 进程销毁时逐个关闭，避免 SlyzFS 模块的句柄泄漏。 */
+#define PROC_MAX_FDS       16
+#define PROC_FD_READ       1u
+#define PROC_FD_WRITE      2u
+
+struct ProcFile {
+    void    *fh;        /* SlyzFS 句柄；0 = 空闲槽 */
+    uint32_t flags;     /* PROC_FD_* 位 */
+    uint32_t pos;       /* 当前读写偏移（统计用） */
+    uint32_t size;      /* 打开时 stat 到的文件大小 */
+    uint32_t mode;      /* 权限位 */
+    uint32_t type;      /* 1=文件 2=目录 */
+    char     name[32];  /* 打开时的文件名（不含路径），供 SYS_FSTAT 使用 */
+};
+
 /* 用户 CS/SS：GDT 0x30 用户代码 DPL3，0x28 用户数据 DPL3 */
 #define USER_CS_SEL        0x33u
 #define USER_SS_SEL        0x2Bu
@@ -98,6 +115,10 @@ struct Process {
     uint64_t heap_brk;          /* 用户堆当前断点（SYS_SBRK） */
     uint64_t teb_va;            /* Windows PE 的 TEB 用户地址（0 = 未建立） */
 
+    /* 文件句柄表：句柄号 = 下标，进程私有命名空间。 */
+    struct ProcFile files[PROC_MAX_FDS];
+    uint32_t files_open;        /* 已占用槽数（统计 / 泄租检测） */
+
     /* FXSAVE 区域（512 字节，16 字节对齐）：只保存 XMM/x87，
      * 内核自身不执行 SSE，切换进程时显式保存/恢复。 */
     uint8_t fpu[512] __attribute__((aligned(16)));
@@ -148,8 +169,20 @@ void process_set_crash_handler(ProcessCrashHandler fn);
 /* kernel 内自测：两个进程映射同一 VA、数据互不可见、销毁后帧数复原。 */
 int process_selftest(void);
 
+/* 句柄隔离自测：两个进程各自打开文件，句柄号相同但实例独立，
+ * 一个进程关闭不影响另一个；进程销毁后槽位全部释放。 */
+int process_fd_selftest(void);
+
 /* 运行内嵌的 ring3 演示程序（打印 + 故意野指针）。 */
 int process_run_usertest(void);
+
+/* 运行一段内嵌的 ring3 扁平镜像（如 fdtest），返回进程退出码；
+ * 负数表示创建/加载失败或用户态故障。 */
+int process_run_blob(const char *name, const unsigned char *image, uint32_t len);
+
+/* 文件句柄闭环测试：ring3 syscall 路径 + 内核句柄隔离自测。
+ * 返回 1 = 全部通过。 */
+int process_run_fdtest(void);
 
 /* ============================================================
  * 抢占式多进程调度（Phase 2）

@@ -1376,7 +1376,7 @@ static const char *builtin_cmds[] = {
     "mkdir","rmdir","rm","del","df","nano","edit","vizcormin","app","cat","run","bg","kill","gui","ime","version","uname","systeminfo","whoami","date","mem","linktest",
     "reboot","poweroff","shutdown","halt","acpi","powercfg","bootmode","mouse","ps","smp","cpu",
     "useradd","passwd","su","logout","chmod","chown",
-    "proc","procselftest","usertest","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","serial","runexe","sfc",
+    "proc","procselftest","usertest","fdtest","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","serial","runexe","sfc",
     "ip","ifconfig","curl","ping","nslookup", 0
 };
 
@@ -3637,6 +3637,11 @@ static void cmd_usertest(const char *args) {
     process_run_usertest();
 }
 
+static void cmd_fdtest(const char *args) {
+    (void)args;
+    process_run_fdtest();
+}
+
 static void cmd_schedtest(const char *args) {
     (void)args;
     process_schedtest();
@@ -4572,6 +4577,7 @@ static int exec_cmd(const char *cmd, char *args) {
     else if (cmd_strcmp(cmd, "proc") == 0)   cmd_proc(args);
     else if (cmd_strcmp(cmd, "procselftest") == 0) cmd_procselftest(args);
     else if (cmd_strcmp(cmd, "usertest") == 0) cmd_usertest(args);
+    else if (cmd_strcmp(cmd, "fdtest") == 0) cmd_fdtest(args);
     else if (cmd_strcmp(cmd, "schedtest") == 0) cmd_schedtest(args);
     else if (cmd_strcmp(cmd, "smpusertest") == 0) cmd_smpusertest(args);
     else if (cmd_strcmp(cmd, "guibench") == 0) cmd_guibench(args);

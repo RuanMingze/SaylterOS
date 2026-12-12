@@ -302,7 +302,7 @@ Write-Host '  embedded Ubuntu Mono (all builds)'
 # 用户程序是扁平二进制，加载到 USER_BASE（0x400000000000）。
 # 用 objcopy 变成 .rodata 目标文件，C 侧直接引用符号，
 # 避免在源码里维护一大段机器码数组。
-$userBlobNames = @('userdemo', 'schedspin', 'schedtalk')
+$userBlobNames = @('userdemo', 'schedspin', 'schedtalk', 'fdtest')
 foreach ($blobName in $userBlobNames) {
     $bin = "$bld\$blobName.bin"
     $obj = "$bld\${blobName}_blob.o"
@@ -564,7 +564,7 @@ $elfLinkArgs = @('-m64', '-mabi=ms', '-nostdlib', '-nostartfiles', '-static', '-
     "$bld\entry64.o" "$bld\tty.o" "$bld\keyboard.o" "$bld\mouse.o" `
     "$bld\vbe.o" "$bld\shell.o" "$bld\font16x32.o" "$bld\kernel.o" "$bld\reboot.o" "$bld\editor.o" "$bld\ui.o" "$bld\html.o" "$bld\image.o" "$bld\inflate.o" "$bld\png_dec.o" "$bld\jpeg_dec.o" "$bld\svg_dec.o" "$bld\audio.o" "$bld\crypto.o" "$bld\x509.o" "$bld\tls.o" "$bld\slys.o" "$bld\slyz3_tty.o" "$bld\gui_core.o" "$bld\gui_dwm.o" "$bld\gui_taskbar.o" "$bld\gui_dialog.o" "$bld\gui.o" "$bld\gui_slyz.o" "$bld\acpi.o" `
     "$bld\apic.o" "$bld\smp.o" "$bld\ap_tramp.o" `
-    "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\task.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" `
+    "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\task.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\fdtest_blob.o" "$bld\pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" `
     "$bld\unicode.o" "$bld\ime.o" "$bld\ime_pinyin.o" "$bld\ime_words.o" "$bld\font_cjk.o" "$bld\slyertype.o" "$bld\debug.o" `    "$bld\net.o" "$bld\netcmds.o" "$bld\system_cfg.o" "$bld\lang.o" `
     "$bld\slyzfs2_bridge.o" `
     "$bld\js_value.o" "$bld\js_lex.o" "$bld\js_parse.o" "$bld\js_exec.o" "$bld\js_builtin.o" "$bld\js_builtin2.o" "$bld\js_regex.o" "$bld\js_dom.o" `

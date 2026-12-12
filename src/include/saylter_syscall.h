@@ -28,7 +28,61 @@ enum {
     SYS_UPTIME_MS  = 9,   /* 返回系统启动以来的毫秒数（单调递增） */
     SYS_CFG_SET    = 10,  /* rdi = key, rsi = value；0 = 成功，-1 = 不支持 */
     SYS_CFG_GET    = 11,  /* rdi = key, rsi = out, rdx = cap；返回长度或 -1 */
-    SYS_PROG_NAME  = 12   /* rdi = out, rsi = cap；写入当前程序名，返回长度 */
+    SYS_PROG_NAME  = 12,  /* rdi = out, rsi = cap；写入当前程序名，返回长度 */
+
+    /* ---- 文件访问（Track 01：句柄按进程隔离） ----
+     * 句柄号是进程私有命名空间：同样返回 0，两个进程各自指向
+     * 自己的打开实例，读写偏移互不影响。句柄在进程退出时自动关闭。 */
+    SYS_OPEN       = 13,  /* rdi = path, rsi = mode(0 只读 / 1 写入)，返回 fd 或负错误码 */
+    SYS_READ       = 14,  /* rdi = fd, rsi = buf, rdx = len；返回读取字节数或负错误码 */
+    SYS_WRITEFILE  = 15,  /* rdi = fd, rsi = buf, rdx = len；返回写入字节数或负错误码 */
+    SYS_CLOSE      = 16,  /* rdi = fd；返回 0 或负错误码 */
+    SYS_FSTAT      = 17,  /* rdi = fd, rsi = struct SaylterFileStat *；返回 0 或负错误码 */
+    SYS_READDIR    = 18,  /* rdi = path, rsi = 数组, rdx = 容量；返回条数或负错误码 */
+    SYS_SEEK       = 19   /* rdi = fd, rsi = offset；返回新位置或负错误码 */
+};
+
+/* ============================================================
+ * 错误码
+ * ------------------------------------------------------------
+ * 所有返回 uint64_t 的调用用"负值"表示失败。最后一个参数是
+ * 错误码的减号形式，用户程序按 -ret 取码即可。
+ * ============================================================ */
+
+#define SAYLTER_EINVAL   (-1)   /* 参数非法 / 路径不合法 */
+#define SAYLTER_ENOENT   (-2)   /* 文件或目录不存在 */
+#define SAYLTER_EBADF    (-3)   /* 句柄无效 / 已关闭 */
+#define SAYLTER_EACCES   (-4)   /* 打开模式不允许该操作 */
+#define SAYLTER_ENOSPC   (-5)   /* 句柄表、磁盘或配额耗尽 */
+#define SAYLTER_EIO      (-6)   /* 底层 I/O 失败 */
+#define SAYLTER_ENOTDIR  (-7)   /* 目标不是目录 */
+
+/* 打开模式 */
+#define SAYLTER_O_RDONLY 0u
+#define SAYLTER_O_WRONLY 1u
+
+/* 目录项类型 */
+#define SAYLTER_TYPE_FILE 1u
+#define SAYLTER_TYPE_DIR  2u
+
+/* SYS_FSTAT 返回结构：只暴露用户程序真正需要的字段。 */
+struct SaylterFileStat {
+    uint32_t size;      /* 文件字节数 */
+    uint32_t mode;      /* 权限位（0o755 这种） */
+    uint32_t type;      /* SAYLTER_TYPE_* */
+    uint32_t mtime;     /* 修改时间戳（秒） */
+    char     name[64];  /* 文件名（不含路径） */
+};
+
+/* SYS_READDIR 的数组元素。name 超长时截断并以 NUL 结尾。 */
+struct SaylterDirEntry {
+    uint32_t type;
+    uint32_t size;
+    uint32_t mtime;
+    uint32_t mode;
+    uint32_t uid;
+    uint32_t gid;
+    char     name[96];
 };
 
 /* SYS_CPU_FEATURES 返回位。用户程序据此选择 SSE4.2 / SSE3 / 标量实现。 */
