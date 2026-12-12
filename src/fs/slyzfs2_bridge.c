@@ -27,6 +27,13 @@ extern int  printk(const char *fmt, ...);
 extern void kserial_puts(const char *s);
 extern void kserial_dec32(uint32_t v);
 
+/* VFS 页缓存失效钩子。
+ * 有些调用点（shell 的 cat > file、gui 的保存、PE 配置写入）仍然
+ * 直接调用本桥接层，不经过 vfs_write。只要底层内容变了，就必须让
+ * VFS 的缓存整份作废，否则后续 vfs_read 会返回旧数据。
+ * 钩子在 vfs_init 之前是空实现（vfs.c 内部判空）。 */
+extern void vfs_cache_invalidate_all(void);
+
 /* 模块在镜像中的位置：内核载荷结束（约 2.6MB）之后、
  * 文件系统分区（LBA8192）之前。 */
 #define SLYZFS_MODULE_LBA 6144u
@@ -224,17 +231,23 @@ int slyzfs_flush(void) {
  * ============================================================ */
 
 int slyzfs_mkdir(const char *path) {
+    int r;
     if (!g_loaded || !path) return 0;
     int drive = pick_drive(&path);
     if (!volume_writable(drive)) return 0;
-    return (int)g_call(SFS_OP_MKDIR, drive, (int64_t)(uintptr_t)path, 0, 0);
+    r = (int)g_call(SFS_OP_MKDIR, drive, (int64_t)(uintptr_t)path, 0, 0);
+    if (r) vfs_cache_invalidate_all();
+    return r;
 }
 
 int slyzfs_rmdir(const char *path) {
+    int r;
     if (!g_loaded || !path) return 0;
     int drive = pick_drive(&path);
     if (!volume_writable(drive)) return 0;
-    return (int)g_call(SFS_OP_RMDIR, drive, (int64_t)(uintptr_t)path, 0, 0);
+    r = (int)g_call(SFS_OP_RMDIR, drive, (int64_t)(uintptr_t)path, 0, 0);
+    if (r) vfs_cache_invalidate_all();
+    return r;
 }
 
 int slyzfs_list_dir(const char *path, struct SlysDirEntry *out, int out_max) {
@@ -258,19 +271,25 @@ int slyzfs_stat(const char *path, struct SlysDirEntry *out) {
  * ============================================================ */
 
 int slyzfs_create(const char *path) {
+    int r;
     if (!g_loaded || !path) return 0;
     const char *rel = path;
     int drive = pick_drive(&rel);
     if (!volume_writable(drive)) return 0;
-    return (int)g_call(SFS_OP_CREATE, drive, (int64_t)(uintptr_t)rel, 0, 0);
+    r = (int)g_call(SFS_OP_CREATE, drive, (int64_t)(uintptr_t)rel, 0, 0);
+    if (r) vfs_cache_invalidate_all();
+    return r;
 }
 
 int slyzfs_remove(const char *path) {
+    int r;
     if (!g_loaded || !path) return 0;
     const char *rel = path;
     int drive = pick_drive(&rel);
     if (!volume_writable(drive)) return 0;
-    return (int)g_call(SFS_OP_REMOVE, drive, (int64_t)(uintptr_t)rel, 0, 0);
+    r = (int)g_call(SFS_OP_REMOVE, drive, (int64_t)(uintptr_t)rel, 0, 0);
+    if (r) vfs_cache_invalidate_all();
+    return r;
 }
 
 /* 句柄直接编码成指针：模块返回 1..32，桥接层加上一个非零基址，
@@ -300,9 +319,12 @@ int slyzfs_read(void *fh, uint8_t *buf, int n) {
 }
 
 int slyzfs_write(void *fh, const uint8_t *buf, int n) {
+    int r;
     if (!g_loaded || !fh || !buf || n <= 0) return 0;
     int64_t h = (int64_t)(uintptr_t)fh - HANDLE_BIAS;
-    return (int)g_call(SFS_OP_WRITE, h, (int64_t)(uintptr_t)buf, n, 0);
+    r = (int)g_call(SFS_OP_WRITE, h, (int64_t)(uintptr_t)buf, n, 0);
+    if (r > 0) vfs_cache_invalidate_all();
+    return r;
 }
 
 int slyzfs_seek(void *fh, uint32_t offset) {
@@ -319,6 +341,7 @@ void slyzfs_close(void *fh) {
 
 /* 同卷改名/移动：只改父目录索引项，1 秒内完成，与文件大小无关。 */
 int slyzfs_rename(const char *old_path, const char *new_path) {
+    int r;
     if (!g_loaded || !old_path || !new_path) return 0;
     const char *a = old_path;
     int da = pick_drive(&a);
@@ -326,8 +349,10 @@ int slyzfs_rename(const char *old_path, const char *new_path) {
     int db = pick_drive(&b);
     if (da != db) return 0;
     if (!volume_writable(da)) return 0;
-    return (int)g_call(SFS_OP_RENAME, da, (int64_t)(uintptr_t)a,
-                       (int64_t)(uintptr_t)b, 0);
+    r = (int)g_call(SFS_OP_RENAME, da, (int64_t)(uintptr_t)a,
+                    (int64_t)(uintptr_t)b, 0);
+    if (r) vfs_cache_invalidate_all();
+    return r;
 }
 
 /* 跨卷（或目标已存在时）的复制：分块读写，返回复制的字节数。 */

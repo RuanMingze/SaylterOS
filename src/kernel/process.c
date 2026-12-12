@@ -31,20 +31,11 @@
 #include "smp.h"
 #include "apic.h"
 #include "sysreg.h"
-#include "slysfs.h"
+#include "vfs.h"
 #include "mem.h"
 
-/* SlyzFS 桥接接口：文件系统本体是 src/fs/slyzfs2.slyz3 编译出的模块，
- * 内核只持有转发句柄。Track 01 的 P0 阶段由 syscall 直接调用桥接层，
- * 句柄表已经按进程隔离；P1 阶段把这一层换成向 FS 服务进程发 IPC。 */
-extern void *slyzfs_open(const char *path, const char *mode);
-extern int   slyzfs_read(void *fh, uint8_t *buf, int n);
-extern int   slyzfs_write(void *fh, const uint8_t *buf, int n);
-extern int   slyzfs_seek(void *fh, uint32_t offset);
-extern void  slyzfs_close(void *fh);
-extern int   slyzfs_stat(const char *path, struct SlysDirEntry *out);
-extern int   slyzfs_list_dir(const char *path, struct SlysDirEntry *out, int out_max);
-extern int   slyzfs_remove(const char *path);
+/* 文件访问全部经过 VFS 层：句柄表按进程隔离，缓存与后端切换
+ * 都由 VFS 负责。process 不再直接依赖 SlyzFS 桥接函数。 */
 
 /* ---------- 串口（shell.c 提供） ---------- */
 extern void kserial_puts(const char *s);
@@ -838,12 +829,12 @@ void process_destroy(struct Process *p) {
     p->teb_va = 0;
     p->name[0] = '\0';
 
-    /* 进程退出：把它打开的每个文件句柄还给 SlyzFS 模块。
+    /* 进程退出：把它打开的每个文件句柄还给 VFS（再由 VFS 归还后端）。
      * 这里必须无条件遍历整张表，不能依赖 files_open 计数——
      * 计数器只用于统计，句柄的真实状态以 fh 指针为准。 */
     for (int i = 0; i < PROC_MAX_FDS; i++) {
         if (p->files[i].fh) {
-            slyzfs_close(p->files[i].fh);
+            vfs_close(p->files[i].fh);
         }
         p->files[i].fh = 0;
         p->files[i].flags = 0;
@@ -1058,40 +1049,13 @@ static int user_write_buf(struct Process *p, uint64_t va, const char *src, int l
  * 每进程文件句柄表（Track 01）
  * ------------------------------------------------------------
  * 句柄号是进程私有命名空间：两个进程打开同一个文件都得到 0，
- * 但各自持有独立的 SlyzFS 句柄与独立读写偏移。任何进程都无法
+ * 但各自持有独立的 VFS 文件对象与独立读写偏移。任何进程都无法
  * 用"别人的句柄号"访问文件，因此不存在跨进程句柄越权。
  *
- * 现在这一层是「syscall → SlyzFS 桥接」的同步调用。等文件系统
- * 模块搬到 ring3 服务进程后，只需要把下面的 open/read/write/
- * close/stat/list 改成 IPC 请求，syscall 语义和用户程序都不用改。
+ * 文件访问统一走 VFS 层（src/kernel/vfs.c）：路径校验、页缓存、
+ * 后端切换都在那里。等 SlyzFS 搬到 ring3 服务进程后，只换 VFS
+ * 后端，这一层与 syscall 语义都不用动。
  * ============================================================ */
-
-/* 路径合法性：拒绝控制字符、超长、以及任何 ".." 目录段。
- * 文件名里出现 ".." 字母组合不算越权，只有被分隔符包住的
- * 独立段才是目录穿越。 */
-static int proc_path_sane(const char *path) {
-    if (!path || !path[0]) return 0;
-
-    int len = 0;
-    while (path[len]) {
-        unsigned char c = (unsigned char)path[len];
-        if (c < 0x20u || c == 0x7Fu) return 0;
-        len++;
-        if (len > 120) return 0;
-    }
-
-    int seg = 0;
-    for (int i = 0; i <= len; i++) {
-        char c = (i < len) ? path[i] : '\\';
-        if (c == '\\' || c == '/') {
-            if (i - seg == 2 && path[seg] == '.' && path[seg + 1] == '.') {
-                return 0;
-            }
-            seg = i + 1;
-        }
-    }
-    return 1;
-}
 
 /* 取路径最后一段（不含盘符与目录）。 */
 static void proc_path_basename(const char *path, char *out, int cap) {
@@ -1123,12 +1087,12 @@ static int proc_file_open(struct Process *p, const char *path, int mode) {
     if (mode != (int)SAYLTER_O_RDONLY && mode != (int)SAYLTER_O_WRONLY) {
         return SAYLTER_EINVAL;
     }
-    if (!proc_path_sane(path)) return SAYLTER_EINVAL;
+    if (!vfs_path_ok(path)) return SAYLTER_EINVAL;
 
     int slot = proc_file_slot(p);
     if (slot < 0) return SAYLTER_ENOSPC;
 
-    void *fh = slyzfs_open(path, mode == 0 ? "r" : "w");
+    void *fh = vfs_open(path, mode == 0 ? "r" : "w");
     if (!fh) return SAYLTER_ENOENT;
 
     struct ProcFile *pf = &p->files[slot];
@@ -1140,8 +1104,8 @@ static int proc_file_open(struct Process *p, const char *path, int mode) {
     pf->type = SAYLTER_TYPE_FILE;
     proc_path_basename(path, pf->name, (int)sizeof(pf->name));
 
-    struct SlysDirEntry st;
-    if (slyzfs_stat(path, &st)) {
+    struct VfsStat st;
+    if (vfs_stat(path, &st)) {
         pf->size = st.size;
         pf->mode = st.mode;
         pf->type = st.type ? st.type : SAYLTER_TYPE_FILE;
@@ -1158,7 +1122,7 @@ static int proc_file_read(struct Process *p, int fd, uint8_t *buf, int len) {
     if (!pf->fh) return SAYLTER_EBADF;
     if (!(pf->flags & PROC_FD_READ)) return SAYLTER_EACCES;
 
-    int n = slyzfs_read(pf->fh, buf, len);
+    int n = vfs_read(pf->fh, buf, len);
     if (n < 0) return SAYLTER_EIO;
     pf->pos += (uint32_t)n;
     return n;
@@ -1171,7 +1135,7 @@ static int proc_file_write(struct Process *p, int fd, const uint8_t *buf, int le
     if (!pf->fh) return SAYLTER_EBADF;
     if (!(pf->flags & PROC_FD_WRITE)) return SAYLTER_EACCES;
 
-    int n = slyzfs_write(pf->fh, buf, len);
+    int n = vfs_write(pf->fh, buf, len);
     if (n < 0) return SAYLTER_EIO;
     pf->pos += (uint32_t)n;
     if (pf->pos > pf->size) pf->size = pf->pos;
@@ -1184,7 +1148,7 @@ static int proc_file_close(struct Process *p, int fd) {
     struct ProcFile *pf = &p->files[fd];
     if (!pf->fh) return SAYLTER_EBADF;
 
-    slyzfs_close(pf->fh);
+    vfs_close(pf->fh);
     pf->fh = 0;
     pf->flags = 0;
     pf->pos = 0;
@@ -1222,7 +1186,7 @@ static int proc_file_seek(struct Process *p, int fd, uint32_t offset) {
     if (!pf->fh) return SAYLTER_EBADF;
     if (!(pf->flags & PROC_FD_READ)) return SAYLTER_EACCES;
 
-    if (!slyzfs_seek(pf->fh, offset)) return SAYLTER_EIO;
+    if (vfs_seek(pf->fh, offset) < 0) return SAYLTER_EIO;
     pf->pos = offset;
     return (int)offset;
 }
@@ -1485,7 +1449,7 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
             f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
             break;
         }
-        if (!proc_path_sane(path)) {
+        if (!vfs_path_ok(path)) {
             f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
             break;
         }
@@ -1495,14 +1459,14 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
         }
         if (cap > 32u) cap = 32u;
 
-        struct SlysDirEntry *ents =
-            (struct SlysDirEntry *)kmalloc((uint32_t)(sizeof(struct SlysDirEntry) * cap));
+        struct VfsDirEntry *ents =
+            (struct VfsDirEntry *)kmalloc((uint32_t)(sizeof(struct VfsDirEntry) * cap));
         if (!ents) {
             f->rax = (uint64_t)(int64_t)SAYLTER_ENOSPC;
             break;
         }
 
-        listed = slyzfs_list_dir(path, ents, (int)cap);
+        listed = vfs_list(path, ents, (int)cap);
         if (listed < 0) {
             kfree(ents);
             f->rax = (uint64_t)(int64_t)SAYLTER_EIO;
@@ -1510,23 +1474,8 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
         }
 
         for (int i = 0; i < listed && (uint64_t)i < cap; i++) {
-            struct SaylterDirEntry de;
-            uint8_t *raw = (uint8_t *)&de;
-
-            for (uint32_t k = 0; k < sizeof(de); k++) raw[k] = 0;
-            de.type = ents[i].type;
-            de.size = ents[i].size;
-            de.mtime = ents[i].modified_ts;
-            de.mode = ents[i].mode;
-            de.uid = ents[i].uid;
-            de.gid = ents[i].gid;
-
-            for (uint32_t k = 0; k < sizeof(de.name) - 1 && ents[i].name[k]; k++) {
-                de.name[k] = ents[i].name[k];
-            }
-
-            if (user_write_buf(p, f->rsi + (uint64_t)i * sizeof(de),
-                               (const char *)&de, (int)sizeof(de)) != 0) {
+            if (user_write_buf(p, f->rsi + (uint64_t)i * sizeof(ents[i]),
+                               (const char *)&ents[i], (int)sizeof(ents[i])) != 0) {
                 break;
             }
             written++;
@@ -1836,7 +1785,7 @@ int process_fd_selftest(void) {
     process_destroy(a);
     process_destroy(b);
 
-    slyzfs_remove(tmp_path);
+    vfs_remove(tmp_path);
 
     printk("fdtest: handle isolation %s\n", pass ? "PASS" : "FAIL");
     return pass;

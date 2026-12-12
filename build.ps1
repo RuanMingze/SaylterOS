@@ -469,7 +469,7 @@ function Need-BuildFile([string]$out, [string[]]$srcs) {
 foreach ($f in @('keyboard','mouse','font16x32','reboot','acpi','sha256','auth','slyzvm','mem','task','bsod','system_cfg','lang','apic','smp','vm','cpu','process','unicode','ime','ime_pinyin','ime_words','font_cjk','slys','nvme','pe','sysreg','img_src','slyzfs_ro','sfc')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfArgs $f
 }
-foreach ($f in @('tty','editor','ui','html','image','inflate','png_dec','jpeg_dec','audio','crypto','x509','tls','net','netcmds','slyzvm3','slyz3_tty','slyzui','gpu','usb_msc','ehci_msc','ahci','blk','slyertype','debug','install_marker','install_core','install_text','install_region')) {
+foreach ($f in @('tty','editor','ui','html','image','inflate','png_dec','jpeg_dec','audio','crypto','x509','tls','net','netcmds','slyzvm3','slyz3_tty','slyzui','gpu','usb_msc','ehci_msc','ahci','blk','slyertype','vfs','debug','install_marker','install_core','install_text','install_region')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfFastArgs $f
 }
 # 含浮点的文件：SSE2 允许 XMM 传参/返回值（见 $cfFastFp 注释）
@@ -565,7 +565,7 @@ $elfLinkArgs = @('-m64', '-mabi=ms', '-nostdlib', '-nostartfiles', '-static', '-
     "$bld\vbe.o" "$bld\shell.o" "$bld\font16x32.o" "$bld\kernel.o" "$bld\reboot.o" "$bld\editor.o" "$bld\ui.o" "$bld\html.o" "$bld\image.o" "$bld\inflate.o" "$bld\png_dec.o" "$bld\jpeg_dec.o" "$bld\svg_dec.o" "$bld\audio.o" "$bld\crypto.o" "$bld\x509.o" "$bld\tls.o" "$bld\slys.o" "$bld\slyz3_tty.o" "$bld\gui_core.o" "$bld\gui_dwm.o" "$bld\gui_taskbar.o" "$bld\gui_dialog.o" "$bld\gui.o" "$bld\gui_slyz.o" "$bld\acpi.o" `
     "$bld\apic.o" "$bld\smp.o" "$bld\ap_tramp.o" `
     "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\task.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\fdtest_blob.o" "$bld\pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" `
-    "$bld\unicode.o" "$bld\ime.o" "$bld\ime_pinyin.o" "$bld\ime_words.o" "$bld\font_cjk.o" "$bld\slyertype.o" "$bld\debug.o" `    "$bld\net.o" "$bld\netcmds.o" "$bld\system_cfg.o" "$bld\lang.o" `
+    "$bld\unicode.o" "$bld\ime.o" "$bld\ime_pinyin.o" "$bld\ime_words.o" "$bld\font_cjk.o" "$bld\slyertype.o" "$bld\vfs.o" "$bld\debug.o" `    "$bld\net.o" "$bld\netcmds.o" "$bld\system_cfg.o" "$bld\lang.o" `
     "$bld\slyzfs2_bridge.o" `
     "$bld\js_value.o" "$bld\js_lex.o" "$bld\js_parse.o" "$bld\js_exec.o" "$bld\js_builtin.o" "$bld\js_builtin2.o" "$bld\js_regex.o" "$bld\js_dom.o" `
     "$bld\acpica_osl.o" "$bld\acpica_glue.o" "$bld\i2c_tp.o" $acpicaObjs "$bld\gpu.o" "$bld\usb_msc.o" "$bld\ehci_msc.o" "$bld\ahci.o" "$bld\nvme.o" "$bld\blk.o" "$bld\install_marker.o" "$bld\install_core.o" "$bld\install_text.o" "$bld\install_region.o" "$bld\gui_install.o" "$bld\img_src.o" "$bld\slyzfs_ro.o" "$bld\sfc.o" $fontEmbedObj `

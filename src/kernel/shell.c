@@ -42,6 +42,7 @@
 #include "usb_msc.h"
 #include "ehci_msc.h"
 #include "slyertype.h"
+#include "vfs.h"
 #include "debug.h"
 #include "slys.h"
 #include "install_marker.h"
@@ -1376,7 +1377,7 @@ static const char *builtin_cmds[] = {
     "mkdir","rmdir","rm","del","df","nano","edit","vizcormin","app","cat","run","bg","kill","gui","ime","version","uname","systeminfo","whoami","date","mem","linktest",
     "reboot","poweroff","shutdown","halt","acpi","powercfg","bootmode","mouse","ps","smp","cpu",
     "useradd","passwd","su","logout","chmod","chown",
-    "proc","procselftest","usertest","fdtest","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","serial","runexe","sfc",
+    "proc","procselftest","usertest","fdtest","vfs","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","serial","runexe","sfc",
     "ip","ifconfig","curl","ping","nslookup", 0
 };
 
@@ -3642,6 +3643,33 @@ static void cmd_fdtest(const char *args) {
     process_run_fdtest();
 }
 
+/* vfs：查看 VFS 后端与页缓存状态。
+ * 命中率是判断缓存是否真正生效的唯一依据，所以单独列出来。
+ * `vfs test` 会跑一次缓存自测。 */
+static void cmd_vfs(const char *args) {
+    uint32_t hits = 0, misses = 0, used = 0, cap = 0, invals = 0;
+
+    if (args && cmd_strcmp(args, "test") == 0) {
+        vfs_selftest();
+    }
+
+    vfs_cache_stats(&hits, &misses, &used, &cap, &invals);
+
+    printk("vfs backend: %s\n", vfs_status());
+    printk("cache blocks: %u/%u used, %u bytes resident\n",
+           (unsigned int)used, (unsigned int)cap,
+           (unsigned int)vfs_cached_bytes());
+    printk("cache events: hits=%u misses=%u invalidations=%u\n",
+           (unsigned int)hits, (unsigned int)misses, (unsigned int)invals);
+
+    if (hits + misses > 0) {
+        printk("hit rate: %u%%\n",
+               (unsigned int)((hits * 100u) / (hits + misses)));
+    } else {
+        printk("hit rate: n/a (no file reads yet)\n");
+    }
+}
+
 static void cmd_schedtest(const char *args) {
     (void)args;
     process_schedtest();
@@ -4578,6 +4606,7 @@ static int exec_cmd(const char *cmd, char *args) {
     else if (cmd_strcmp(cmd, "procselftest") == 0) cmd_procselftest(args);
     else if (cmd_strcmp(cmd, "usertest") == 0) cmd_usertest(args);
     else if (cmd_strcmp(cmd, "fdtest") == 0) cmd_fdtest(args);
+    else if (cmd_strcmp(cmd, "vfs") == 0) cmd_vfs(args);
     else if (cmd_strcmp(cmd, "schedtest") == 0) cmd_schedtest(args);
     else if (cmd_strcmp(cmd, "smpusertest") == 0) cmd_smpusertest(args);
     else if (cmd_strcmp(cmd, "guibench") == 0) cmd_guibench(args);
@@ -4716,6 +4745,12 @@ void shell_main(void) {
     }
     slyzfs_set_quiet(0);
     boot_screen_stage("Loading system files", 78);
+
+    /* ---- 虚拟文件系统层 ----
+     * 必须在 SlyzFS 挂载之后、任何文件访问之前：它要注册后端并
+     * 分配页缓存。缓存分配失败时自动降级为直通，不影响启动。 */
+    vfs_init();
+    printk("[VFS] %s\n", vfs_status());
 
     /* SlyzFS 就绪：调试串口日志开始写入当前启动盘。
      * 安装介质不做任何 FS 写入。 */

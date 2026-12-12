@@ -1,0 +1,656 @@
+/* ============================================================
+ * vfs.c - 虚拟文件系统抽象层与页缓存
+ * ------------------------------------------------------------
+ * 结构参照 NTFS 所处的 I/O 栈分层，但把「接口」与「实现」明确
+ * 分开：
+ *
+ *   调用方（shell / gui / pe / syscall）
+ *        │  vfs_open / vfs_read / vfs_write / vfs_stat ...
+ *        ▼
+ *   VFS 核心（路径校验、文件对象、页缓存）
+ *        │  VfsBackend 函数表
+ *        ▼
+ *   后端实现（当前：内核内的 SlyzFS 桥接）
+ *
+ * 后端换成 ring3 文件系统服务时，只需要实现同一张函数表，
+ * 上层一行都不用改。
+ *
+ * 页缓存：
+ *   - 1MB，1024 个 1KB 块，内存来自 kmalloc，分配失败则直通；
+ *   - 键是 (路径 FNV-1a, 块号, 文件修改时间)；
+ *   - 读未命中时把后端数据直接读进缓存槽，不经过栈缓冲；
+ *   - 任何写入都让整份缓存失效——写少读多，全量失效比逐块
+ *     版本管理更不容易留下脏数据。
+ * ============================================================ */
+
+#include <stdint.h>
+#include <stddef.h>
+
+#include "vfs.h"
+#include "slysfs.h"
+#include "mem.h"
+#include "debug.h"
+
+extern int printk(const char *fmt, ...);
+
+/* ============================================================
+ * 后端接口
+ * ============================================================ */
+
+struct VfsBackend {
+    const char *name;
+    int   (*stat)(const char *path, struct VfsStat *out);
+    int   (*list)(const char *path, struct VfsDirEntry *out, int max);
+    int   (*mkdir)(const char *path);
+    int   (*rmdir)(const char *path);
+    int   (*remove)(const char *path);
+    int   (*rename)(const char *old_path, const char *new_path);
+    int   (*create)(const char *path);
+    void *(*open)(const char *path, const char *mode);
+    int   (*read)(void *fh, void *buf, int len);
+    int   (*write)(void *fh, const void *buf, int len);
+    int   (*seek)(void *fh, uint32_t offset);
+    void  (*close)(void *fh);
+    int   (*flush)(void);
+};
+
+/* SlyzFS 桥接层（src/fs/slyzfs2_bridge.c）。 */
+extern void *slyzfs_open(const char *path, const char *mode);
+extern int   slyzfs_read(void *fh, uint8_t *buf, int n);
+extern int   slyzfs_write(void *fh, const uint8_t *buf, int n);
+extern int   slyzfs_seek(void *fh, uint32_t offset);
+extern void  slyzfs_close(void *fh);
+extern int   slyzfs_stat(const char *path, struct SlysDirEntry *out);
+extern int   slyzfs_list_dir(const char *path, struct SlysDirEntry *out, int out_max);
+extern int   slyzfs_mkdir(const char *path);
+extern int   slyzfs_rmdir(const char *path);
+extern int   slyzfs_remove(const char *path);
+extern int   slyzfs_rename(const char *old_path, const char *new_path);
+extern int   slyzfs_create(const char *path);
+extern int   slyzfs_flush(void);
+
+static int be_stat(const char *path, struct VfsStat *out) {
+    struct SlysDirEntry e;
+
+    if (!out) return 0;
+    uint8_t *raw = (uint8_t *)&e;
+    for (uint32_t i = 0; i < sizeof(e); i++) raw[i] = 0;
+
+    if (!slyzfs_stat(path, &e)) return 0;
+
+    out->size = e.size;
+    out->mode = e.mode;
+    out->type = e.type ? e.type : VFS_TYPE_FILE;
+    out->mtime = e.modified_ts;
+    for (int i = 0; i < (int)sizeof(out->name) - 1 && e.name[i]; i++) {
+        out->name[i] = e.name[i];
+    }
+    out->name[sizeof(out->name) - 1] = '\0';
+    return 1;
+}
+
+static int be_list(const char *path, struct VfsDirEntry *out, int max) {
+    if (!out || max <= 0) return -1;
+
+    struct SlysDirEntry *ents =
+        (struct SlysDirEntry *)kmalloc((uint32_t)(sizeof(struct SlysDirEntry) * max));
+    if (!ents) return -1;
+
+    int n = slyzfs_list_dir(path, ents, max);
+    if (n < 0) {
+        kfree(ents);
+        return -1;
+    }
+    if (n > max) n = max;
+
+    for (int i = 0; i < n; i++) {
+        uint8_t *raw = (uint8_t *)&out[i];
+        for (uint32_t k = 0; k < sizeof(out[i]); k++) raw[k] = 0;
+
+        out[i].type = ents[i].type;
+        out[i].size = ents[i].size;
+        out[i].mtime = ents[i].modified_ts;
+        out[i].mode = ents[i].mode;
+        out[i].uid = ents[i].uid;
+        out[i].gid = ents[i].gid;
+        for (uint32_t k = 0; k < sizeof(out[i].name) - 1 && ents[i].name[k]; k++) {
+            out[i].name[k] = ents[i].name[k];
+        }
+    }
+
+    kfree(ents);
+    return n;
+}
+
+static int be_open_seek(void *fh, uint32_t offset) {
+    return slyzfs_seek(fh, offset);
+}
+
+/* 后端读写用 uint8_t*，VFS 接口用 void*：这里做一层薄适配，
+ * 避免把字节指针类型泄漏到上层。 */
+static int be_read(void *fh, void *buf, int len) {
+    return slyzfs_read(fh, (uint8_t *)buf, len);
+}
+
+static int be_write(void *fh, const void *buf, int len) {
+    return slyzfs_write(fh, (const uint8_t *)buf, len);
+}
+
+static const struct VfsBackend g_slyzfs_backend = {
+    "slyzfs",
+    be_stat,
+    be_list,
+    slyzfs_mkdir,
+    slyzfs_rmdir,
+    slyzfs_remove,
+    slyzfs_rename,
+    slyzfs_create,
+    slyzfs_open,
+    be_read,
+    be_write,
+    be_open_seek,
+    slyzfs_close,
+    slyzfs_flush
+};
+
+static const struct VfsBackend *g_backend;
+static int g_ready;
+static char g_status[48];
+
+/* ============================================================
+ * 基础工具（内核禁用 libc，全部手写）
+ * ============================================================ */
+
+static void vfs_memcpy(void *dst, const void *src, uint32_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (uint32_t i = 0; i < n; i++) d[i] = s[i];
+}
+
+static void vfs_memzero(void *dst, uint32_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    for (uint32_t i = 0; i < n; i++) d[i] = 0;
+}
+
+static void vfs_strcpy(char *dst, const char *src, uint32_t cap) {
+    uint32_t i = 0;
+    if (cap == 0) return;
+    while (src[i] && i < cap - 1) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+static uint32_t vfs_strlen(const char *s) {
+    uint32_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static uint32_t vfs_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    while (*s) {
+        h ^= (uint32_t)(uint8_t)(*s);
+        h *= 16777619u;
+        s++;
+    }
+    return h;
+}
+
+/* ============================================================
+ * 路径校验
+ * ============================================================ */
+
+int vfs_path_ok(const char *path) {
+    int len;
+    int seg;
+
+    if (!path || !path[0]) return 0;
+
+    len = 0;
+    while (path[len]) {
+        unsigned char c = (unsigned char)path[len];
+        if (c < 0x20u || c == 0x7Fu) return 0;
+        len++;
+        if (len > 120) return 0;
+    }
+
+    seg = 0;
+    for (int i = 0; i <= len; i++) {
+        char c = (i < len) ? path[i] : '\\';
+        if (c == '\\' || c == '/') {
+            if (i - seg == 2 && path[seg] == '.' && path[seg + 1] == '.') {
+                return 0;
+            }
+            seg = i + 1;
+        }
+    }
+    return 1;
+}
+
+/* ============================================================
+ * 文件对象
+ * ============================================================ */
+
+#define VFS_F_READ  1u
+#define VFS_F_WRITE 2u
+
+struct VfsFile {
+    void    *fh;            /* 后端句柄 */
+    uint32_t pos;
+    uint32_t size;
+    uint32_t flags;
+    uint32_t path_id;
+    uint32_t version;
+    char     path[96];
+    uint8_t  used;
+};
+
+static struct VfsFile g_files[VFS_MAX_OPEN];
+
+static struct VfsFile *vfs_file_alloc(void) {
+    for (int i = 0; i < VFS_MAX_OPEN; i++) {
+        if (!g_files[i].used) return &g_files[i];
+    }
+    return 0;
+}
+
+/* ============================================================
+ * 页缓存
+ * ============================================================ */
+
+#define VFS_BLOCK        1024u
+#define VFS_BLOCK_COUNT  1024u
+#define VFS_CACHE_BYTES  (VFS_BLOCK * VFS_BLOCK_COUNT)   /* 1MB */
+
+struct VfsCacheBlock {
+    uint32_t path_id;
+    uint32_t block_no;
+    uint32_t size;      /* 有效字节数；0 表示后端读取失败 */
+    uint32_t version;
+    uint32_t stamp;     /* LRU 时间戳 */
+    uint8_t  used;
+};
+
+static struct VfsCacheBlock g_blocks[VFS_BLOCK_COUNT];
+static uint8_t *g_cache;
+static uint32_t g_stamp;
+static uint32_t g_hits;
+static uint32_t g_misses;
+static uint32_t g_invals;
+
+static int vfs_cache_find(uint32_t path_id, uint32_t block_no, uint32_t version) {
+    for (int i = 0; i < (int)VFS_BLOCK_COUNT; i++) {
+        if (g_blocks[i].used &&
+            g_blocks[i].path_id == path_id &&
+            g_blocks[i].block_no == block_no &&
+            g_blocks[i].version == version) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* 取一个可用槽：优先空白槽，其次最久未使用的。 */
+static int vfs_cache_take(void) {
+    int victim = 0;
+    uint32_t oldest = 0xFFFFFFFFu;
+
+    for (int i = 0; i < (int)VFS_BLOCK_COUNT; i++) {
+        if (!g_blocks[i].used) return i;
+        if (g_blocks[i].stamp < oldest) {
+            oldest = g_blocks[i].stamp;
+            victim = i;
+        }
+    }
+    return victim;
+}
+
+void vfs_cache_invalidate_all(void) {
+    if (!g_cache) return;
+
+    for (int i = 0; i < (int)VFS_BLOCK_COUNT; i++) {
+        g_blocks[i].used = 0;
+        g_blocks[i].size = 0;
+    }
+    g_invals++;
+}
+
+void vfs_cache_stats(uint32_t *hits, uint32_t *misses,
+                     uint32_t *used_pages, uint32_t *capacity,
+                     uint32_t *invalidations) {
+    uint32_t used = 0;
+
+    for (int i = 0; i < (int)VFS_BLOCK_COUNT; i++) {
+        if (g_blocks[i].used) used++;
+    }
+    if (hits) *hits = g_hits;
+    if (misses) *misses = g_misses;
+    if (used_pages) *used_pages = used;
+    if (capacity) *capacity = g_cache ? (uint32_t)VFS_BLOCK_COUNT : 0u;
+    if (invalidations) *invalidations = g_invals;
+}
+
+uint32_t vfs_cached_bytes(void) {
+    uint32_t bytes = 0;
+
+    if (!g_cache) return 0;
+    for (int i = 0; i < (int)VFS_BLOCK_COUNT; i++) {
+        if (g_blocks[i].used) bytes += g_blocks[i].size;
+    }
+    return bytes;
+}
+
+/* ============================================================
+ * 初始化
+ * ============================================================ */
+
+int vfs_init(void) {
+    if (g_ready) return 1;
+
+    vfs_memzero(g_files, (uint32_t)sizeof(g_files));
+    vfs_memzero(g_blocks, (uint32_t)sizeof(g_blocks));
+    g_stamp = 0;
+    g_hits = 0;
+    g_misses = 0;
+    g_invals = 0;
+
+    g_backend = &g_slyzfs_backend;
+
+    /* 缓存是可选项：堆内存不足时降级为直通，功能不受影响。 */
+    g_cache = (uint8_t *)kmalloc(VFS_CACHE_BYTES);
+    if (g_cache) {
+        vfs_strcpy(g_status, "ready (slyzfs + 1MB cache)", (uint32_t)sizeof(g_status));
+    } else {
+        vfs_strcpy(g_status, "ready (slyzfs, no cache)", (uint32_t)sizeof(g_status));
+    }
+
+    g_ready = 1;
+    return 1;
+}
+
+int vfs_ready(void) {
+    return g_ready;
+}
+
+const char *vfs_status(void) {
+    if (g_status[0] == '\0') return "uninitialized";
+    return g_status;
+}
+
+/* ============================================================
+ * 元数据与管理
+ * ============================================================ */
+
+int vfs_stat(const char *path, struct VfsStat *out) {
+    if (!g_ready || !path || !out) return 0;
+    if (!vfs_path_ok(path)) return 0;
+    return g_backend->stat(path, out);
+}
+
+int vfs_list(const char *path, struct VfsDirEntry *out, int max) {
+    if (!g_ready || !out || max <= 0) return -1;
+    if (!vfs_path_ok(path)) return -1;
+    return g_backend->list(path, out, max);
+}
+
+/* 所有会改变文件系统内容的操作都让缓存整份失效。
+ * 桥接层被绕过直接调用时也会回调这里（见 slyzfs2_bridge.c）。 */
+int vfs_mkdir(const char *path) {
+    int r;
+    if (!g_ready || !vfs_path_ok(path)) return 0;
+    r = g_backend->mkdir(path);
+    if (r) vfs_cache_invalidate_all();
+    return r;
+}
+
+int vfs_rmdir(const char *path) {
+    int r;
+    if (!g_ready || !vfs_path_ok(path)) return 0;
+    r = g_backend->rmdir(path);
+    if (r) vfs_cache_invalidate_all();
+    return r;
+}
+
+int vfs_remove(const char *path) {
+    int r;
+    if (!g_ready || !vfs_path_ok(path)) return 0;
+    r = g_backend->remove(path);
+    if (r) vfs_cache_invalidate_all();
+    return r;
+}
+
+int vfs_rename(const char *old_path, const char *new_path) {
+    int r;
+    if (!g_ready || !vfs_path_ok(old_path) || !vfs_path_ok(new_path)) return 0;
+    r = g_backend->rename(old_path, new_path);
+    if (r) vfs_cache_invalidate_all();
+    return r;
+}
+
+int vfs_create(const char *path) {
+    int r;
+    if (!g_ready || !vfs_path_ok(path)) return 0;
+    r = g_backend->create(path);
+    if (r) vfs_cache_invalidate_all();
+    return r;
+}
+
+/* ============================================================
+ * 打开 / 读取 / 写入 / 关闭
+ * ============================================================ */
+
+void *vfs_open(const char *path, const char *mode) {
+    struct VfsFile *f;
+    struct VfsStat st;
+    void *bh;
+    int write_mode;
+
+    if (!g_ready || !path || !mode) return 0;
+    if (!vfs_path_ok(path)) return 0;
+    if (vfs_strlen(path) >= sizeof(((struct VfsFile *)0)->path)) return 0;
+
+    write_mode = (mode[0] == 'w' || mode[0] == 'a');
+
+    f = vfs_file_alloc();
+    if (!f) return 0;
+
+    bh = g_backend->open(path, mode);
+    if (!bh) return 0;
+
+    vfs_memzero(f, (uint32_t)sizeof(*f));
+    f->fh = bh;
+    f->pos = 0;
+    f->size = 0;
+    f->version = 0;
+    f->flags = write_mode ? VFS_F_WRITE : VFS_F_READ;
+    vfs_strcpy(f->path, path, (uint32_t)sizeof(f->path));
+    f->path_id = vfs_hash(path);
+
+    if (g_backend->stat(path, &st)) {
+        f->size = st.size;
+        f->version = st.mtime;
+    }
+    f->used = 1;
+
+    /* 写模式打开会截断文件：旧缓存必须立刻作废。 */
+    if (write_mode) vfs_cache_invalidate_all();
+
+    return f;
+}
+
+int vfs_read(void *fh, void *buf, int len) {
+    struct VfsFile *f = (struct VfsFile *)fh;
+    uint8_t *dst = (uint8_t *)buf;
+    int done = 0;
+
+    if (!g_ready || !f || !f->used || !buf || len <= 0) return -1;
+    if (!(f->flags & VFS_F_READ)) return -1;
+
+    while (done < len) {
+        uint32_t block_no;
+        uint32_t offset;
+        uint32_t want;
+        int idx = -1;
+
+        if (f->size != 0 && f->pos >= f->size) break;
+
+        block_no = f->pos / VFS_BLOCK;
+        offset = f->pos % VFS_BLOCK;
+        want = (uint32_t)(len - done);
+
+        if (g_cache) {
+            idx = vfs_cache_find(f->path_id, block_no, f->version);
+            if (idx >= 0) {
+                g_hits++;
+                g_blocks[idx].stamp = ++g_stamp;
+            }
+        }
+
+        if (idx < 0 && g_cache) {
+            uint32_t chunk = VFS_BLOCK;
+            if (f->size != 0) {
+                uint32_t base = block_no * VFS_BLOCK;
+                if (base >= f->size) break;
+                if (chunk > f->size - base) chunk = f->size - base;
+            }
+
+            idx = vfs_cache_take();
+            g_blocks[idx].path_id = f->path_id;
+            g_blocks[idx].block_no = block_no;
+            g_blocks[idx].version = f->version;
+            g_blocks[idx].size = 0;
+            g_blocks[idx].stamp = ++g_stamp;
+            g_blocks[idx].used = 1;
+
+            /* 直接读进缓存槽，不经过内核栈缓冲。 */
+            if (g_backend->seek(f->fh, block_no * VFS_BLOCK)) {
+                int got = g_backend->read(f->fh,
+                                          g_cache + (uint32_t)idx * VFS_BLOCK,
+                                          (int)chunk);
+                if (got > 0) g_blocks[idx].size = (uint32_t)got;
+            }
+            g_misses++;
+        }
+
+        if (idx >= 0 && g_blocks[idx].size > offset) {
+            uint32_t avail = g_blocks[idx].size - offset;
+            uint32_t n = (want < avail) ? want : avail;
+            vfs_memcpy(dst + done,
+                       g_cache + (uint32_t)idx * VFS_BLOCK + offset, n);
+            done += (int)n;
+            f->pos += n;
+            continue;
+        }
+
+        /* 无缓存，或该块后端读取失败：退化为直读。 */
+        {
+            int got;
+            if (!g_backend->seek(f->fh, f->pos)) break;
+            got = g_backend->read(f->fh, dst + done, (int)want);
+            if (got <= 0) break;
+            done += got;
+            f->pos += (uint32_t)got;
+            if ((uint32_t)got < want) break;
+        }
+    }
+
+    return done;
+}
+
+int vfs_write(void *fh, const void *buf, int len) {
+    struct VfsFile *f = (struct VfsFile *)fh;
+    int n;
+
+    if (!g_ready || !f || !f->used || !buf || len <= 0) return -1;
+    if (!(f->flags & VFS_F_WRITE)) return -1;
+
+    if (!g_backend->seek(f->fh, f->pos)) return -1;
+    n = g_backend->write(f->fh, buf, len);
+    if (n < 0) return -1;
+
+    f->pos += (uint32_t)n;
+    if (f->pos > f->size) f->size = f->pos;
+
+    /* 内容变了，整份缓存作废；下次读会重新填充。 */
+    vfs_cache_invalidate_all();
+    return n;
+}
+
+int vfs_seek(void *fh, uint32_t offset) {
+    struct VfsFile *f = (struct VfsFile *)fh;
+
+    if (!g_ready || !f || !f->used) return -1;
+    f->pos = offset;
+    return (int)offset;
+}
+
+void vfs_close(void *fh) {
+    struct VfsFile *f = (struct VfsFile *)fh;
+
+    if (!g_ready || !f || !f->used) return;
+    if (f->fh) g_backend->close(f->fh);
+    f->fh = 0;
+    f->used = 0;
+}
+
+/* ============================================================
+ * 缓存自测
+ * ------------------------------------------------------------
+ * 断言两件事：
+ *   1. 同一个文件第二次读取必须命中缓存（hits 严格增加）；
+ *   2. 命中返回的内容与第一次逐字节一致。
+ * 直接调用 VFS 接口，不经过 syscall，便于在 shell 里一条命令验证。
+ * ============================================================ */
+
+int vfs_selftest(void) {
+    static const char probe_path[] = "etc\\version";
+    char first[32];
+    char second[32];
+    uint32_t h0 = 0, m0 = 0, u0 = 0, c0 = 0, i0 = 0;
+    uint32_t h1 = 0, m1 = 0, u1 = 0, c1 = 0, i1 = 0;
+    int n1, n2;
+    int pass = 1;
+    void *f;
+
+    if (!g_ready) {
+        printk("vfs: not initialized\n");
+        return 0;
+    }
+    if (!g_cache) {
+        printk("vfs: cache unavailable (direct mode)\n");
+        return 0;
+    }
+
+    vfs_cache_stats(&h0, &m0, &u0, &c0, &i0);
+
+    f = vfs_open(probe_path, "r");
+    if (!f) {
+        printk("vfs: cannot open %s\n", probe_path);
+        return 0;
+    }
+
+    n1 = vfs_read(f, first, 16);
+    if (n1 <= 0) pass = 0;
+
+    vfs_seek(f, 0);
+    n2 = vfs_read(f, second, 16);
+    if (n2 != n1) pass = 0;
+
+    for (int i = 0; i < n1 && i < n2; i++) {
+        if (first[i] != second[i]) pass = 0;
+    }
+
+    vfs_close(f);
+
+    vfs_cache_stats(&h1, &m1, &u1, &c1, &i1);
+    if (h1 <= h0) pass = 0;
+
+    printk("vfs: %s read twice (%d bytes), hits %u -> %u, merged=%s\n",
+           probe_path, n1,
+           (unsigned int)h0, (unsigned int)h1,
+           pass ? "yes" : "no");
+    printk("vfs cache selftest: %s\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
