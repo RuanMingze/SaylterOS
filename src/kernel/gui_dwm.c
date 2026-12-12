@@ -1139,13 +1139,76 @@ static void pf_account(int full, uint32_t pixels) {
     }
 }
 
+/* ============================================================
+ * 合成服务提交（Track 01）
+ * ------------------------------------------------------------
+ * 把所有需要上屏的矩形整理成一个扁平数组交给 ring3 的 cmpd：
+ * 旧光标、脏矩形、拖动快速路径的"额外上屏"、新光标。
+ * cmpd 负责裁剪到屏幕、丢弃空矩形、合并相邻矩形，再调用
+ * SYS_FB_PRESENT 让内核把后缓冲搬运到显存。
+ *
+ * 服务不可用或超时返回 0，调用方立刻回退到 dirty_swap_all，
+ * 保证任何情况下都不会出现"画面不刷新"。
+ * ============================================================ */
+
+#define GUI_PRESENT_RECT_MAX 32
+
+extern int gui_present_service_ready(void);
+extern int gui_present_service_submit(const int *rects, int count);
+
+static int gui_present_submit_service(int old_x, int old_y) {
+    static int rects[GUI_PRESENT_RECT_MAX * 4];
+    int n = 0;
+
+    if (!gui_present_service_ready()) return 0;
+
+    if (old_x >= 0 && n < GUI_PRESENT_RECT_MAX) {
+        rects[n * 4 + 0] = old_x;
+        rects[n * 4 + 1] = old_y;
+        rects[n * 4 + 2] = GUI_CURSOR_W;
+        rects[n * 4 + 3] = GUI_CURSOR_H;
+        n++;
+    }
+
+    {
+        int dn = dirty_rect_count();
+        for (int i = 0; i < dn && n < GUI_PRESENT_RECT_MAX; i++) {
+            ui_rect r;
+            dirty_rect_get(i, &r);
+            rects[n * 4 + 0] = r.x;
+            rects[n * 4 + 1] = r.y;
+            rects[n * 4 + 2] = r.w;
+            rects[n * 4 + 3] = r.h;
+            n++;
+        }
+    }
+
+    for (int i = 0; i < g_swap_extra_count && n < GUI_PRESENT_RECT_MAX; i++) {
+        rects[n * 4 + 0] = g_swap_extra[i].x;
+        rects[n * 4 + 1] = g_swap_extra[i].y;
+        rects[n * 4 + 2] = g_swap_extra[i].w;
+        rects[n * 4 + 3] = g_swap_extra[i].h;
+        n++;
+    }
+
+    if (n < GUI_PRESENT_RECT_MAX) {
+        rects[n * 4 + 0] = g_mx;
+        rects[n * 4 + 1] = g_my;
+        rects[n * 4 + 2] = GUI_CURSOR_W;
+        rects[n * 4 + 3] = GUI_CURSOR_H;
+        n++;
+    }
+
+    if (n == 0) return 1;
+    return gui_present_service_submit(rects, n);
+}
+
 void gui_present_dirty(void) {
     int old_x = g_cursor_x;
     int old_y = g_cursor_y;
 
     uint32_t t0 = net_now_us();
     gui_cursor_erase();
-
     hunt_reset();
     if (dirty_is_full()) {
         gui_desktop_render();
@@ -1178,7 +1241,10 @@ void gui_present_dirty(void) {
         px += (uint32_t)rr.w * (uint32_t)rr.h;
     }
 
-    dirty_swap_all(old_x, old_y);
+    /* 优先交给 ring3 合成服务；失败时立刻回退到内核呈现路径。 */
+    if (!gui_present_submit_service(old_x, old_y)) {
+        dirty_swap_all(old_x, old_y);
+    }
     uint32_t t2 = net_now_us();
     g_perf_blit_us = t2 - t1;
     g_perf_dirty_px = px;

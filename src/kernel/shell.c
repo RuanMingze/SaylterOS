@@ -43,6 +43,14 @@
 #include "ehci_msc.h"
 #include "slyertype.h"
 #include "vfs.h"
+#include "svc_proto.h"
+
+/* 文件系统服务开关：见 shell_main 中的说明。默认 0 = 使用内核内的
+ * SlyzFS 模块后端；改成 1 会在启动时拉起 ring3 的 fsd 服务并要求
+ * VFS 握手（PING + 根目录 STAT）成功。 */
+#ifndef SAYLTER_ENABLE_FSD_SERVICE
+#define SAYLTER_ENABLE_FSD_SERVICE 0
+#endif
 #include "debug.h"
 #include "slys.h"
 #include "install_marker.h"
@@ -5075,6 +5083,102 @@ void shell_main(void) {
      * （页表帧池已就绪），且在任何用户程序启动之前。 */
     process_init();
     boot_screen_stage("Preparing memory", 94);
+
+    /* ---- 文件系统服务化（Track 01） ----
+     * 进程子系统就绪之后，把 SlyzFS 从内核搬到 ring 3：
+     *   - fsd 由 build.ps1 编成扁平镜像内嵌进内核，只拿
+     *     CAP_BLK | CAP_FS，直接读写原始扇区；
+     *   - 内核 VFS 保留路径规范化、页缓存与句柄管理，后端换成
+     *     SvcMsg RPC；
+     *   - 握手失败（服务崩溃、协议不匹配、卷未挂载）时继续使用
+     *     内核桥接，系统功能不受影响。 */
+    if (!install_mode && process_ready()) {
+        extern const unsigned char netd_blob[];
+        extern const unsigned char netd_blob_end[];
+
+        /* ---- 文件系统服务化（Track 01） ----
+         * fsd（src/services/fsd.c）已经在 ring3 加载并挂载了 SlyzFS
+         * 模块，内核 VFS 的 svc 后端、RPC 与自动回退全部实现完毕。
+         *
+         * 默认不启动：磁盘上的 slyzfs2.slys 模块用 32 位指针 ABI
+         * 处理路径参数，用户窗口的高地址指针会被截断成空路径，
+         * 表现为"卷挂载成功但所有路径都找不到"。继续启用会让每
+         * 一次文件操作都先在服务里失败一次，所以这里保持内核
+         * 模块后端；把模块重新编译成 64 位指针 ABI（或让 fsd 自带
+         * 原生 SlyzFS v3 解析）后，把下面的开关改成 1 即可切换。 */
+#if SAYLTER_ENABLE_FSD_SERVICE
+        {
+            extern const unsigned char fsd_blob[];
+            extern const unsigned char fsd_blob_end[];
+            uint32_t fsd_len = (uint32_t)(fsd_blob_end - fsd_blob);
+
+            if (process_service_register("fsd", fsd_blob, fsd_len,
+                                         SAYLTER_CAP_BLK | SAYLTER_CAP_FS,
+                                         PROC_SVC_MAX_RESTARTS) == 0 &&
+                process_service_start("fsd") == 0) {
+                if (vfs_mount_service("fsd")) {
+                    printk("[VFS] filesystem service online (%s)\n",
+                           vfs_backend_name());
+                } else {
+                    printk("[VFS] fsd handshake failed, keeping kernel backend\n");
+                    process_service_stop("fsd");
+                }
+            } else {
+                printk("[VFS] fsd service registration failed, kernel backend\n");
+            }
+        }
+#endif
+
+        /* ---- 网络协议栈下沉（Track 01） ----
+         * netd 只拿 CAP_NET：网卡帧通过 SYS_NET_RECV/SEND 转发，ARP /
+         * ICMP / UDP / DNS 全部在 ring3 处理。握手成功后把内核的帧
+         * 分发切到服务模式；失败则保持内核协议栈，网络功能不受影响。 */
+        (void)net_init();
+        if (net_info()->present) {
+            uint32_t netd_len = (uint32_t)(netd_blob_end - netd_blob);
+
+            if (process_service_register("netd", netd_blob, netd_len,
+                                         SAYLTER_CAP_NET,
+                                         PROC_SVC_MAX_RESTARTS) == 0 &&
+                process_service_start("netd") == 0) {
+                static struct SvcMsg nreq;
+                static struct SvcMsg nrep;
+                int online = 0;
+
+                for (int attempt = 0; attempt < 3 && !online; attempt++) {
+                    for (uint32_t i = 0; i < sizeof(nreq); i++) {
+                        ((uint8_t *)&nreq)[i] = 0;
+                    }
+                    for (uint32_t i = 0; i < sizeof(nrep); i++) {
+                        ((uint8_t *)&nrep)[i] = 0;
+                    }
+                    nreq.magic = SVC_MAGIC;
+                    nreq.version = SVC_VERSION;
+                    nreq.seq = (uint32_t)(attempt + 1);
+                    nreq.op = SVC_OP_PING;
+
+                    int n = process_service_rpc("netd", &nreq,
+                                                (uint32_t)sizeof(nreq),
+                                                &nrep, (uint32_t)sizeof(nrep),
+                                                1500);
+                    if (n >= 0 && nrep.magic == SVC_MAGIC &&
+                        nrep.seq == nreq.seq && nrep.status >= 0) {
+                        online = 1;
+                    }
+                }
+
+                if (online) {
+                    net_set_offload(1);
+                    printk("[NET] protocol service online (netd)\n");
+                } else {
+                    process_service_stop("netd");
+                    printk("[NET] netd handshake failed, kernel stack kept\n");
+                }
+            } else {
+                printk("[NET] netd registration failed, kernel stack kept\n");
+            }
+        }
+    }
 
     /* ---- 启动模式分流 ----
      * etc\system.cfg 的 boot.mode=gui 时，TTY banner 与 TTY 登录全部跳过，

@@ -22,6 +22,8 @@
 #include "net.h"
 #include "tls.h"
 #include "saylter_version.h"
+#include "process.h"
+#include "svc_proto.h"
 
 /* ============================================================
  * 基础工具
@@ -704,6 +706,140 @@ struct NetInfo *net_info(void) {
     return &g_info;
 }
 
+/* ============================================================
+ * 协议栈下沉（Track 01）
+ * ------------------------------------------------------------
+ * 帧队列深度 8：一次 ping/dns 往返最多几条帧，8 条的余量足够吸收
+ * 广播 ARP 的突发；溢出时丢最旧的帧并计数，不会阻塞收发路径。
+ * ============================================================ */
+
+#define NET_OFF_Q 8
+
+static int e1000_send_frame(const uint8_t *data, uint16_t len);
+
+static uint8_t  g_off_frame[NET_OFF_Q][NET_BUF_SIZE];
+static uint16_t g_off_len[NET_OFF_Q];
+static uint32_t g_off_head;
+static uint32_t g_off_tail;
+static uint32_t g_off_count;
+static int      g_offload_on;
+static uint32_t g_off_dropped;
+
+static int net_off_push(const uint8_t *frame, uint32_t len) {
+    if (!g_offload_on || !frame || len == 0) return 0;
+    if (len > NET_BUF_SIZE) len = NET_BUF_SIZE;
+
+    if (g_off_count >= (uint32_t)NET_OFF_Q) {
+        /* 队列满：丢掉最旧的一帧，保证新的 ARP 应答不会被旧广播堵死。 */
+        g_off_head = (g_off_head + 1u) % (uint32_t)NET_OFF_Q;
+        g_off_count--;
+        g_off_dropped++;
+    }
+
+    net_memcpy(g_off_frame[g_off_tail], frame, len);
+    g_off_len[g_off_tail] = (uint16_t)len;
+    g_off_tail = (g_off_tail + 1u) % (uint32_t)NET_OFF_Q;
+    g_off_count++;
+    return 1;
+}
+
+void net_set_offload(int on) {
+    g_offload_on = on ? 1 : 0;
+    if (!on) {
+        g_off_head = 0;
+        g_off_tail = 0;
+        g_off_count = 0;
+    }
+}
+
+int net_offload_enabled(void) {
+    return g_offload_on;
+}
+
+uint32_t net_offload_dropped(void) {
+    return g_off_dropped;
+}
+
+int net_offload_recv(uint8_t *buf, int cap) {
+    if (!buf || cap <= 0 || g_off_count == 0) return 0;
+
+    uint32_t n = g_off_len[g_off_head];
+    if (n > (uint32_t)cap) n = (uint32_t)cap;
+    net_memcpy(buf, g_off_frame[g_off_head], n);
+
+    g_off_head = (g_off_head + 1u) % (uint32_t)NET_OFF_Q;
+    g_off_count--;
+    return (int)n;
+}
+
+int net_offload_send(const uint8_t *frame, int len) {
+    if (!g_info.present || !frame || len <= 0 || len > (int)NET_BUF_SIZE) return -1;
+    if (!e1000_send_frame(frame, (uint16_t)len)) return -1;
+    return len;
+}
+
+void net_offload_mac(uint8_t out[6]) {
+    if (!out) return;
+    for (int i = 0; i < 6; i++) out[i] = g_info.mac[i];
+}
+
+/* ============================================================
+ * netd 服务客户端（RPC）
+ * ------------------------------------------------------------
+ * 请求/回复缓冲是静态的：RPC 在 process_service_rpc 内部串行化，
+ * 不会有两颗 CPU 同时改写同一份 512 字节消息。
+ * ============================================================ */
+
+static struct SvcMsg g_net_req;
+static struct SvcMsg g_net_rep;
+static uint32_t g_net_seq;
+
+static int net_service_rpc(struct SvcMsg *req, struct SvcMsg *rep,
+                           uint32_t timeout_ms) {
+    req->magic = SVC_MAGIC;
+    req->version = SVC_VERSION;
+    req->seq = ++g_net_seq;
+
+    net_memzero(rep, (uint32_t)sizeof(*rep));
+    int n = process_service_rpc("netd", req, (uint32_t)sizeof(*req),
+                                rep, (uint32_t)sizeof(*rep), timeout_ms);
+    if (n < 0) return n;
+    if (rep->magic != SVC_MAGIC || rep->seq != req->seq) return SAYLTER_EIO;
+    return rep->status;
+}
+
+static int net_service_ping(uint32_t ip, uint32_t timeout_ms, uint32_t *rtt_ms) {
+    net_memzero(&g_net_req, (uint32_t)sizeof(g_net_req));
+    g_net_req.op = SVC_OP_NET_PING;
+    g_net_req.arg = ip;
+    g_net_req.aux = timeout_ms;
+
+    int r = net_service_rpc(&g_net_req, &g_net_rep, timeout_ms + 1000u);
+    if (r < 0 || g_net_rep.status < 0) return 0;
+
+    if (rtt_ms) *rtt_ms = g_net_rep.aux;
+    return 1;
+}
+
+static int net_service_dns(const char *host, uint32_t *ip_out, uint32_t timeout_ms) {
+    uint32_t n = 0;
+
+    if (!host || !ip_out) return 0;
+    while (host[n] && n + 1u < SVC_PATH_MAX) n++;
+
+    net_memzero(&g_net_req, (uint32_t)sizeof(g_net_req));
+    g_net_req.op = SVC_OP_NET_DNS;
+    g_net_req.aux = timeout_ms;
+    for (uint32_t i = 0; i < n; i++) g_net_req.u.p.path[i] = host[i];
+    g_net_req.u.p.path[n] = '\0';
+
+    int r = net_service_rpc(&g_net_req, &g_net_rep, timeout_ms + 1500u);
+    if (r < 0 || g_net_rep.status < 0) return 0;
+
+    *ip_out = g_net_rep.aux;
+    return 1;
+}
+
 void net_set_config(uint32_t ip, uint32_t netmask, uint32_t gateway, uint32_t dns) {
     if (ip != 0) g_info.ip = ip;
     if (netmask != 0) g_info.netmask = netmask;
@@ -1008,6 +1144,9 @@ static void icmp_handle(const uint8_t *pkt, uint16_t len, uint32_t src_ip) {
 int net_ping(uint32_t ip, uint32_t timeout_ms, uint32_t *rtt_ms) {
     if (net_init() != 0) return 0;
 
+    /* 协议栈下沉：netd 在线时 ICMP 由服务负责，内核不再抢这些帧。 */
+    if (g_offload_on) return net_service_ping(ip, timeout_ms, rtt_ms);
+
     /* 先解析 ARP，把耗时排除在 RTT 之外 */
     uint8_t mac[6];
     if (!net_arp_resolve(ip, mac, 3000u)) return 0;
@@ -1239,6 +1378,9 @@ int net_dns_resolve(const char *host, uint32_t *ip_out, uint32_t timeout_ms) {
 
     if (net_init() != 0) return 0;
     if (g_info.dns == 0) return 0;
+
+    /* 协议栈下沉：UDP/DNS 由 netd 处理，内核不再解析 UDP 帧。 */
+    if (g_offload_on) return net_service_dns(host, ip_out, timeout_ms);
 
     /* timeout_ms 是整个解析的总预算，拆成 3 次重试，
      * 避免一次 NXDOMAIN 让调用者等满 15 秒。 */
@@ -1665,8 +1807,22 @@ static void net_handle_frame(const uint8_t *frame, uint32_t len) {
     uint32_t plen = len - (uint32_t)sizeof(struct EthHeader);
 
     if (type == ETH_TYPE_ARP) {
+        /* ARP 双份：内核 TCP 客户端需要一份填充 ARP 表，
+         * netd 也需要一份给自己发起的 ICMP/UDP 解析地址。 */
         arp_handle(payload, plen);
-    } else if (type == ETH_TYPE_IPV4) {
+        if (g_offload_on) net_off_push(frame, len);
+        return;
+    }
+
+    if (type == ETH_TYPE_IPV4) {
+        if (g_offload_on && plen >= 20u && (payload[0] >> 4) == 4u) {
+            uint8_t proto = payload[9];
+            if (proto == IP_PROTO_ICMP || proto == IP_PROTO_UDP) {
+                g_info.ip_rx++;
+                net_off_push(frame, len);
+                return;
+            }
+        }
         ip_handle(payload, plen);
     }
 }

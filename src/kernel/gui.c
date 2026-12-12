@@ -7663,6 +7663,16 @@ void gui_main(void) {
     ime_init();
     perf_boot_stage("ime");
 
+    /* ---- 合成服务（Track 01） ----
+     * 在进入第一帧之前把 cmpd 拉起来：之后的局部刷新都由它裁剪、
+     * 合并脏矩形并提交。握手失败时 GUI 保持内核对齐的呈现路径，
+     * 画面与性能都不受影响。 */
+    {
+        extern int gui_present_service_bringup(void);
+        (void)gui_present_service_bringup();
+    }
+    perf_boot_stage("compositor");
+
     /* 主题在登录前就应用，启动画面与登录页也使用用户选择的配色。 */
     gui_theme_apply(system_cfg_theme());
     perf_boot_stage("theme");

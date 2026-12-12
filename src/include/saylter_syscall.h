@@ -56,8 +56,38 @@ enum {
      * 内核不会因为一次系统调用长时间占住 CPU。 */
     SYS_BLK_READ   = 24,  /* rdi = lba, rsi = buf, rdx = 扇区数；返回扇区数或负错误码 */
     SYS_BLK_WRITE  = 25,  /* rdi = lba, rsi = buf, rdx = 扇区数；返回扇区数或负错误码 */
-    SYS_BLK_INFO   = 26   /* rdi = struct SaylterBlkInfo *；0 = 成功 */
+    SYS_BLK_INFO   = 26,  /* rdi = struct SaylterBlkInfo *；0 = 成功 */
+
+    /* ---- 块设备缓存落盘（Track 01：文件系统服务的提交点） ----
+     * 文件系统服务在写完 FAT / 超级块 / 目录项之后调用，把设备
+     * 写缓存刷到介质。与 SYS_BLK_WRITE 一样只对 CAP_BLK 开放。 */
+    SYS_BLK_FLUSH  = 27,
+
+    /* ---- 网络数据面（Track 01：网络栈下沉） ----
+     * 网卡驱动留在内核（它要碰 MMIO 与 DMA 描述符环），协议栈搬到
+     * ring3 服务。内核按协议号分发帧：ARP / ICMP / UDP 进服务队列，
+     * TCP 仍由内核处理（HTTP 客户端依赖它），所以浏览器不受影响。
+     *
+     * 这组调用全部要求 SAYLTER_CAP_NET：
+     *   SYS_NET_INFO  取 MAC / IP / 掩码 / 网关 / DNS
+     *   SYS_NET_RECV  取一帧已经分发到服务的以太帧（0 = 暂无）
+     *   SYS_NET_SEND  发送一整帧以太帧（服务自己完成 ARP + IP 封装）
+     *   SYS_NET_MAC   只取 MAC（服务构造以太头用）
+     */
+    SYS_NET_INFO   = 28,
+    SYS_NET_RECV   = 29,
+    SYS_NET_SEND   = 30,
+    SYS_NET_MAC    = 31,
+
+    /* ---- 帧呈现（Track 01：图形合成服务化） ----
+     * gui 把本帧的脏矩形列表交给 ring3 合成服务，服务用这条调用把
+     * 后缓冲的对应区域提交到显存。rdi = int32[4] 数组（x,y,w,h），
+     * rsi = 矩形数（<= SAYLTER_FB_RECT_MAX），rdx = 旧光标 x 与 y
+     * 打包（-1 = 无旧光标）。要求 SAYLTER_CAP_GPU。 */
+    SYS_FB_PRESENT = 32
 };
+
+#define SAYLTER_FB_RECT_MAX 64
 
 /* 能力位：服务启动时声明，越权调用直接 EPERM。
  * 内核不信任进程自报的身份，能力只由创建者授予。 */
@@ -68,7 +98,11 @@ enum {
 #define SAYLTER_CAP_BLK    (1u << 4)   /* 原始块设备读写（仅文件系统服务） */
 #define SAYLTER_CAP_ALL    0xFFFFFFFFu
 
-#define SAYLTER_MSG_BYTES  96
+/* 单条消息负载字节数。512 是文件系统协议（struct SvcMsg）与
+ * 一次 512 字节文件数据块的上限：邮箱不做流式传输，服务化之后
+ * 每次往返搬运的数据量必须与页缓存块大小同量级，否则读一个
+ * 1KB 块要拆成十几次系统调用，GUI 加载字体会明显卡顿。 */
+#define SAYLTER_MSG_BYTES  512
 
 /* ============================================================
  * 错误码
@@ -85,6 +119,7 @@ enum {
 #define SAYLTER_EIO      (-6)   /* 底层 I/O 失败 */
 #define SAYLTER_ENOTDIR  (-7)   /* 目标不是目录 */
 #define SAYLTER_EPERM    (-8)   /* 进程缺少对应能力 */
+#define SAYLTER_ETIMEDOUT (-9)  /* 服务未在约定时间内回复（超时 / 已崩溃） */
 
 /* 打开模式 */
 #define SAYLTER_O_RDONLY 0u
@@ -133,6 +168,21 @@ struct SaylterBlkInfo {
     uint32_t max_sectors;   /* 单次系统调用可传的上限 */
     uint32_t present;       /* 1 = 块设备可用 */
 };
+
+/* 网络配置快照（SYS_NET_INFO）。IPv4 地址统一为主机字节序，
+ * 与内核 net.h 的约定一致，服务不需要自己做字节序转换。 */
+struct SaylterNetInfo {
+    uint32_t ip;
+    uint32_t netmask;
+    uint32_t gateway;
+    uint32_t dns;
+    uint32_t mtu;
+    uint8_t  mac[6];
+    uint8_t  present;
+    uint8_t  link_up;
+};
+
+#define SAYLTER_NET_FRAME_MAX 1536u
 
 /* SYS_CPU_FEATURES 返回位。用户程序据此选择 SSE4.2 / SSE3 / 标量实现。 */
 #define CPU_FEAT_SSE    (1u << 0)

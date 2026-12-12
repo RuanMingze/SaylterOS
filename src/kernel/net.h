@@ -150,4 +150,35 @@ void netcmd_curl(const char *args);
 void netcmd_ping(const char *args);
 void netcmd_nslookup(const char *args);
 
+/* ============================================================
+ * 协议栈下沉（Track 01）
+ * ------------------------------------------------------------
+ * 网卡驱动与 DMA 描述符环留在内核，ARP / ICMP / UDP / DNS 的报文
+ * 处理搬到 ring3 的 netd 服务：
+ *
+ *   - 内核收到帧后按以太类型与 IP 协议号分发：
+ *     ARP 由内核处理一份（TCP 客户端需要 ARP 表），同时转发给服务；
+ *     ICMP / UDP 只进服务队列，内核不再解析；
+ *     TCP 仍走内核协议栈，浏览器与 HTTP 客户端不受影响。
+ *   - 服务通过 SYS_NET_SEND 发送自己封装好的完整以太帧。
+ *   - net_ping / net_dns_resolve 在服务在线时改走 RPC，语义不变。
+ *
+ * 开关由 kernel/shell 在 netd 启动成功后置位；关闭时行为与旧版
+ * 完全一致（内核处理全部协议）。
+ * ============================================================ */
+void net_set_offload(int on);
+int  net_offload_enabled(void);
+
+/* 取一帧已分发到服务的以太帧；返回帧长，0 = 队列空。 */
+int net_offload_recv(uint8_t *buf, int cap);
+
+/* 发送一整帧以太帧；返回发送字节数，负值 = 失败。 */
+int net_offload_send(const uint8_t *frame, int len);
+
+/* 把当前网卡 MAC 拷进 out（6 字节）。 */
+void net_offload_mac(uint8_t out[6]);
+
+/* 因队列满而丢弃的帧数（审计用）。 */
+uint32_t net_offload_dropped(void);
+
 #endif /* NET_H */

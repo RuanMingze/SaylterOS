@@ -18,6 +18,7 @@
 #define PROCESS_H
 
 #include <stdint.h>
+#include <stddef.h>
 #include "saylter_syscall.h"
 
 #define USER_BASE          0x0000400000000000ull
@@ -53,7 +54,7 @@ struct ProcFile {
 /* 进程邮箱：定长消息、拷贝传递，深度固定。
  * 服务化之后，文件系统/网络服务靠它接收请求。 */
 #define PROC_MSG_DEPTH 4
-#define PROC_MSG_BYTES 96
+#define PROC_MSG_BYTES SAYLTER_MSG_BYTES
 
 struct ProcMsg {
     uint32_t from;
@@ -147,6 +148,11 @@ struct Process {
     uint8_t fpu[512] __attribute__((aligned(16)));
 };
 
+/* usermode.asm 的 P_CTX = 128 必须与结构体布局一致：每次 run_slice
+ * 重新进入用户态时，汇编从 ctx 恢复 callee-saved 寄存器（rbp 等），
+ * 偏移漂移会让长期运行的服务在 yield 之后立刻缺页。 */
+_Static_assert(offsetof(struct Process, ctx) == 128, "ctx offset must be 128");
+
 struct ProcessCrash {
     int      valid;
     int      pid;
@@ -222,6 +228,10 @@ int process_ring3_selftest(void);
 #define PROC_SVC_RESTART_MS    600u    /* 崩溃后的重启延迟（验收线 < 2s） */
 #define PROC_SVC_MAX_RESTARTS  5u
 #define PROC_SVC_RUN_TICKS     3u      /* 单次轮转给一个服务的时间片 */
+/* 服务进程的地址空间配额上限（按需计费，不预分配）。
+ * 文件系统服务要把 48MB BSS 的 SlyzFS 模块整个搬进用户空间，
+ * 默认 4MB 配额会在模块加载时直接失败。 */
+#define PROC_SVC_QUOTA         (64u * 1024u * 1024u)
 
 enum {
     PROC_SVC_FREE = 0,
@@ -265,6 +275,36 @@ int process_service_selftest(void);
  * 预算到点返回 PROC_RUN_SLICE_OUT。 */
 #define PROC_RUN_SLICE_OUT (-5)
 int process_run_batch_resume(struct Process **list, int count, uint32_t max_ticks);
+
+/* ============================================================
+ * 内核态服务调用（Track 01：文件系统 / 网络 / 合成的 RPC 客户端）
+ * ------------------------------------------------------------
+ * 内核里的 VFS（以及后续的 net / gui）要在 ring3 服务上完成一次
+ * 同步请求，就必须在内核上下文里"借用"服务进程一小段时间：
+ *
+ *   1. 保存当前 CPU 的调度状态（内核可能正处在某个进程的系统调用
+ *      中间，栈上还压着调用者的内核帧）；
+ *   2. 把服务进程作为唯一可运行项跑一个切片，它处理完请求后主动
+ *      SYS_YIELD，调度器立刻把控制交还这里；
+ *   3. 从内核邮箱取出回复，恢复调度状态与 TSS.RSP0，继续执行。
+ *
+ * 这条路径不会创建线程、不会切换地址空间之外的状态，也不会让
+ * 服务进程的时间片无限延长：每次只跑 max_ticks 个定时器 tick，
+ * 超时就返回超时错误，由调用方决定重试还是回退。
+ *
+ * 返回：>= 0 = 收到的回复字节数；SAYLTER_ETIMEDOUT（负值）=
+ * 超时 / 服务不在；SAYLTER_ENOENT = 服务未注册。
+ * ============================================================ */
+
+/* 按服务名查找当前 pid；不存在或未运行时返回 -1。 */
+int process_service_pid(const char *name);
+
+/* 同步 RPC。req/rep 是内核缓冲，长度不得超过 PROC_MSG_BYTES。 */
+int process_service_rpc(const char *name, const void *req, uint32_t req_len,
+                        void *rep, uint32_t rep_len, uint32_t timeout_ms);
+
+/* 服务镜头：只运行指定服务一个切片（已在本文件内保存/恢复调度状态）。 */
+int process_service_run_slice(const char *name, uint32_t ticks);
 
 /* 运行内嵌的 ring3 演示程序（打印 + 故意野指针）。 */
 int process_run_usertest(void);

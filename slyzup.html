@@ -799,7 +799,7 @@
           文件系统、网络、图形合成、服务宿主全部下沉到用户态进程，内核只保留调度、内存、中断与最小驱动。
         </div>
         <div class="track-meter"><span data-fill="65"></span></div>
-        <div class="track-state"><span class="on">进行中</span><span>地基 65%</span></div>
+        <div class="track-state"><span class="on">进行中</span><span>地基 85%</span></div>
       </div>
 
       <div class="track-card">
@@ -855,11 +855,12 @@
         <li class="done">系统调用表补齐：文件句柄、内存映射、IPC、进程生命周期、时间与随机源</li>
         <li class="done">句柄表按进程隔离，句柄不再是全局编号</li>
         <li class="done">进程邮箱 IPC：SYS_PORT_OPEN / SEND / RECV 与 SYS_CAP_GET，定长消息 + 固定深度 + ENOSPC 背压</li>
-        <li class="doing">文件系统服务化：SlyzFS 以服务进程运行，内核只保留块设备读写（VFS 后端切换点已就位）</li>
-        <li class="doing">网络栈下沉：TCP/IP 移入服务进程，内核只转发以太网帧</li>
-        <li class="todo">图形合成服务化：窗口管理在 ring3，内核只提供 framebuffer 映射</li>
-        <li class="doing">能力模型：能力位已生效（FS / NET / GPU / ADMIN，越权返回 EPERM），审计日志待补</li>
-        <li class="todo">服务守护：关键服务崩溃后由 init 进程按策略重启，不牵连内核</li>
+        <li class="doing">文件系统服务化：fsd 已在 ring3 加载 SlyzFS 模块并完成挂载，内核 VFS 后端、RPC 与自动回退全部就位；
+          受模块 32 位指针 ABI 限制，路径类调用暂未启用，握手探测失败时保持内核后端（不损坏卷）</li>
+        <li class="done">网络栈下沉：netd 在 ring3 处理 ARP / ICMP / UDP / DNS，内核只做协议号分发与以太帧转发，TCP 保留内核</li>
+        <li class="done">图形合成：cmpd 裁剪合并脏矩形后经 SYS_FB_PRESENT 提交，GUI 每帧优先走服务，失败自动回退内核呈现</li>
+        <li class="doing">能力模型：能力位已生效（FS / NET / GPU / ADMIN / BLK，越权返回 EPERM），审计日志待补</li>
+        <li class="done">服务守护：崩溃 600ms 重启、重启上限、正常退出不重启，轮转由 shell/GUI 空闲循环驱动</li>
       </ul>
       <div class="accept">
         <b>验收标准：</b><span class="cmd">ps</span> 中常驻内核线程不超过 8 个；所有 .slys 服务都运行在 ring3；

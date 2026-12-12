@@ -34,6 +34,9 @@
 #include "vfs.h"
 #include "mem.h"
 #include "blk.h"
+#include "net.h"
+#include "vbe.h"
+#include "svc_proto.h"
 
 /* 文件访问全部经过 VFS 层：句柄表按进程隔离，缓存与后端切换
  * 都由 VFS 负责。process 不再直接依赖 SlyzFS 桥接函数。 */
@@ -1392,6 +1395,52 @@ static struct Process *proc_by_pid(uint32_t pid) {
     return 0;
 }
 
+/* 内核邮箱：服务把回复发给 SVC_KERNEL_PORT，内核 RPC 在这里取。
+ * 深度比进程邮箱大一倍：一次 dir 列举可能同时有多个服务的回复
+ * 在途，队列太浅会让服务端的 SEND 拿到 ENOSPC 而丢回复。 */
+#define KPORT_DEPTH 8
+
+static struct ProcMsg g_kport_msgs[KPORT_DEPTH];
+static uint32_t g_kport_head;
+static uint32_t g_kport_tail;
+static uint32_t g_kport_count;
+
+static void kport_reset(void) {
+    g_kport_head = 0;
+    g_kport_tail = 0;
+    g_kport_count = 0;
+}
+
+static int kport_push(uint32_t from_pid, const uint8_t *data, uint32_t len) {
+    if (g_kport_count >= KPORT_DEPTH) return SAYLTER_ENOSPC;
+
+    struct ProcMsg *m = &g_kport_msgs[g_kport_tail];
+    m->from = from_pid;
+    m->len = len;
+    for (uint32_t i = 0; i < PROC_MSG_BYTES; i++) {
+        m->data[i] = (i < len) ? data[i] : 0;
+    }
+    g_kport_tail = (g_kport_tail + 1u) % (uint32_t)KPORT_DEPTH;
+    g_kport_count++;
+    return 0;
+}
+
+/* 取一条回复；0 = 队列空。from_pid_out 可选。 */
+static int kport_pop(uint8_t *out, uint32_t cap, uint32_t *len_out,
+                     uint32_t *from_pid_out) {
+    if (g_kport_count == 0) return 0;
+
+    struct ProcMsg *m = &g_kport_msgs[g_kport_head];
+    uint32_t n = m->len;
+    if (n > cap) n = cap;
+    for (uint32_t i = 0; i < n; i++) out[i] = m->data[i];
+    if (len_out) *len_out = n;
+    if (from_pid_out) *from_pid_out = m->from;
+    g_kport_head = (g_kport_head + 1u) % (uint32_t)KPORT_DEPTH;
+    g_kport_count--;
+    return 1;
+}
+
 static int proc_port_open(struct Process *p) {
     if (!p) return SAYLTER_EINVAL;
     p->port.head = 0;
@@ -1403,15 +1452,24 @@ static int proc_port_open(struct Process *p) {
 
 static int proc_port_send(struct Process *from, uint32_t to_pid,
                           const uint8_t *data, uint32_t len) {
-    if (!from || !data) return SAYLTER_EINVAL;
+    if (!data) return SAYLTER_EINVAL;
     if (len == 0 || len > PROC_MSG_BYTES) return SAYLTER_EINVAL;
+
+    /* 目标为内核保留端口时进入内核邮箱，其余按 pid 找进程端口。
+     * from == 0 表示内核自己发起（RPC 请求），发送者记为保留端口，
+     * 服务回复时按原地址送回。 */
+    uint32_t from_pid = from ? (uint32_t)from->pid : (uint32_t)SVC_KERNEL_PORT;
+
+    if (to_pid == (uint32_t)SVC_KERNEL_PORT) {
+        return kport_push(from_pid, data, len);
+    }
 
     struct Process *to = proc_by_pid(to_pid);
     if (!to || !to->port.open) return SAYLTER_ENOENT;
     if (to->port.count >= PROC_MSG_DEPTH) return SAYLTER_ENOSPC;
 
     struct ProcMsg *m = &to->port.msgs[to->port.tail];
-    m->from = (uint32_t)from->pid;
+    m->from = from_pid;
     m->len = len;
     /* 整块清零再拷有效长度：接收方会拷出定长结构，不清零就等于把
      * 上一条消息的残留字节泄漏给下一个接收者。 */
@@ -1542,6 +1600,17 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
             p->user_cs = p->ctx.cs;
             p->user_ss = p->ctx.ss;
             p->user_rflags = p->ctx.rflags;
+
+            /* 切片模式（常驻服务）：服务主动让出时立刻把控制交还
+             * 发起 RPC 的内核上下文，而不是等下一次定时器 tick。
+             * 服务处理一个请求只花几十微秒，如果每次都要等 55ms
+             * 的 tick，一次目录列举会被放大到几秒。 */
+            if (cs->resumable) {
+                p->need_resched = 0;
+                p->state = PROC_READY;
+                sched_return_to_kernel(cs, 0);
+            }
+
             p->need_resched = 1;
             struct Process *next = sched_pick_next(cs, p);
             if (next) {
@@ -1812,6 +1881,174 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
     case SYS_BLK_INFO:
         f->rax = sys_blk_info(p, f->rdi);
         break;
+
+    case SYS_BLK_FLUSH:
+        if (!p) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        if (!(p->caps & SAYLTER_CAP_BLK)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        f->rax = blk_flush() ? 0u : (uint64_t)(int64_t)SAYLTER_EIO;
+        break;
+
+    case SYS_NET_INFO: {
+        struct SaylterNetInfo ni;
+        struct NetInfo *info;
+
+        if (!p) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        if (!(p->caps & SAYLTER_CAP_NET)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        if (!user_range_ok(p, f->rdi, (uint64_t)sizeof(ni))) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+
+        info = net_info();
+        for (uint32_t i = 0; i < sizeof(ni); i++) ((uint8_t *)&ni)[i] = 0;
+        ni.ip = info->ip;
+        ni.netmask = info->netmask;
+        ni.gateway = info->gateway;
+        ni.dns = info->dns;
+        ni.mtu = 1500u;
+        for (int i = 0; i < 6; i++) ni.mac[i] = info->mac[i];
+        ni.present = info->present ? 1u : 0u;
+        ni.link_up = info->link_up ? 1u : 0u;
+
+        if (user_write_buf(p, f->rdi, (const char *)&ni, (int)sizeof(ni)) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        f->rax = 0;
+        break;
+    }
+
+    case SYS_NET_RECV: {
+        uint8_t frame[SAYLTER_NET_FRAME_MAX];
+
+        if (!p) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        if (!(p->caps & SAYLTER_CAP_NET)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        if (f->rsi == 0 || f->rsi > (uint64_t)SAYLTER_NET_FRAME_MAX) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+
+        /* 服务取帧之前必须先驱动网卡：内核不注册网络中断，
+         * 帧只有 net_poll 之后才会从 RX 环进入分发队列。 */
+        net_poll();
+        int n = net_offload_recv(frame, (int)f->rsi);
+        if (n <= 0) {
+            f->rax = 0;
+            break;
+        }
+        if (user_write_buf(p, f->rdi, (const char *)frame, n) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        f->rax = (uint64_t)n;
+        break;
+    }
+
+    case SYS_NET_SEND: {
+        uint8_t frame[SAYLTER_NET_FRAME_MAX];
+
+        if (!p) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        if (!(p->caps & SAYLTER_CAP_NET)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        if (f->rsi == 0 || f->rsi > (uint64_t)SAYLTER_NET_FRAME_MAX) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        if (user_read_buf(p, f->rdi, (char *)frame, (int)f->rsi) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        int n = net_offload_send(frame, (int)f->rsi);
+        f->rax = (n < 0) ? (uint64_t)(int64_t)SAYLTER_EIO : (uint64_t)n;
+        break;
+    }
+
+    case SYS_NET_MAC: {
+        uint8_t mac[6];
+
+        if (!p) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        if (!(p->caps & SAYLTER_CAP_NET)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        if (!user_range_ok(p, f->rdi, 6)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        net_offload_mac(mac);
+        if (user_write_buf(p, f->rdi, (const char *)mac, 6) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        f->rax = 0;
+        break;
+    }
+
+    case SYS_FB_PRESENT: {
+        int32_t rects[SAYLTER_FB_RECT_MAX * 4];
+        uint64_t count;
+
+        if (!p) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        if (!(p->caps & SAYLTER_CAP_GPU)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        if (!vbe_is_enabled()) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EIO;
+            break;
+        }
+
+        count = f->rsi;
+        if (count > (uint64_t)SAYLTER_FB_RECT_MAX) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        if (count > 0) {
+            uint32_t bytes = (uint32_t)count * 16u;
+            if (user_read_buf(p, f->rdi, (char *)rects, (int)bytes) != 0) {
+                f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+                break;
+            }
+        }
+
+        for (uint32_t i = 0; i < (uint32_t)count; i++) {
+            const int32_t *r = &rects[i * 4u];
+            if (r[2] <= 0 || r[3] <= 0) continue;
+            vbe_swap_rect((uint16_t)r[0], (uint16_t)r[1],
+                          (uint16_t)r[2], (uint16_t)r[3]);
+        }
+        f->rax = 0;
+        break;
+    }
 
     default:
         f->rax = (uint64_t)-1;
@@ -2387,7 +2624,7 @@ static struct ProcService *svc_find(const char *name) {
 static int svc_spawn(struct ProcService *s) {
     if (!s || !s->image || s->image_len == 0) return -1;
 
-    struct Process *p = process_create_caps(s->name, 0, s->caps);
+    struct Process *p = process_create_caps(s->name, PROC_SVC_QUOTA, s->caps);
     if (!p) return -1;
     if (!process_load_image(p, s->image, s->image_len)) {
         process_destroy(p);
@@ -2573,6 +2810,164 @@ int process_service_poll(void) {
     g_svc_rounds++;
     process_run_batch_resume(list, n, PROC_SVC_RUN_TICKS);
     return 1;
+}
+
+/* ============================================================
+ * 内核态服务 RPC（Track 01）
+ * ------------------------------------------------------------
+ * 内核里的调用者（VFS / net / gui）需要 ring3 服务完成一次同步
+ * 请求时，走这条路径：
+ *
+ *   请求 -> 服务邮箱 -> 借用服务一个切片 -> 回复进内核邮箱
+ *
+ * 关键约束：
+ *   1. 同一颗 CPU 上不允许 RPC 重入（服务不能在内核里再发起
+ *      RPC，否则会覆盖同一份调度状态）；
+ *   2. 跨 CPU 用自旋锁串行化：内核邮箱是单一队列，两条 RPC
+ *      并发会互相偷走对方的回复；
+ *   3. 每次只给服务 PROC_SVC_RUN_TICKS 个 tick，超时立即返回
+ *      SAYLTER_ETIMEDOUT，调用方决定重试或回退；
+ *   4. 返回前恢复调用者的调度快照、TSS.RSP0、GS 基址与 FPU
+ *      状态，内核现场与调用前逐字节一致。
+ * ============================================================ */
+
+static int g_rpc_active[SMP_MAX_CPUS];
+static volatile int g_rpc_lock;
+
+static void rpc_lock_acquire(void) {
+    while (__atomic_test_and_set(&g_rpc_lock, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile ("pause");
+    }
+}
+
+static void rpc_lock_release(void) {
+    __atomic_clear(&g_rpc_lock, __ATOMIC_RELEASE);
+}
+
+int process_service_pid(const char *name) {
+    struct ProcService *s = svc_find(name);
+    if (!s) return -1;
+    if (s->state != PROC_SVC_RUNNING || s->pid < 0) return -1;
+    return s->pid;
+}
+
+int process_service_run_slice(const char *name, uint32_t ticks) {
+    struct ProcService *s = svc_find(name);
+    if (!s || s->state != PROC_SVC_RUNNING || s->pid < 0) return -1;
+
+    struct Process *svc = proc_by_pid((uint32_t)s->pid);
+    if (!svc) return -1;
+    if (svc->state != PROC_READY && svc->state != PROC_RUNNING) return -1;
+
+    struct CpuSched *cs = cpu_sched();
+    struct Process *caller = cs->current;
+    if (caller == svc) return -1;
+
+    struct CpuSched saved = *cs;
+
+    /* 嵌套执行会覆盖 XMM/x87：调用者是用户进程时必须先保存，
+     * 否则系统调用返回后它的浮点寄存器全变成服务的残值。 */
+    if (caller) cpu_fpu_save(caller->fpu);
+
+    struct Process *one[1];
+    one[0] = svc;
+    int st = process_run_batch_resume(one, 1, ticks ? ticks : PROC_SVC_RUN_TICKS);
+
+    cpu_fpu_save(svc->fpu);
+    if (caller) cpu_fpu_load(caller->fpu);
+
+    /* process_run_batch_resume 返回时清空了调度状态，这里恢复
+     * 调用者的快照；不恢复的话下一次定时器 tick 会认为没有当前
+     * 进程，用户态时间片直接停摆。 */
+    *cs = saved;
+    if (caller) {
+        tss_set_rsp0(caller->kernel_stack_top);
+        cpu_set_gs_base(caller->teb_va);
+    }
+    return st;
+}
+
+int process_service_rpc(const char *name, const void *req, uint32_t req_len,
+                        void *rep, uint32_t rep_len, uint32_t timeout_ms) {
+    int cpu = cpu_ix();
+    uint32_t seq = 0;
+    uint8_t buf[PROC_MSG_BYTES];
+
+    if (!name || !req || req_len == 0 || req_len > PROC_MSG_BYTES) {
+        return SAYLTER_EINVAL;
+    }
+    if (g_rpc_active[cpu]) return SAYLTER_EINVAL;
+
+    int pid = process_service_pid(name);
+    if (pid < 0) return SAYLTER_ENOENT;
+
+    if (req_len >= (uint32_t)sizeof(struct SvcMsg)) {
+        seq = ((const struct SvcMsg *)req)->seq;
+    }
+
+    g_rpc_active[cpu] = 1;
+    rpc_lock_acquire();
+    kport_reset();
+
+    int rc = proc_port_send(0, (uint32_t)pid, (const uint8_t *)req, req_len);
+
+    /* 服务刚启动、还没执行到 SYS_PORT_OPEN 时邮箱是关闭的。这不是
+     * 错误，而是启动竞态：先借给它一个切片完成初始化，再重发。
+     * 重试上限很小，避免服务反复崩溃时把 RPC 拖成死循环。 */
+    for (int i = 0; i < 4 && rc == SAYLTER_ENOENT; i++) {
+        process_service_run_slice(name, PROC_SVC_RUN_TICKS);
+        if (process_service_pid(name) != pid) break;
+        rc = proc_port_send(0, (uint32_t)pid, (const uint8_t *)req, req_len);
+    }
+
+    if (rc != 0) {
+        rpc_lock_release();
+        g_rpc_active[cpu] = 0;
+        return rc;
+    }
+
+    uint64_t deadline = g_uptime_ms + (uint64_t)(timeout_ms ? timeout_ms : 2000u);
+
+    for (;;) {
+        uint32_t len = 0;
+        uint32_t from = 0;
+
+        while (kport_pop(buf, (uint32_t)sizeof(buf), &len, &from)) {
+            const struct SvcMsg *rp = (const struct SvcMsg *)buf;
+
+            /* 只接受目标服务发来的、seq 匹配的、版本可读的回复。
+             * 其它消息（审计、测试进程发给内核的杂项）直接丢弃。 */
+            if (from != (uint32_t)pid) continue;
+            if (len < (uint32_t)sizeof(struct SvcMsg)) continue;
+            if (rp->magic != SVC_MAGIC || rp->seq != seq) continue;
+            if (rp->version > SVC_VERSION) continue;
+
+            uint32_t n = rep_len;
+            if (n > len) n = len;
+            if (rep && n) {
+                uint8_t *d = (uint8_t *)rep;
+                for (uint32_t i = 0; i < n; i++) d[i] = buf[i];
+            }
+            rpc_lock_release();
+            g_rpc_active[cpu] = 0;
+            return (int)n;
+        }
+
+        /* 服务进程已经消失（崩溃后被回收、被管理员停止）：不必等到
+         * 超时，立刻把错误交给调用方，让它走回退路径。 */
+        if (process_service_pid(name) != pid) {
+            rpc_lock_release();
+            g_rpc_active[cpu] = 0;
+            return SAYLTER_ETIMEDOUT;
+        }
+        if (g_uptime_ms >= deadline) {
+            rpc_lock_release();
+            g_rpc_active[cpu] = 0;
+            return SAYLTER_ETIMEDOUT;
+        }
+
+        process_service_run_slice(name, PROC_SVC_RUN_TICKS);
+    }
 }
 
 int process_service_count(struct ProcServiceInfo *out, int cap) {

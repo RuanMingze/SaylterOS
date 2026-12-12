@@ -39,6 +39,24 @@ global isr_ap_wake
 %define P_USER_RFLAGS 40
 %define P_USER_CS     48
 %define P_USER_SS     56
+; struct UserContext ctx 的偏移（process.c 用 offsetof 静态断言）。
+; 字段顺序：rax,rbx,rcx,rdx,rsi,rdi,rbp,r8..r15,rip,cs,rflags,rsp,ss
+%define P_CTX         128
+%define CTX_RAX       (P_CTX + 0*8)
+%define CTX_RBX       (P_CTX + 1*8)
+%define CTX_RCX       (P_CTX + 2*8)
+%define CTX_RDX       (P_CTX + 3*8)
+%define CTX_RSI       (P_CTX + 4*8)
+%define CTX_RDI       (P_CTX + 5*8)
+%define CTX_RBP       (P_CTX + 6*8)
+%define CTX_R8        (P_CTX + 7*8)
+%define CTX_R9        (P_CTX + 8*8)
+%define CTX_R10       (P_CTX + 9*8)
+%define CTX_R11       (P_CTX + 10*8)
+%define CTX_R12       (P_CTX + 11*8)
+%define CTX_R13       (P_CTX + 12*8)
+%define CTX_R14       (P_CTX + 13*8)
+%define CTX_R15       (P_CTX + 14*8)
 
 ; ============================================================
 ; int process_enter(struct Process *p)
@@ -72,23 +90,28 @@ process_enter:
     push qword [rcx + P_USER_CS]
     push qword [rcx + P_USER_RIP]
 
-    ; 用户程序从干净的寄存器状态开始（iretq 不恢复通用寄存器，
-    ; 不清零会把内核当前的 GPR 值泄漏给用户态）。
-    xor eax, eax
-    xor ebx, ebx
-    xor ecx, ecx
-    xor edx, edx
-    xor esi, esi
-    xor edi, edi
-    xor ebp, ebp
-    xor r8d, r8d
-    xor r9d, r9d
-    xor r10d, r10d
-    xor r11d, r11d
-    xor r12d, r12d
-    xor r13d, r13d
-    xor r14d, r14d
-    xor r15d, r15d
+    ; 用户程序从"上次让出时的完整寄存器上下文"继续：
+    ; iretq 不恢复通用寄存器，而服务进程会在任意指令中间被时间片
+    ; 抢占（例如字符串循环把指针放在 r8），重新进入时必须把
+    ; callee-saved 与 caller-saved 一起恢复；只恢复 rbp/rbx 会让
+    ; 循环里的指针变成 0，下一次解引用直接缺页。
+    ; 首次进入时 ctx 全 0，等价于旧版"清零寄存器"的语义。
+    mov r11, rcx
+    mov rax, [r11 + CTX_RAX]
+    mov rbx, [r11 + CTX_RBX]
+    mov rdx, [r11 + CTX_RDX]
+    mov rsi, [r11 + CTX_RSI]
+    mov rdi, [r11 + CTX_RDI]
+    mov rbp, [r11 + CTX_RBP]
+    mov r8,  [r11 + CTX_R8]
+    mov r9,  [r11 + CTX_R9]
+    mov r10, [r11 + CTX_R10]
+    mov r12, [r11 + CTX_R12]
+    mov r13, [r11 + CTX_R13]
+    mov r14, [r11 + CTX_R14]
+    mov r15, [r11 + CTX_R15]
+    mov rcx, [r11 + CTX_RCX]
+    mov r11, [r11 + CTX_R11]
     iretq
 
 ; ============================================================

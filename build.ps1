@@ -323,6 +323,116 @@ foreach ($blobName in $userBlobNames) {
     Write-Host ("  embedded {0}.bin ({1} bytes)" -f $blobName, (Get-Item $bin).Length)
 }
 
+# ---- ring3 文件系统服务（fsd，Track 01） ----
+# fsd 是第一个纯 C 的 ring3 系统服务：不链接任何内核符号，只通过
+# int 0x80 访问块设备与进程邮箱。代码模型必须是 large：镜像链接
+# 在 USER_BASE（0x400000000000），small 模型的 32 位重定位装不下
+# 这个地址。链接脚本把 .bss 夹在两个 PROGBITS 段之间，objcopy 输出
+# 扁平镜像时才会用 0 把静态数组补齐。
+$fsdBin = "$bld\fsd.bin"
+$fsdObj = "$bld\fsd_blob.o"
+$fsdCf = @('-m64','-mabi=ms','-ffreestanding','-nostdlib','-nostartfiles',
+           '-fno-builtin','-O2','-fno-tree-loop-distribute-patterns',
+           '-Isrc\include','-Isrc\include\freestanding',
+           '-fno-exceptions','-fno-asynchronous-unwind-tables','-fno-unwind-tables',
+           '-fno-stack-protector','-mno-red-zone','-mno-sse','-mno-sse2',
+           '-mno-mmx','-mno-3dnow','-mcmodel=large','-fno-pic','-fno-pie',
+           '-fcf-protection=none','-Wall','-Wextra')
+$fsdLf = @('-m64','-mabi=ms','-nostdlib','-nostartfiles','-static','-no-pie',
+           '-Wl,--build-id=none','-Wl,-z,max-page-size=0x1000',
+           '-T','src\services\fsd.ld','-o',"$bld\fsd.elf","$bld\fsd.o")
+& $x64gcc @fsdCf -c -o "$bld\fsd.o" 'src\services\fsd.c' 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Host '  FSD COMPILE FAILED' -ForegroundColor Red
+    exit 1
+}
+& $x64gcc @fsdLf 2>&1
+if ($LASTEXITCODE -ne 0 -or !(Test-Path "$bld\fsd.elf")) {
+    Write-Host '  FSD LINK FAILED' -ForegroundColor Red
+    exit 1
+}
+& $x64objcopy -O binary "$bld\fsd.elf" $fsdBin 2>&1
+if (!(Test-Path $fsdBin)) {
+    Write-Host '  FSD OBJCOPY FAILED' -ForegroundColor Red
+    exit 1
+}
+& $x64objcopy -I binary -O elf64-x86-64 -B i386:x86-64 `
+    --rename-section '.data=.rodata,alloc,load,readonly,data,contents' `
+    --redefine-sym '_binary_build_fsd_bin_start=fsd_blob' `
+    --redefine-sym '_binary_build_fsd_bin_end=fsd_blob_end' `
+    $fsdBin $fsdObj 2>&1 | Out-Null
+if (!(Test-Path $fsdObj)) {
+    Write-Host '  FSD BLOB EMBED FAILED' -ForegroundColor Red
+    exit 1
+}
+Write-Host ("  embedded fsd.bin ({0} bytes)" -f (Get-Item $fsdBin).Length)
+
+# ---- ring3 网络服务（netd，Track 01） ----
+# 与 fsd 共用编译参数与链接模型：镜像链接到 USER_BASE，代码模型
+# large，只通过 int 0x80 访问网卡帧队列与进程邮箱。
+$netdBin = "$bld\netd.bin"
+$netdObj = "$bld\netd_blob.o"
+$netdLf = @('-m64','-mabi=ms','-nostdlib','-nostartfiles','-static','-no-pie',
+            '-Wl,--build-id=none','-Wl,-z,max-page-size=0x1000',
+            '-T','src\services\fsd.ld','-o',"$bld\netd.elf","$bld\netd.o")
+& $x64gcc @fsdCf -c -o "$bld\netd.o" 'src\services\netd.c' 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Host '  NETD COMPILE FAILED' -ForegroundColor Red
+    exit 1
+}
+& $x64gcc @netdLf 2>&1
+if ($LASTEXITCODE -ne 0 -or !(Test-Path "$bld\netd.elf")) {
+    Write-Host '  NETD LINK FAILED' -ForegroundColor Red
+    exit 1
+}
+& $x64objcopy -O binary "$bld\netd.elf" $netdBin 2>&1
+if (!(Test-Path $netdBin)) {
+    Write-Host '  NETD OBJCOPY FAILED' -ForegroundColor Red
+    exit 1
+}
+& $x64objcopy -I binary -O elf64-x86-64 -B i386:x86-64 `
+    --rename-section '.data=.rodata,alloc,load,readonly,data,contents' `
+    --redefine-sym '_binary_build_netd_bin_start=netd_blob' `
+    --redefine-sym '_binary_build_netd_bin_end=netd_blob_end' `
+    $netdBin $netdObj 2>&1 | Out-Null
+if (!(Test-Path $netdObj)) {
+    Write-Host '  NETD BLOB EMBED FAILED' -ForegroundColor Red
+    exit 1
+}
+Write-Host ("  embedded netd.bin ({0} bytes)" -f (Get-Item $netdBin).Length)
+
+# ---- ring3 合成服务（cmpd，Track 01） ----
+$cmpdBin = "$bld\cmpd.bin"
+$cmpdObj = "$bld\cmpd_blob.o"
+$cmpdLf = @('-m64','-mabi=ms','-nostdlib','-nostartfiles','-static','-no-pie',
+            '-Wl,--build-id=none','-Wl,-z,max-page-size=0x1000',
+            '-T','src\services\fsd.ld','-o',"$bld\cmpd.elf","$bld\cmpd.o")
+& $x64gcc @fsdCf -c -o "$bld\cmpd.o" 'src\services\cmpd.c' 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Host '  CMPD COMPILE FAILED' -ForegroundColor Red
+    exit 1
+}
+& $x64gcc @cmpdLf 2>&1
+if ($LASTEXITCODE -ne 0 -or !(Test-Path "$bld\cmpd.elf")) {
+    Write-Host '  CMPD LINK FAILED' -ForegroundColor Red
+    exit 1
+}
+& $x64objcopy -O binary "$bld\cmpd.elf" $cmpdBin 2>&1
+if (!(Test-Path $cmpdBin)) {
+    Write-Host '  CMPD OBJCOPY FAILED' -ForegroundColor Red
+    exit 1
+}
+& $x64objcopy -I binary -O elf64-x86-64 -B i386:x86-64 `
+    --rename-section '.data=.rodata,alloc,load,readonly,data,contents' `
+    --redefine-sym '_binary_build_cmpd_bin_start=cmpd_blob' `
+    --redefine-sym '_binary_build_cmpd_bin_end=cmpd_blob_end' `
+    $cmpdBin $cmpdObj 2>&1 | Out-Null
+if (!(Test-Path $cmpdObj)) {
+    Write-Host '  CMPD BLOB EMBED FAILED' -ForegroundColor Red
+    exit 1
+}
+Write-Host ("  embedded cmpd.bin ({0} bytes)" -f (Get-Item $cmpdBin).Length)
+
 # ---- Windows PE64 运行时 shim + 示例 exe（EXE 兼容 Phase 1） ----
 # peruntime.dll 是用户态 libc/kernel32 的替身，固定加载到 0x400001000000；
 # 内核通过导出表把 exe 的导入符号绑定到它。示例 exe 用同一套 ucrt64
@@ -483,7 +593,7 @@ foreach ($f in @('kernel','shell')) {
 Build-CFile "$bld\vbe.o" "src\kernel\vbe.c" $cfVbeFastSseArgs 'vbe'
 # gui.c 是整套图形会话（启动页/登录/桌面/文件管理器/编辑器），
 # 绘制循环在 -O2 下才不至于让打字与窗口拖动明显掉帧。
-foreach ($f in @('gui_core','gui_dwm','gui_taskbar','gui_dialog','gui','gui_install')) {
+foreach ($f in @('gui_core','gui_dwm','gui_taskbar','gui_dialog','gui','gui_install','srv_present')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfVbeFastArgs $f
 }
 
@@ -548,7 +658,7 @@ if ($acpicaFailed) {
 }
 Write-Host ("  ACPICA objects: {0}" -f $acpicaObjs.Count)
 
-foreach ($o in @('entry64','tty','keyboard','mouse','vbe','shell','font16x32','kernel','reboot','editor','ui','html','image','audio','crypto','x509','tls','slys','acpi','sha256','auth','slyzvm','slyzvm3','slyzui','mem','task','bsod','net','netcmds','system_cfg','lang','apic','smp','vm','cpu','process','usermode','gui','gui_slyz','unicode','ime','ime_pinyin','ime_words','font_cjk','faultlab','slyzfs2_bridge','gpu','usb_msc','ehci_msc','ahci','nvme','blk','slyertype','debug','install_marker','install_core','install_text','install_region','gui_install')) {
+foreach ($o in @('entry64','tty','keyboard','mouse','vbe','shell','font16x32','kernel','reboot','editor','ui','html','image','audio','crypto','x509','tls','slys','acpi','sha256','auth','slyzvm','slyzvm3','slyzui','mem','task','bsod','net','netcmds','system_cfg','lang','apic','smp','vm','cpu','process','usermode','gui','gui_slyz','unicode','ime','ime_pinyin','ime_words','font_cjk','faultlab','slyzfs2_bridge','gpu','usb_msc','ehci_msc','ahci','nvme','blk','slyertype','debug','install_marker','install_core','install_text','install_region','gui_install','srv_present')) {
     if (!(Test-Path "$bld\$o.o")) {
         Write-Host "  COMPILE FAILED: build\$o.o was not produced" -ForegroundColor Red
         exit 1
@@ -564,7 +674,7 @@ $elfLinkArgs = @('-m64', '-mabi=ms', '-nostdlib', '-nostartfiles', '-static', '-
     "$bld\entry64.o" "$bld\tty.o" "$bld\keyboard.o" "$bld\mouse.o" `
     "$bld\vbe.o" "$bld\shell.o" "$bld\font16x32.o" "$bld\kernel.o" "$bld\reboot.o" "$bld\editor.o" "$bld\ui.o" "$bld\html.o" "$bld\image.o" "$bld\inflate.o" "$bld\png_dec.o" "$bld\jpeg_dec.o" "$bld\svg_dec.o" "$bld\audio.o" "$bld\crypto.o" "$bld\x509.o" "$bld\tls.o" "$bld\slys.o" "$bld\slyz3_tty.o" "$bld\gui_core.o" "$bld\gui_dwm.o" "$bld\gui_taskbar.o" "$bld\gui_dialog.o" "$bld\gui.o" "$bld\gui_slyz.o" "$bld\acpi.o" `
     "$bld\apic.o" "$bld\smp.o" "$bld\ap_tramp.o" `
-    "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\task.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\fdtest_blob.o" "$bld\pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" `
+    "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\task.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\fdtest_blob.o" "$bld\fsd_blob.o" "$bld\netd_blob.o" "$bld\cmpd_blob.o" "$bld\srv_present.o" "$bld\pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" `
     "$bld\unicode.o" "$bld\ime.o" "$bld\ime_pinyin.o" "$bld\ime_words.o" "$bld\font_cjk.o" "$bld\slyertype.o" "$bld\vfs.o" "$bld\debug.o" `    "$bld\net.o" "$bld\netcmds.o" "$bld\system_cfg.o" "$bld\lang.o" `
     "$bld\slyzfs2_bridge.o" `
     "$bld\js_value.o" "$bld\js_lex.o" "$bld\js_parse.o" "$bld\js_exec.o" "$bld\js_builtin.o" "$bld\js_builtin2.o" "$bld\js_regex.o" "$bld\js_dom.o" `

@@ -30,6 +30,9 @@
 #include "slysfs.h"
 #include "mem.h"
 #include "debug.h"
+#include "process.h"
+#include "smp.h"
+#include "svc_proto.h"
 
 extern int printk(const char *fmt, ...);
 
@@ -155,7 +158,325 @@ static const struct VfsBackend g_slyzfs_backend = {
 
 static const struct VfsBackend *g_backend;
 static int g_ready;
-static char g_status[48];
+static char g_status[64];
+
+/* ============================================================
+ * ring3 服务后端（Track 01：文件系统服务化）
+ * ------------------------------------------------------------
+ * 这一层把 VFS 的每个后端操作翻译成一条 SvcMsg 请求，交给 ring3
+ * 的 fsd 处理。设计要点：
+ *
+ *   - 请求/回复缓冲按 CPU 分开，避免 SMP 上两颗 CPU 同时发起文件
+ *     操作时互相踩写同一份 512 字节消息；
+ *   - 句柄就是服务返回的小整数，直接编码进 void*；服务重启后句柄
+ *     失效，VFS 层用保存的路径重新打开（见 vfs_file_reopen）；
+ *   - 所有调用都有超时，服务崩溃时不把内核卡死；
+ *   - 一旦切换成功就不再回退到内核桥接：两个后端各有 FAT 缓存，
+ *     混用会导致簇分配基于过期元数据，直接损坏卷。
+ * ============================================================ */
+
+static int g_svc_on;
+static char g_svc_name[PROC_SVC_NAME_MAX] = "fsd";
+static uint32_t g_svc_seq;
+static uint32_t g_svc_calls;
+static uint32_t g_svc_failures;
+static uint32_t g_svc_timeouts;
+
+/* 基础工具在文件后半段定义，服务后端先用前置声明引用它们。 */
+static void vfs_memcpy(void *dst, const void *src, uint32_t n);
+static void vfs_memzero(void *dst, uint32_t n);
+static void vfs_strcpy(char *dst, const char *src, uint32_t cap);
+
+#define VFS_SVC_TIMEOUT_MS 2000u
+
+static struct SvcMsg g_rpc_req[SMP_MAX_CPUS];
+static struct SvcMsg g_rpc_rep[SMP_MAX_CPUS];
+
+static int vfs_cpu_index(void) {
+    int c = smp_current_cpu();
+    if (c < 0 || c >= SMP_MAX_CPUS) c = 0;
+    return c;
+}
+
+/* 发一条请求。返回 0 = 服务处理成功；负值 = 传输失败或服务返回错误。 */
+static int vfs_svc_rpc(struct SvcMsg *req, struct SvcMsg *rep) {
+    req->magic = SVC_MAGIC;
+    req->version = SVC_VERSION;
+    req->seq = ++g_svc_seq;
+
+    for (uint32_t i = 0; i < sizeof(*rep); i++) ((uint8_t *)rep)[i] = 0;
+
+    g_svc_calls++;
+    int n = process_service_rpc(g_svc_name, req, (uint32_t)sizeof(*req),
+                                rep, (uint32_t)sizeof(*rep),
+                                VFS_SVC_TIMEOUT_MS);
+    if (n < 0) {
+        g_svc_failures++;
+        if (n == SAYLTER_ETIMEDOUT) g_svc_timeouts++;
+        return n;
+    }
+    if (rep->magic != SVC_MAGIC || rep->seq != req->seq ||
+        rep->version > SVC_VERSION) {
+        g_svc_failures++;
+        return SAYLTER_EIO;
+    }
+    return rep->status;
+}
+
+static int svc_stat(const char *path, struct VfsStat *out) {
+    int cpu = vfs_cpu_index();
+    struct SvcMsg *req = &g_rpc_req[cpu];
+    struct SvcMsg *rep = &g_rpc_rep[cpu];
+    struct VfsSvcStat st;
+
+    if (!out) return 0;
+    vfs_memzero(req, (uint32_t)sizeof(*req));
+    req->op = SVC_OP_STAT;
+    vfs_strcpy(req->u.p.path, path, SVC_PATH_MAX);
+
+    if (vfs_svc_rpc(req, rep) != 0) return 0;
+
+    vfs_memcpy(&st, rep->u.data, (uint32_t)sizeof(st));
+    out->size = st.size;
+    out->mode = st.mode;
+    out->type = st.type ? st.type : VFS_TYPE_FILE;
+    out->mtime = st.mtime;
+    for (uint32_t i = 0; i + 1u < sizeof(out->name) && st.name[i]; i++) {
+        out->name[i] = st.name[i];
+    }
+    out->name[sizeof(out->name) - 1] = '\0';
+    return 1;
+}
+
+static int svc_list(const char *path, struct VfsDirEntry *out, int max) {
+    int cpu = vfs_cpu_index();
+    struct SvcMsg *req = &g_rpc_req[cpu];
+    struct SvcMsg *rep = &g_rpc_rep[cpu];
+    int total = 0;
+
+    if (!out || max <= 0) return -1;
+
+    while (total < max) {
+        vfs_memzero(req, (uint32_t)sizeof(*req));
+        req->op = SVC_OP_LIST;
+        req->arg = (uint32_t)total;
+        req->aux = SVC_DIRENT_MAX;
+        vfs_strcpy(req->u.p.path, path, SVC_PATH_MAX);
+
+        int r = vfs_svc_rpc(req, rep);
+        if (r < 0) return total > 0 ? total : -1;
+
+        uint32_t n = rep->aux;
+        if (n > SVC_DIRENT_MAX) n = SVC_DIRENT_MAX;
+        if (n == 0) break;
+
+        for (uint32_t i = 0; i < n && total < max; i++) {
+            struct VfsSvcDirEntry de;
+            vfs_memcpy(&de, rep->u.data + i * SVC_DIRENT_BYTES, SVC_DIRENT_BYTES);
+
+            vfs_memzero(&out[total], (uint32_t)sizeof(out[total]));
+            out[total].type = de.type;
+            out[total].size = de.size;
+            out[total].mtime = de.mtime;
+            out[total].mode = de.mode;
+            out[total].uid = de.uid;
+            out[total].gid = de.gid;
+            for (uint32_t k = 0; k + 1u < sizeof(out[total].name) && de.name[k]; k++) {
+                out[total].name[k] = de.name[k];
+            }
+            total++;
+        }
+
+        if (n < SVC_DIRENT_MAX) break;
+    }
+    return total;
+}
+
+static int svc_simple(const char *path, uint32_t op) {
+    int cpu = vfs_cpu_index();
+    struct SvcMsg *req = &g_rpc_req[cpu];
+    struct SvcMsg *rep = &g_rpc_rep[cpu];
+
+    vfs_memzero(req, (uint32_t)sizeof(*req));
+    req->op = op;
+    vfs_strcpy(req->u.p.path, path, SVC_PATH_MAX);
+
+    return vfs_svc_rpc(req, rep) == 0 ? 1 : 0;
+}
+
+static int svc_mkdir(const char *path) {
+    return svc_simple(path, SVC_OP_MKDIR);
+}
+
+static int svc_rmdir(const char *path) {
+    return svc_simple(path, SVC_OP_RMDIR);
+}
+
+static int svc_remove(const char *path) {
+    return svc_simple(path, SVC_OP_REMOVE);
+}
+
+static int svc_create(const char *path) {
+    return svc_simple(path, SVC_OP_CREATE);
+}
+
+static int svc_rename(const char *old_path, const char *new_path) {
+    int cpu = vfs_cpu_index();
+    struct SvcMsg *req = &g_rpc_req[cpu];
+    struct SvcMsg *rep = &g_rpc_rep[cpu];
+
+    vfs_memzero(req, (uint32_t)sizeof(*req));
+    req->op = SVC_OP_RENAME;
+    vfs_strcpy(req->u.p.path, old_path, SVC_PATH_MAX);
+    vfs_strcpy(req->u.p.extra, new_path, SVC_PATH_MAX);
+
+    return vfs_svc_rpc(req, rep) == 0 ? 1 : 0;
+}
+
+static void *svc_open(const char *path, const char *mode) {
+    int cpu = vfs_cpu_index();
+    struct SvcMsg *req = &g_rpc_req[cpu];
+    struct SvcMsg *rep = &g_rpc_rep[cpu];
+    uint32_t m = 0;
+
+    if (!path || !mode) return 0;
+    if (mode[0] == 'w') m = 1;
+    else if (mode[0] == 'a') m = 2;
+
+    vfs_memzero(req, (uint32_t)sizeof(*req));
+    req->op = SVC_OP_OPEN;
+    req->arg = m;
+    vfs_strcpy(req->u.p.path, path, SVC_PATH_MAX);
+
+    if (vfs_svc_rpc(req, rep) != 0) return 0;
+    if (rep->handle == 0) return 0;
+    return (void *)(uintptr_t)rep->handle;
+}
+
+static int svc_read(void *fh, void *buf, int len) {
+    uint32_t h = (uint32_t)(uintptr_t)fh;
+    int cpu = vfs_cpu_index();
+    struct SvcMsg *req = &g_rpc_req[cpu];
+    struct SvcMsg *rep = &g_rpc_rep[cpu];
+    uint8_t *dst = (uint8_t *)buf;
+    int done = 0;
+
+    if (!fh || !buf || len <= 0) return -1;
+
+    while (done < len) {
+        uint32_t want = (uint32_t)(len - done);
+        if (want > SVC_DATA_BYTES) want = SVC_DATA_BYTES;
+
+        vfs_memzero(req, (uint32_t)sizeof(*req));
+        req->op = SVC_OP_READ;
+        req->handle = h;
+        req->arg = want;
+
+        int r = vfs_svc_rpc(req, rep);
+        if (r < 0) return done > 0 ? done : -1;
+
+        uint32_t n = rep->aux;
+        if (n > want) n = want;
+        if (n == 0) break;
+
+        vfs_memcpy(dst + done, rep->u.data, n);
+        done += (int)n;
+        if (n < want) break;
+    }
+    return done;
+}
+
+static int svc_write(void *fh, const void *buf, int len) {
+    uint32_t h = (uint32_t)(uintptr_t)fh;
+    int cpu = vfs_cpu_index();
+    struct SvcMsg *req = &g_rpc_req[cpu];
+    struct SvcMsg *rep = &g_rpc_rep[cpu];
+    const uint8_t *src = (const uint8_t *)buf;
+    int done = 0;
+
+    if (!fh || !buf || len <= 0) return -1;
+
+    while (done < len) {
+        uint32_t want = (uint32_t)(len - done);
+        if (want > SVC_DATA_BYTES) want = SVC_DATA_BYTES;
+
+        vfs_memzero(req, (uint32_t)sizeof(*req));
+        req->op = SVC_OP_WRITE;
+        req->handle = h;
+        req->arg = want;
+        vfs_memcpy(req->u.data, src + done, want);
+
+        int r = vfs_svc_rpc(req, rep);
+        if (r < 0) return done > 0 ? done : -1;
+
+        uint32_t n = rep->aux;
+        if (n > want) n = want;
+        if (n == 0) break;
+
+        done += (int)n;
+        if (n < want) break;
+    }
+    return done;
+}
+
+static int svc_seek(void *fh, uint32_t offset) {
+    uint32_t h = (uint32_t)(uintptr_t)fh;
+    int cpu = vfs_cpu_index();
+    struct SvcMsg *req = &g_rpc_req[cpu];
+    struct SvcMsg *rep = &g_rpc_rep[cpu];
+
+    if (!fh) return 0;
+
+    vfs_memzero(req, (uint32_t)sizeof(*req));
+    req->op = SVC_OP_SEEK;
+    req->handle = h;
+    req->arg = offset;
+
+    if (vfs_svc_rpc(req, rep) != 0) return 0;
+    return (int)rep->aux;
+}
+
+static void svc_close(void *fh) {
+    uint32_t h = (uint32_t)(uintptr_t)fh;
+    int cpu = vfs_cpu_index();
+    struct SvcMsg *req = &g_rpc_req[cpu];
+    struct SvcMsg *rep = &g_rpc_rep[cpu];
+
+    if (!fh) return;
+
+    vfs_memzero(req, (uint32_t)sizeof(*req));
+    req->op = SVC_OP_CLOSE;
+    req->handle = h;
+    (void)vfs_svc_rpc(req, rep);
+}
+
+static int svc_flush(void) {
+    int cpu = vfs_cpu_index();
+    struct SvcMsg *req = &g_rpc_req[cpu];
+    struct SvcMsg *rep = &g_rpc_rep[cpu];
+
+    vfs_memzero(req, (uint32_t)sizeof(*req));
+    req->op = SVC_OP_SYNC;
+
+    return vfs_svc_rpc(req, rep) == 0 ? 1 : 0;
+}
+
+static const struct VfsBackend g_svc_backend = {
+    "fsd",
+    svc_stat,
+    svc_list,
+    svc_mkdir,
+    svc_rmdir,
+    svc_remove,
+    svc_rename,
+    svc_create,
+    svc_open,
+    svc_read,
+    svc_write,
+    svc_seek,
+    svc_close,
+    svc_flush
+};
 
 /* ============================================================
  * 基础工具（内核禁用 libc，全部手写）
@@ -315,6 +636,31 @@ static struct VfsFile *vfs_file_alloc(void) {
     return 0;
 }
 
+/* 服务后端专用：服务崩溃重启后所有句柄失效（新进程的句柄表是空的）。
+ * 用 VFS 保存的规范化路径重新打开，并把位置恢复到原处。
+ *
+ * "w" 模式打开会截断文件，所以恢复时一律用 "a"（追加不截断）：
+ * 真正的位置由随后的 seek 决定。 */
+static int vfs_file_reopen(struct VfsFile *f) {
+    const char *mode;
+    void *nh;
+
+    if (!f || !f->used || !f->path[0]) return 0;
+    if (!g_svc_on) return 0;
+
+    mode = (f->flags & VFS_F_WRITE) ? "a" : "r";
+    nh = g_backend->open(f->path, mode);
+    if (!nh) return 0;
+
+    if (f->pos && !g_backend->seek(nh, f->pos)) {
+        g_backend->close(nh);
+        return 0;
+    }
+    if (f->fh) g_backend->close(f->fh);
+    f->fh = nh;
+    return 1;
+}
+
 /* ============================================================
  * 页缓存
  * ============================================================ */
@@ -431,6 +777,85 @@ int vfs_init(void) {
 
 int vfs_ready(void) {
     return g_ready;
+}
+
+const char *vfs_backend_name(void) {
+    if (!g_ready) return "uninitialized";
+    return g_backend ? g_backend->name : "none";
+}
+
+int vfs_mount_service(const char *name) {
+    int cpu;
+    struct SvcMsg *req;
+    struct SvcMsg *rep;
+    int n;
+
+    if (!g_ready || !name || !name[0]) return 0;
+    if (g_svc_on) return 1;
+
+    /* 先把服务名写进全局，握手请求本身也要用它寻址。 */
+    vfs_strcpy(g_svc_name, name, (uint32_t)sizeof(g_svc_name));
+
+    cpu = vfs_cpu_index();
+    req = &g_rpc_req[cpu];
+    rep = &g_rpc_rep[cpu];
+
+    vfs_memzero(req, (uint32_t)sizeof(*req));
+    vfs_memzero(rep, (uint32_t)sizeof(*rep));
+    req->magic = SVC_MAGIC;
+    req->version = SVC_VERSION;
+    req->seq = ++g_svc_seq;
+    req->op = SVC_OP_PING;
+
+    g_svc_calls++;
+    n = process_service_rpc(g_svc_name, req, (uint32_t)sizeof(*req),
+                            rep, (uint32_t)sizeof(*rep), 3000);
+
+    /* 握手校验四件事：传输成功、魔数正确、seq 回填一致、服务真的
+     * 挂载了卷。只检查前两项会让一个 mount 失败的 fsd 顶替内核
+     * 后端，之后所有文件操作都返回 EIO，系统看起来像"文件全丢了"。 */
+    if (n < 0 || rep->magic != SVC_MAGIC || rep->seq != req->seq ||
+        rep->status < 0 || rep->aux2 != 1) {
+        g_svc_failures++;
+        printk("[VFS] fsd ping n=%d magic=0x%x status=%d aux=%u mounted=%u\n",
+               n, (unsigned int)rep->magic, (int)rep->status,
+               (unsigned int)rep->aux, (unsigned int)rep->aux2);
+        vfs_strcpy(g_status, "kernel backend (svc handshake failed)",
+                   (uint32_t)sizeof(g_status));
+        return 0;
+    }
+
+    /* 第二次确认：真实走一次根目录 STAT。SlyzFS 模块的路径参数按
+     * 32 位指针 ABI 处理，把高地址用户指针传进去会被截断成空路径，
+     * 表现为"卷挂载成功但所有路径都找不到"。这条探测能把这种
+     * 半可用状态挡在切换之前，避免把系统切到一个读不到文件的
+     * 服务后端上。 */
+    vfs_memzero(req, (uint32_t)sizeof(*req));
+    vfs_memzero(rep, (uint32_t)sizeof(*rep));
+    req->magic = SVC_MAGIC;
+    req->version = SVC_VERSION;
+    req->seq = ++g_svc_seq;
+    req->op = SVC_OP_STAT;
+    vfs_strcpy(req->u.p.path, "\\", SVC_PATH_MAX);
+
+    n = process_service_rpc(g_svc_name, req, (uint32_t)sizeof(*req),
+                            rep, (uint32_t)sizeof(*rep), 3000);
+    if (n < 0 || rep->magic != SVC_MAGIC || rep->seq != req->seq ||
+        rep->status < 0) {
+        g_svc_failures++;
+        printk("[VFS] fsd stat probe failed (n=%d status=%d)\n",
+               n, (int)rep->status);
+        vfs_strcpy(g_status, "kernel backend (svc path probe failed)",
+                   (uint32_t)sizeof(g_status));
+        return 0;
+    }
+
+    g_svc_on = 1;
+    g_backend = &g_svc_backend;
+    vfs_cache_invalidate_all();
+    vfs_strcpy(g_status, "ready (fsd service + 1MB cache)",
+               (uint32_t)sizeof(g_status));
+    return 1;
 }
 
 const char *vfs_status(void) {
@@ -612,10 +1037,20 @@ int vfs_read(void *fh, void *buf, int len) {
             g_blocks[idx].used = 1;
 
             /* 直接读进缓存槽，不经过内核栈缓冲。 */
-            if (g_backend->seek(f->fh, block_no * VFS_BLOCK)) {
+            if (!g_backend->seek(f->fh, block_no * VFS_BLOCK) &&
+                vfs_file_reopen(f)) {
+                (void)g_backend->seek(f->fh, block_no * VFS_BLOCK);
+            }
+            {
                 int got = g_backend->read(f->fh,
                                           g_cache + (uint32_t)idx * VFS_BLOCK,
                                           (int)chunk);
+                if (got < 0 && vfs_file_reopen(f) &&
+                    g_backend->seek(f->fh, block_no * VFS_BLOCK)) {
+                    got = g_backend->read(f->fh,
+                                          g_cache + (uint32_t)idx * VFS_BLOCK,
+                                          (int)chunk);
+                }
                 if (got > 0) g_blocks[idx].size = (uint32_t)got;
             }
             g_misses++;
@@ -634,8 +1069,14 @@ int vfs_read(void *fh, void *buf, int len) {
         /* 无缓存，或该块后端读取失败：退化为直读。 */
         {
             int got;
-            if (!g_backend->seek(f->fh, f->pos)) break;
+            if (!g_backend->seek(f->fh, f->pos) && vfs_file_reopen(f)) {
+                (void)g_backend->seek(f->fh, f->pos);
+            }
             got = g_backend->read(f->fh, dst + done, (int)want);
+            if (got < 0 && vfs_file_reopen(f) &&
+                g_backend->seek(f->fh, f->pos)) {
+                got = g_backend->read(f->fh, dst + done, (int)want);
+            }
             if (got <= 0) break;
             done += got;
             f->pos += (uint32_t)got;
@@ -653,8 +1094,12 @@ int vfs_write(void *fh, const void *buf, int len) {
     if (!g_ready || !f || !f->used || !buf || len <= 0) return -1;
     if (!(f->flags & VFS_F_WRITE)) return -1;
 
+    if (!g_backend->seek(f->fh, f->pos) && !vfs_file_reopen(f)) return -1;
     if (!g_backend->seek(f->fh, f->pos)) return -1;
     n = g_backend->write(f->fh, buf, len);
+    if (n < 0 && vfs_file_reopen(f) && g_backend->seek(f->fh, f->pos)) {
+        n = g_backend->write(f->fh, buf, len);
+    }
     if (n < 0) return -1;
 
     f->pos += (uint32_t)n;
