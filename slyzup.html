@@ -734,14 +734,14 @@
 </head>
 <body>
 
-<div id="read-progress" style="width: 0%;"></div>
+<div id="read-progress"></div>
 
 <div id="boot-overlay">
-  <div class="boot-text" id="boot-output"><div>[BOOT] SlyzUP Loader v1.0.0</div><div>[BOOT] Target: SaylterOS Home Edition (v0.3-RC-home)</div><div>[BOOT] Parsing upgrade manifest ... OK</div><div>[BOOT] TRACK 01  Ring3 consolidation ......... LOADED</div><div>[BOOT] TRACK 02  Real GPU submission ........ LOADED</div></div>
-  <div class="boot-bar"><div class="boot-fill" id="boot-fill" style="width: 62.5%;"></div></div>
+  <div class="boot-text" id="boot-output"></div>
+  <div class="boot-bar"><div class="boot-fill" id="boot-fill"></div></div>
 </div>
 
-<canvas id="grid-bg" width="598" height="739" style="width: 598px; height: 739px;"></canvas>
+<canvas id="grid-bg"></canvas>
 
 <div class="container">
 
@@ -779,11 +779,11 @@
     </div>
     <div class="terminal-body" id="tty-body">
       <div><span class="prompt">root@saylter</span>:<span class="cmd">~</span>$ cat SLYZUP.md</div>
-      <div class="output" id="tty-output"><div class="output" style="opacity: 1; transition: opacity 0.35s;"> </div><div class="success" style="opacity: 1; transition: opacity 0.35s;">█ PROGRAM : SlyzUP — SaylterOS Upgrade Program</div><div class="output" style="opacity: 1; transition: opacity 0.35s;">█ EDITION : Home → Mini → Pro ，接口一次定稿，只加能力不改契约</div><div class="output" style="opacity: 1; transition: opacity 0.35s;">█ TRACKS  : 01 Ring3 · 02 GPU · 03 PE · 04 $UP!</div><div class="output" style="opacity: 1; transition: opacity 0.35s;">█ RULE    : 每条主线独立验收、独立回退，不把另外三条拖下水</div><div class="output" style="opacity: 1; transition: opacity 0.35s;"> </div><div class="success" style="opacity: 1; transition: opacity 0.35s;">[OK] 底座：ring3 服务宿主 · GGTT + 命令环自测 · PE64 加载器 · 脏矩形合成</div><div class="warn" style="opacity: 1; transition: opacity 0.35s;">[..] 本轮：把「能演示」变成「默认路径」，每条主线都要有可测的验收标准</div><div class="output" style="opacity: 1; transition: opacity 0.35s;"> </div><div class="violet" style="opacity: 1; transition: opacity 0.35s;"><span class="prompt">root@saylter</span><span class="cmd">:~</span><span class="output">$ </span><span class="cursor"></span></div></div>
+      <div class="output" id="tty-output"></div>
     </div>
   </div>
 
-  <section class="reveal in">
+  <section class="reveal">
     <h2>计划概览</h2>
     <p>
       SlyzUP 不是一次版本号跳跃，而是一次结构性升级：四条主线各自独立推进、独立验收，
@@ -798,7 +798,7 @@
         <div class="track-desc">
           文件系统、网络、图形合成、服务宿主全部下沉到用户态进程，内核只保留调度、内存、中断与最小驱动。
         </div>
-        <div class="track-meter"><span data-fill="35" style="width: 35%;"></span></div>
+        <div class="track-meter"><span data-fill="35"></span></div>
         <div class="track-state"><span class="on">进行中</span><span>地基 35%</span></div>
       </div>
 
@@ -808,7 +808,7 @@
         <div class="track-desc">
           从 CPU 逐像素搬运转为命令提交：GGTT 映射、命令环、fence 同步，先 virtio-gpu 后 Intel 核显。
         </div>
-        <div class="track-meter"><span data-fill="28" style="width: 28%;"></span></div>
+        <div class="track-meter"><span data-fill="28"></span></div>
         <div class="track-state"><span class="on">进行中</span><span>地基 28%</span></div>
       </div>
 
@@ -818,7 +818,7 @@
         <div class="track-desc">
           Win64 PE 加载器补齐导入、重定位、TLS 与异常分发，把 kernel32/user32 常用子集接到本系统能力上。
         </div>
-        <div class="track-meter"><span data-fill="42" style="width: 42%;"></span></div>
+        <div class="track-meter"><span data-fill="42"></span></div>
         <div class="track-state"><span class="on">进行中</span><span>地基 42%</span></div>
       </div>
 
@@ -828,7 +828,7 @@
         <div class="track-desc">
           启动时间、帧率、输入延迟、内存占用四项指标全部量化，每一版都要有 before/after 数字。
         </div>
-        <div class="track-meter"><span data-fill="30" style="width: 30%;"></span></div>
+        <div class="track-meter"><span data-fill="30"></span></div>
         <div class="track-state"><span class="on">进行中</span><span>地基 30%</span></div>
       </div>
     </div>
