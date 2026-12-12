@@ -33,6 +33,16 @@ struct Process;
 /* 解析内嵌 shim 的导出表；只需成功一次。返回 1 = 就绪。 */
 int pe_runtime_init(void);
 
+/* 把 TEB、运行时 shim、目标镜像装进一个已创建的进程，返回入口 VA
+ * （0 = 失败）。不运行进程，供 GUI 托管这类"帧驱动"场景使用。 */
+uint64_t pe_prepare_process(struct Process *p, const char *name,
+                            const void *image, uint32_t len);
+
+/* 镜像的导入表里是否引用了某个 DLL（大小写不敏感）。
+ * 桌面用它判断程序是不是图形应用：导入 USER32.dll 的程序交给 GUI
+ * 托管，其余按控制台程序同步运行。 */
+int pe_imports_dll(const void *image, uint32_t len, const char *dll);
+
 /* 把 PE 镜像加载进进程地址空间，返回入口 VA（0 = 失败）。
  * load_base = 0 时使用 USER_BASE。 */
 uint64_t pe_load_image(struct Process *p, const void *image, uint32_t len,

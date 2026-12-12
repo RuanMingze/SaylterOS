@@ -84,7 +84,25 @@ enum {
      * 后缓冲的对应区域提交到显存。rdi = int32[4] 数组（x,y,w,h），
      * rsi = 矩形数（<= SAYLTER_FB_RECT_MAX），rdx = 旧光标 x 与 y
      * 打包（-1 = 无旧光标）。要求 SAYLTER_CAP_GPU。 */
-    SYS_FB_PRESENT = 32
+    SYS_FB_PRESENT = 32,
+
+    /* ---- PE 图形应用窗口（Track 03：user32 子集的地基） ----
+     * 一个 Windows PE 程序不直接碰帧缓冲：它向桌面申请一个窗口，
+     * 桌面负责标题栏、层级、拖动与裁剪，程序只画内容区。
+     *
+     *   SYS_GUI_WIN_OPEN   rdi = struct SaylterWinOpen *，返回 1 = 成功
+     *   SYS_GUI_DRAW       rdi = struct SaylterDraw *，返回 0 = 成功
+     *   SYS_GUI_EVENT      rdi = struct SaylterGuiEvent *，1 = 取到，0 = 空
+     *   SYS_GUI_STATE      rdi = struct SaylterWinState *，0 = 成功
+     *   SYS_GUI_WIN_CLOSE  关闭自己的窗口，应用随后应退出消息循环
+     *
+     * 只有被桌面托管的进程才能调用这几条（窗口归属由内核登记，
+     * 普通进程调用直接 EINVAL），所以不需要额外能力位。 */
+    SYS_GUI_WIN_OPEN  = 33,
+    SYS_GUI_DRAW      = 34,
+    SYS_GUI_EVENT     = 35,
+    SYS_GUI_STATE     = 36,
+    SYS_GUI_WIN_CLOSE = 37
 };
 
 #define SAYLTER_FB_RECT_MAX 64
@@ -223,6 +241,65 @@ static inline int saylter_sse_level(uint32_t f) {
 /* 每线程可用的 TLS 索引数。Windows 保证 TLS_MINIMUM_AVAILABLE = 64，
  * ucrt 自己只用其中 1~2 项，其余留给程序。 */
 #define SAYLTER_PE_TLS_SLOTS 64
+
+/* ============================================================
+ * PE 图形应用（SYS_GUI_*）
+ * ------------------------------------------------------------
+ * 布局必须与 peruntime.dll 里的 user32 实现逐字节一致：这里全部
+ * 用定长整数，不留编译器填充的余地（字符串区显式定长）。
+ * ============================================================ */
+
+#define SAYLTER_GUI_TITLE_MAX 64
+#define SAYLTER_GUI_TEXT_MAX  120
+
+/* SYS_GUI_WIN_OPEN 的入参：期望的内容区尺寸与窗口标题。 */
+struct SaylterWinOpen {
+    uint32_t width;
+    uint32_t height;
+    char     title[SAYLTER_GUI_TITLE_MAX];
+};
+
+/* SYS_GUI_STATE 的出参：内容区尺寸、是否被用户点了关闭、是否聚焦。 */
+struct SaylterWinState {
+    int32_t  width;
+    int32_t  height;
+    uint32_t closing;
+    uint32_t focused;
+};
+
+/* SYS_GUI_DRAW 的绘图指令。LINE 用 (x,y) 起点与 (w,h) 终点；
+ * 其余 op 用 (x,y,w,h) 描述矩形。color 为 0x00RRGGBB。 */
+#define SAYLTER_DRAW_FILL   1
+#define SAYLTER_DRAW_FRAME  2
+#define SAYLTER_DRAW_LINE   3
+#define SAYLTER_DRAW_TEXT   4
+
+struct SaylterDraw {
+    uint32_t op;
+    int32_t  x;
+    int32_t  y;
+    int32_t  w;
+    int32_t  h;
+    uint32_t color;
+    uint32_t text_len;
+    char     text[SAYLTER_GUI_TEXT_MAX];
+};
+
+/* SYS_GUI_EVENT 的事件类型。a/b/c 的含义按类型解释。 */
+#define SAYLTER_GUI_EV_PAINT   1   /* 内容区需要重画（每帧一次） */
+#define SAYLTER_GUI_EV_CLOSE   2   /* 用户点了标题栏关闭按钮 */
+#define SAYLTER_GUI_EV_BUTTON  3   /* a = 1 按下 / 0 抬起, b = x, c = y */
+#define SAYLTER_GUI_EV_MOUSE   4   /* a = x, b = y, c = 是否按住 */
+#define SAYLTER_GUI_EV_KEY     5   /* a = ASCII 字符（<0x20 为控制键） */
+#define SAYLTER_GUI_EV_WHEEL   6   /* a = 滚轮增量（正 = 向上） */
+#define SAYLTER_GUI_EV_RESIZE  7   /* a = 新内容区宽, b = 高 */
+
+struct SaylterGuiEvent {
+    uint32_t type;
+    int32_t  a;
+    int32_t  b;
+    int32_t  c;
+};
 
 /* SYS_FB_MAP 的返回结构。内核写入用户地址空间，用户程序只读。 */
 struct SaylterFbInfo {

@@ -1268,6 +1268,616 @@ LSTATUS RegGetValueW(HKEY h, const unsigned short *sub, const unsigned short *na
 
 LSTATUS RegCloseKeyW(HKEY h) { return RegCloseKey(h); }
 
+/* ============================================================
+ * user32 + GDI 子集（Track 03：PE 图形应用）
+ * ------------------------------------------------------------
+ * 模型：内核桌面托管一个 ring3 进程，进程通过 SYS_GUI_* 申请窗口、
+ * 画内容、收事件。这里实现 Win32 那一层的"翻译"：
+ *
+ *   CreateWindowEx  → SYS_GUI_WIN_OPEN（标题 + 内容区尺寸）
+ *   FillRect/TextOut/Rectangle/LineTo → SYS_GUI_DRAW（一条绘图指令）
+ *   GetMessage      → SYS_GUI_EVENT（队列空时 SYS_YIELD 让出时间片）
+ *   DispatchMessage → 调用应用注册的 WndProc
+ *
+ * 绘制不使用后备缓冲：每条 GDI 指令即时打到窗口内容区，由内核裁剪。
+ * 所以 WM_PAINT 必须重画整块内容，和真实 Win32 的"局部无效区域"
+ * 语义不完全一样——但应用代码不需要改。
+ * ============================================================ */
+
+/* ---- 消息常量（只列本层会生成的） ---- */
+#define WM_DESTROY      0x0002u
+#define WM_SIZE         0x0005u
+#define WM_PAINT        0x000Fu
+#define WM_CLOSE        0x0010u
+#define WM_QUIT         0x0012u
+#define WM_KEYDOWN      0x0100u
+#define WM_KEYUP        0x0101u
+#define WM_CHAR         0x0102u
+#define WM_MOUSEMOVE    0x0200u
+#define WM_LBUTTONDOWN  0x0201u
+#define WM_LBUTTONUP    0x0202u
+#define WM_MOUSEWHEEL   0x020Au
+
+/* ---- 虚拟键码 ---- */
+#define VK_BACK   0x08u
+#define VK_TAB    0x09u
+#define VK_RETURN 0x0Du
+#define VK_ESCAPE 0x1Bu
+#define VK_PRIOR  0x21u
+#define VK_NEXT   0x22u
+#define VK_END    0x23u
+#define VK_HOME   0x24u
+#define VK_LEFT   0x25u
+#define VK_UP     0x26u
+#define VK_RIGHT  0x27u
+#define VK_DOWN   0x28u
+#define VK_DELETE 0x2Eu
+
+#define PR_STOCK_BRUSH_BASE 8u
+
+struct PrBrush {
+    uint32_t color;
+    uint32_t used;
+};
+
+static struct PrBrush g_pr_brushes[16];
+static uint32_t g_pr_text_color = 0x00FFFFFFu;
+static uint32_t g_pr_bk_color = 0x00000000u;
+static int g_pr_pen_x;
+static int g_pr_pen_y;
+
+/* 应用注册的窗口过程：layout 与 WNDCLASSEXA 的 lpfnWndProc 一致。 */
+typedef long long (*PrWndProc)(void *hwnd, unsigned msg,
+                               unsigned long long wp, long long lp);
+static PrWndProc g_pr_wndproc;
+static int g_pr_quit;
+static int g_pr_window_open;
+
+/* 一次事件有时要拆成两条消息（KEYDOWN + CHAR）。第二条在这里排队，
+ * 下一次 GetMessage 直接取走，不会丢掉。 */
+static int g_pr_pending;
+static unsigned g_pr_pending_msg;
+static unsigned long long g_pr_pending_wp;
+
+static int pr_draw(uint32_t op, int x, int y, int w, int h, uint32_t color,
+                   const char *text, unsigned len) {
+    struct SaylterDraw d;
+    uint8_t *raw = (uint8_t *)&d;
+    for (unsigned i = 0; i < sizeof(d); i++) raw[i] = 0;
+
+    d.op = op;
+    d.x = x;
+    d.y = y;
+    d.w = w;
+    d.h = h;
+    d.color = color & 0x00FFFFFFu;
+    if (text) {
+        unsigned n = len < SAYLTER_GUI_TEXT_MAX - 1u ? len
+                                                     : SAYLTER_GUI_TEXT_MAX - 1u;
+        d.text_len = n;
+        for (unsigned i = 0; i < n; i++) d.text[i] = text[i];
+    }
+    long r = sly(SYS_GUI_DRAW, (long long)(uintptr_t)&d, 0, 0);
+    return r >= 0;
+}
+
+static uint32_t pr_brush_color(void *brush) {
+    uintptr_t v = (uintptr_t)brush;
+    if (v >= PR_STOCK_BRUSH_BASE && v < PR_STOCK_BRUSH_BASE + 8u) {
+        switch (v - PR_STOCK_BRUSH_BASE) {
+        case 0: return 0x00FFFFFFu;   /* WHITE_BRUSH */
+        case 1: return 0x00C0C0C0u;   /* LTGRAY_BRUSH */
+        case 2: return 0x00808080u;   /* GRAY_BRUSH */
+        case 3: return 0x00000000u;   /* BLACK_BRUSH */
+        default: return 0x00000000u;  /* HOLLOW / NULL：按黑处理 */
+        }
+    }
+    struct PrBrush *b = (struct PrBrush *)brush;
+    if (!b) return g_pr_bk_color;
+    if (b >= &g_pr_brushes[0] && b < &g_pr_brushes[16] && b->used) {
+        return b->color;
+    }
+    return g_pr_bk_color;
+}
+
+/* ---- 窗口类与窗口 ---- */
+
+static void *pr_register_class(const void *wcx) {
+    if (!wcx) return 0;
+    /* lpfnWndProc 在 x64 的 WNDCLASSEX 里固定偏移 8：
+     * cbSize(4) + style(4) + lpfnWndProc(8)。 */
+    g_pr_wndproc = *(PrWndProc *)((const uint8_t *)wcx + 8);
+    return (void *)1;     /* ATOM：非 0 即成功 */
+}
+
+void *RegisterClassExA(const void *wcx) { return pr_register_class(wcx); }
+void *RegisterClassExW(const void *wcx) { return pr_register_class(wcx); }
+void *RegisterClassA(const void *wcx) { return pr_register_class(wcx); }
+void *RegisterClassW(const void *wcx) { return pr_register_class(wcx); }
+
+static void *pr_create_window(const char *title, int w, int h) {
+    if (g_pr_window_open) return (void *)1;
+
+    struct SaylterWinOpen d;
+    uint8_t *raw = (uint8_t *)&d;
+    for (unsigned i = 0; i < sizeof(d); i++) raw[i] = 0;
+
+    d.width = (uint32_t)(w > 0 ? w : 760);
+    d.height = (uint32_t)(h > 0 ? h : 520);
+    if (title) {
+        unsigned i = 0;
+        while (title[i] && i + 1u < SAYLTER_GUI_TITLE_MAX) {
+            d.title[i] = title[i];
+            i++;
+        }
+        d.title[i] = '\0';
+    }
+
+    long r = sly(SYS_GUI_WIN_OPEN, (long long)(uintptr_t)&d, 0, 0);
+    if (r < 0) return 0;
+    g_pr_window_open = 1;
+    g_pr_quit = 0;
+    g_pr_pending = 0;
+    return (void *)1;
+}
+
+void *CreateWindowExA(unsigned exstyle, const char *cls, const char *title,
+                      unsigned style, int x, int y, int w, int h,
+                      void *parent, void *menu, void *inst, void *param) {
+    (void)exstyle; (void)cls; (void)style; (void)x; (void)y;
+    (void)parent; (void)menu; (void)inst; (void)param;
+    return pr_create_window(title, w, h);
+}
+
+void *CreateWindowExW(unsigned exstyle, const unsigned short *cls,
+                      const unsigned short *title, unsigned style,
+                      int x, int y, int w, int h, void *parent, void *menu,
+                      void *inst, void *param) {
+    char ascii[SAYLTER_GUI_TITLE_MAX];
+    int n = 0;
+    if (title) {
+        while (title[n] && n + 1 < (int)sizeof(ascii)) {
+            ascii[n] = (char)(title[n] & 0xFF);
+            n++;
+        }
+    }
+    ascii[n] = '\0';
+    (void)cls;
+    return CreateWindowExA(exstyle, 0, ascii, style, x, y, w, h,
+                           parent, menu, inst, param);
+}
+
+int DestroyWindow(void *hwnd) {
+    (void)hwnd;
+    g_pr_window_open = 0;
+    g_pr_quit = 1;
+    return 1;
+}
+
+int ShowWindow(void *hwnd, int cmd) { (void)hwnd; (void)cmd; return 1; }
+int UpdateWindow(void *hwnd) { (void)hwnd; return 1; }
+int InvalidateRect(void *hwnd, const void *rect, int erase) {
+    (void)hwnd; (void)rect; (void)erase;
+    return 1;   /* 内核每帧都会投递 WM_PAINT，这里无需记账 */
+}
+int SetWindowTextA(void *hwnd, const char *text) { (void)hwnd; (void)text; return 1; }
+int SetWindowTextW(void *hwnd, const unsigned short *text) {
+    (void)hwnd; (void)text; return 1;
+}
+
+void PostQuitMessage(int code) { (void)code; g_pr_quit = 1; }
+
+long long DefWindowProcA(void *hwnd, unsigned msg, unsigned long long wp,
+                         long long lp) {
+    (void)hwnd; (void)msg; (void)wp; (void)lp;
+    return 0;
+}
+
+long long DefWindowProcW(void *hwnd, unsigned msg, unsigned long long wp,
+                         long long lp) {
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+/* ---- 消息队列 ---- */
+
+static int pr_deliver(unsigned char *m, unsigned msg, unsigned long long wp,
+                      long long lp) {
+    if (!m) return 1;
+    *(void **)(m + 0) = (void *)(uintptr_t)1;      /* hwnd */
+    *(unsigned *)(m + 8) = msg;                    /* message */
+    *(unsigned long long *)(m + 16) = wp;          /* wParam */
+    *(long long *)(m + 24) = lp;                   /* lParam */
+    *(unsigned *)(m + 32) = 0;                     /* time */
+    *(long *)(m + 36) = 0;                         /* pt.x */
+    *(long *)(m + 40) = 0;                         /* pt.y */
+    *(unsigned *)(m + 44) = 0;                     /* lPrivate */
+    return 1;
+}
+
+static int pr_poll_message(unsigned char *m) {
+    for (;;) {
+        if (g_pr_quit) return 0;
+        if (g_pr_pending) {
+            g_pr_pending = 0;
+            return pr_deliver(m, g_pr_pending_msg, g_pr_pending_wp, 0);
+        }
+
+        struct SaylterGuiEvent ev;
+        long got = sly(SYS_GUI_EVENT, (long long)(uintptr_t)&ev, 0, 0);
+        if (got < 0) {
+            g_pr_quit = 1;
+            return 0;
+        }
+        if (got == 0) return -1;      /* 暂时没有消息 */
+
+        long long pos = ((long long)(ev.c & 0xFFFF) << 16) | (ev.b & 0xFFFF);
+        switch (ev.type) {
+        case SAYLTER_GUI_EV_PAINT:
+            return pr_deliver(m, WM_PAINT, 0, 0);
+
+        case SAYLTER_GUI_EV_CLOSE:
+            return pr_deliver(m, WM_CLOSE, 0, 0);
+
+        case SAYLTER_GUI_EV_RESIZE:
+            return pr_deliver(m, WM_SIZE,
+                              (unsigned long long)((ev.a & 0xFFFF) |
+                                                   ((ev.b & 0xFFFF) << 16)), 0);
+
+        case SAYLTER_GUI_EV_BUTTON:
+            return pr_deliver(m, ev.a ? WM_LBUTTONDOWN : WM_LBUTTONUP,
+                              ev.a ? 1ull : 0ull, pos);
+
+        case SAYLTER_GUI_EV_MOUSE:
+            return pr_deliver(m, WM_MOUSEMOVE, ev.c ? 1ull : 0ull, pos);
+
+        case SAYLTER_GUI_EV_WHEEL:
+            return pr_deliver(m, WM_MOUSEWHEEL,
+                              (unsigned long long)(ev.a & 0xFFFF), 0);
+
+        case SAYLTER_GUI_EV_KEY: {
+            unsigned k = (unsigned)ev.a & 0xFFu;
+            unsigned vk = 0;
+            switch (k) {
+            case 0xF1: vk = VK_LEFT; break;
+            case 0xF2: vk = VK_RIGHT; break;
+            case 0xF3: vk = VK_HOME; break;
+            case 0xF4: vk = VK_END; break;
+            case 0xF5: vk = VK_DELETE; break;
+            case 0xF6: vk = VK_UP; break;
+            case 0xF7: vk = VK_DOWN; break;
+            case 0xF8: vk = VK_PRIOR; break;
+            case 0x08: vk = VK_BACK; break;
+            case 0x09: vk = VK_TAB; break;
+            case 0x0D: vk = VK_RETURN; break;
+            case 0x1B: vk = VK_ESCAPE; break;
+            default: break;
+            }
+            if (vk) return pr_deliver(m, WM_KEYDOWN, vk, 0);
+            if (k >= 0x20u && k < 0x7Fu) {
+                /* 可打印字符：先 KEYDOWN（虚拟键 = 大写），下一次
+                 * GetMessage 再给 WM_CHAR，和真实消息队列的顺序一致。 */
+                g_pr_pending = 1;
+                g_pr_pending_msg = WM_CHAR;
+                g_pr_pending_wp = k;
+                unsigned upper = (k >= 'a' && k <= 'z') ? k - 32u : k;
+                return pr_deliver(m, WM_KEYDOWN, upper, 0);
+            }
+            continue;
+        }
+
+        default:
+            continue;
+        }
+    }
+}
+
+int GetMessageA(void *msg, void *hwnd, unsigned min, unsigned max) {
+    (void)hwnd; (void)min; (void)max;
+    for (;;) {
+        int r = pr_poll_message((unsigned char *)msg);
+        if (r > 0) return 1;
+        if (r == 0) return 0;
+        /* 队列空：主动让出时间片。内核调度器在协作模式下会立刻
+         * 把 CPU 交还桌面，一帧不会被耗尽。 */
+        sly(SYS_YIELD, 0, 0, 0);
+    }
+}
+
+int GetMessageW(void *msg, void *hwnd, unsigned min, unsigned max) {
+    return GetMessageA(msg, hwnd, min, max);
+}
+
+int PeekMessageA(void *msg, void *hwnd, unsigned min, unsigned max,
+                 unsigned remove) {
+    (void)hwnd; (void)min; (void)max; (void)remove;
+    int r = pr_poll_message((unsigned char *)msg);
+    return (r > 0) ? 1 : 0;
+}
+
+int PeekMessageW(void *msg, void *hwnd, unsigned min, unsigned max,
+                 unsigned remove) {
+    return PeekMessageA(msg, hwnd, min, max, remove);
+}
+
+int TranslateMessage(const void *msg) { (void)msg; return 0; }
+
+long long DispatchMessageA(const void *msg) {
+    if (!msg) return 0;
+    const unsigned char *m = (const unsigned char *)msg;
+    unsigned message = *(const unsigned *)(m + 8);
+    unsigned long long wp = *(const unsigned long long *)(m + 16);
+    long long lp = *(const long long *)(m + 24);
+    if (g_pr_wndproc) return g_pr_wndproc((void *)(uintptr_t)1, message, wp, lp);
+    return DefWindowProcA((void *)(uintptr_t)1, message, wp, lp);
+}
+
+long long DispatchMessageW(const void *msg) { return DispatchMessageA(msg); }
+
+/* ---- 设备上下文与绘制 ---- */
+
+void *GetDC(void *hwnd) { (void)hwnd; return (void *)1; }
+int ReleaseDC(void *hwnd, void *hdc) { (void)hwnd; (void)hdc; return 1; }
+
+void *BeginPaint(void *hwnd, void *ps) {
+    (void)hwnd;
+    struct SaylterWinState st;
+    uint8_t *raw = (uint8_t *)&st;
+    for (unsigned i = 0; i < sizeof(st); i++) raw[i] = 0;
+    (void)sly(SYS_GUI_STATE, (long long)(uintptr_t)&st, 0, 0);
+
+    if (ps) {
+        uint8_t *p = (uint8_t *)ps;
+        for (unsigned i = 0; i < 72; i++) p[i] = 0;
+        *(void **)(p + 0) = (void *)1;          /* hdc */
+        *(int *)(p + 8) = 0;                    /* fErase */
+        *(int *)(p + 12) = 0;                   /* rcPaint.left */
+        *(int *)(p + 16) = 0;
+        *(int *)(p + 20) = (int)st.width;
+        *(int *)(p + 24) = (int)st.height;
+    }
+    return (void *)1;
+}
+
+int EndPaint(void *hwnd, const void *ps) { (void)hwnd; (void)ps; return 1; }
+
+int GetClientRect(void *hwnd, void *rect) {
+    (void)hwnd;
+    struct SaylterWinState st;
+    uint8_t *raw = (uint8_t *)&st;
+    for (unsigned i = 0; i < sizeof(st); i++) raw[i] = 0;
+    (void)sly(SYS_GUI_STATE, (long long)(uintptr_t)&st, 0, 0);
+    if (rect) {
+        int *r = (int *)rect;
+        r[0] = 0;
+        r[1] = 0;
+        r[2] = (int)st.width;
+        r[3] = (int)st.height;
+    }
+    return 1;
+}
+
+unsigned SetTextColor(void *hdc, unsigned color) {
+    (void)hdc;
+    unsigned old = g_pr_text_color;
+    g_pr_text_color = color & 0x00FFFFFFu;
+    return old;
+}
+
+unsigned SetBkColor(void *hdc, unsigned color) {
+    (void)hdc;
+    unsigned old = g_pr_bk_color;
+    g_pr_bk_color = color & 0x00FFFFFFu;
+    return old;
+}
+
+int SetBkMode(void *hdc, int mode) { (void)hdc; (void)mode; return 1; }
+
+void *CreateSolidBrush(unsigned color) {
+    for (int i = 0; i < 16; i++) {
+        if (!g_pr_brushes[i].used) {
+            g_pr_brushes[i].used = 1;
+            g_pr_brushes[i].color = color & 0x00FFFFFFu;
+            return &g_pr_brushes[i];
+        }
+    }
+    return 0;
+}
+
+int DeleteObject(void *obj) {
+    uintptr_t v = (uintptr_t)obj;
+    if (v >= PR_STOCK_BRUSH_BASE && v < PR_STOCK_BRUSH_BASE + 8u) return 1;
+    struct PrBrush *b = (struct PrBrush *)obj;
+    if (b >= &g_pr_brushes[0] && b < &g_pr_brushes[16]) b->used = 0;
+    return 1;
+}
+
+void *SelectObject(void *hdc, void *obj) { (void)hdc; return obj; }
+void *GetStockObject(int index) {
+    /* GetStockObject 的编号不是连续的画刷下标：WHITE=0、LTGRAY=1、
+     * GRAY=2、DKGRAY=3、BLACK=4、NULL/HOLLOW=5。这里把前 5 种映射到
+     * pr_brush_color() 认识的颜色，其余一律按黑色处理。 */
+    switch (index) {
+    case 0: return (void *)(uintptr_t)(PR_STOCK_BRUSH_BASE + 0u);
+    case 1: return (void *)(uintptr_t)(PR_STOCK_BRUSH_BASE + 1u);
+    case 2:
+    case 3: return (void *)(uintptr_t)(PR_STOCK_BRUSH_BASE + 2u);
+    default: return (void *)(uintptr_t)(PR_STOCK_BRUSH_BASE + 3u);
+    }
+}
+
+int FillRect(void *hdc, const void *rect, void *brush) {
+    (void)hdc;
+    if (!rect) return 0;
+    const int *r = (const int *)rect;
+    uint32_t color = pr_brush_color(brush);
+    pr_draw(SAYLTER_DRAW_FILL, r[0], r[1], r[2] - r[0], r[3] - r[1], color, 0, 0);
+    return 1;
+}
+
+int FrameRect(void *hdc, const void *rect, void *brush) {
+    (void)hdc;
+    if (!rect) return 0;
+    const int *r = (const int *)rect;
+    uint32_t color = pr_brush_color(brush);
+    pr_draw(SAYLTER_DRAW_FRAME, r[0], r[1], r[2] - r[0], r[3] - r[1], color, 0, 0);
+    return 1;
+}
+
+int Rectangle(void *hdc, int l, int t, int r, int b) {
+    (void)hdc;
+    pr_draw(SAYLTER_DRAW_FRAME, l, t, r - l, b - t, g_pr_text_color, 0, 0);
+    return 1;
+}
+
+int MoveToEx(void *hdc, int x, int y, void *old) {
+    (void)hdc; (void)old;
+    g_pr_pen_x = x;
+    g_pr_pen_y = y;
+    return 1;
+}
+
+int LineTo(void *hdc, int x, int y) {
+    (void)hdc;
+    pr_draw(SAYLTER_DRAW_LINE, g_pr_pen_x, g_pr_pen_y, x, y,
+            g_pr_text_color, 0, 0);
+    g_pr_pen_x = x;
+    g_pr_pen_y = y;
+    return 1;
+}
+
+int TextOutA(void *hdc, int x, int y, const char *s, int cb) {
+    (void)hdc;
+    if (!s) return 0;
+    unsigned n = (cb < 0) ? (unsigned)strlen(s) : (unsigned)cb;
+    pr_draw(SAYLTER_DRAW_TEXT, x, y, 0, 0, g_pr_text_color, s, n);
+    return 1;
+}
+
+int TextOutW(void *hdc, int x, int y, const unsigned short *s, int cb) {
+    char ascii[SAYLTER_GUI_TEXT_MAX];
+    if (!s) return 0;
+    unsigned limit = (cb < 0) ? (SAYLTER_GUI_TEXT_MAX - 1u) : (unsigned)cb;
+    if (limit > SAYLTER_GUI_TEXT_MAX - 1u) limit = SAYLTER_GUI_TEXT_MAX - 1u;
+    unsigned n = 0;
+    while (n < limit && s[n]) {
+        ascii[n] = (char)(s[n] & 0xFF);
+        n++;
+    }
+    ascii[n] = '\0';
+    return TextOutA(hdc, x, y, ascii, (int)n);
+}
+
+int DrawTextA(void *hdc, const char *s, int len, void *rect, unsigned flags) {
+    (void)flags;
+    if (!s || !rect) return 0;
+    const int *r = (const int *)rect;
+    int n = (len < 0) ? (int)strlen(s) : len;
+    return TextOutA(hdc, r[0] + 4, r[1] + 4, s, n);
+}
+
+/* 自绘消息框：不用浏览器/系统原生弹窗，绘制与等待都在窗口内容区里。 */
+int MessageBoxA(void *hwnd, const char *text, const char *caption,
+                unsigned type) {
+    (void)hwnd; (void)type;
+
+    struct SaylterWinState st;
+    uint8_t *raw = (uint8_t *)&st;
+    for (unsigned i = 0; i < sizeof(st); i++) raw[i] = 0;
+    (void)sly(SYS_GUI_STATE, (long long)(uintptr_t)&st, 0, 0);
+
+    int w = st.width > 0 ? (int)st.width : 640;
+    int h = st.height > 0 ? (int)st.height : 400;
+    int bw = 420;
+    int bh = 140;
+    int bx = (w - bw) / 2;
+    int by = (h - bh) / 2;
+    if (bx < 8) bx = 8;
+    if (by < 8) by = 8;
+
+    pr_draw(SAYLTER_DRAW_FILL, bx, by, bw, bh, 0x00202429u, 0, 0);
+    pr_draw(SAYLTER_DRAW_FRAME, bx, by, bw, bh, 0x00E0A030u, 0, 0);
+    if (caption && caption[0]) {
+        pr_draw(SAYLTER_DRAW_TEXT, bx + 16, by + 14, 0, 0, 0x00E0A030u,
+                caption, (unsigned)strlen(caption));
+    }
+    if (text && text[0]) {
+        pr_draw(SAYLTER_DRAW_TEXT, bx + 16, by + 58, 0, 0, 0x00FFFFFFu,
+                text, (unsigned)strlen(text));
+    }
+    pr_draw(SAYLTER_DRAW_TEXT, bx + bw - 72, by + bh - 44, 0, 0, 0x00FFFFFFu,
+            "[ OK ]", 6);
+
+    for (;;) {
+        struct SaylterGuiEvent ev;
+        long got = sly(SYS_GUI_EVENT, (long long)(uintptr_t)&ev, 0, 0);
+        if (got < 0) {
+            g_pr_quit = 1;
+            break;
+        }
+        if (got == 0) {
+            sly(SYS_YIELD, 0, 0, 0);
+            continue;
+        }
+        if (ev.type == SAYLTER_GUI_EV_CLOSE) {
+            g_pr_quit = 1;
+            break;
+        }
+        if (ev.type == SAYLTER_GUI_EV_KEY) break;
+        if (ev.type == SAYLTER_GUI_EV_BUTTON && ev.a == 0) break;
+        /* PAINT 在模态期间丢弃：覆盖层占着内容区，退出后应用会收到
+         * 下一次 WM_PAINT 把界面重画干净。 */
+    }
+    return 1;   /* IDOK */
+}
+
+int MessageBoxW(void *hwnd, const unsigned short *text,
+                const unsigned short *caption, unsigned type) {
+    char t[SAYLTER_GUI_TEXT_MAX];
+    char c[SAYLTER_GUI_TITLE_MAX];
+    unsigned i = 0;
+    if (text) {
+        while (text[i] && i + 1u < (unsigned)sizeof(t)) {
+            t[i] = (char)(text[i] & 0xFF);
+            i++;
+        }
+    }
+    t[i] = '\0';
+    i = 0;
+    if (caption) {
+        while (caption[i] && i + 1u < (unsigned)sizeof(c)) {
+            c[i] = (char)(caption[i] & 0xFF);
+            i++;
+        }
+    }
+    c[i] = '\0';
+    return MessageBoxA(hwnd, t, c, type);
+}
+
+void *LoadCursorA(void *inst, const char *name) { (void)inst; (void)name; return 0; }
+void *LoadCursorW(void *inst, const unsigned short *name) {
+    (void)inst; (void)name; return 0;
+}
+void *LoadIconA(void *inst, const char *name) { (void)inst; (void)name; return 0; }
+void *LoadIconW(void *inst, const unsigned short *name) {
+    (void)inst; (void)name; return 0;
+}
+int SetWindowPos(void *hwnd, void *after, int x, int y, int w, int h,
+                 unsigned flags) {
+    (void)hwnd; (void)after; (void)x; (void)y; (void)w; (void)h; (void)flags;
+    return 1;
+}
+int GetSystemMetrics(int index) {
+    /* 客户区尺寸由窗口自己决定，这里只回答"大致能画多大"，
+     * 用于应用的初始布局计算。 */
+    struct SaylterWinState st;
+    uint8_t *raw = (uint8_t *)&st;
+    for (unsigned i = 0; i < sizeof(st); i++) raw[i] = 0;
+    (void)sly(SYS_GUI_STATE, (long long)(uintptr_t)&st, 0, 0);
+    if (index == 0) return st.width > 0 ? (int)st.width : 760;   /* SM_CXSCREEN */
+    if (index == 1) return st.height > 0 ? (int)st.height : 520; /* SM_CYSCREEN */
+    return 0;
+}
+
 /* DLL 入口：加载器不会执行它，只是让链接器满意。 */
 void pe_shim_start(void) {
     for (;;) sly(SYS_YIELD, 0, 0, 0);

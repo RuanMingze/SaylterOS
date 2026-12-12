@@ -217,6 +217,10 @@ int gui_external_is_open(void) {
     return g_wins[WIN_EXTERNAL].open && g_ext_host != 0;
 }
 
+int gui_external_focused(void) {
+    return g_wins[WIN_EXTERNAL].open && g_focus == WIN_EXTERNAL;
+}
+
 uint32_t gui_ext_width(void) {
     /* 窗口没打开时必须返回 0：TTY 会话里应用靠这个判断该走
      * 全屏 fb_* 后端，而不是画到不存在的窗口内容区。 */
@@ -279,7 +283,39 @@ int gui_ext_draw_cell(int x, int y, int cw, int ch,
                   g_ext_content.w, g_ext_content.h);
     int r = slyertype_draw_cell_buf(x0, y0, cw, ch, cp, fg);
     vbe_pop_clip();
-    return r;
+    return r;}
+
+/* 外部应用窗口的文字 / 边框 / 直线：与 gui_ext_fill_rect 一样，
+ * 坐标相对内容区，绘制前把裁剪矩形钉在内容区上。
+ * 供 PE 图形应用（user32 子集的 GDI 原语）与原生模块共用。 */
+void gui_ext_draw_text(int x, int y, const char *s, uint32_t fg) {
+    if (!g_ext_content_valid || !s || !*s) return;
+    int px = g_ext_content.x + x;
+    int py = g_ext_content.y + y;
+    if (px >= g_ext_content.x + g_ext_content.w) return;
+    if (py >= g_ext_content.y + g_ext_content.h) return;
+    if (py + 32 <= g_ext_content.y) return;
+    vbe_push_clip(g_ext_content.x, g_ext_content.y,
+                  g_ext_content.w, g_ext_content.h);
+    ui_text_transparent(px, py, s, fg);
+    vbe_pop_clip();
+}
+
+void gui_ext_draw_frame(int x, int y, int w, int h, uint32_t color) {
+    if (!g_ext_content_valid || w <= 0 || h <= 0) return;
+    gui_ext_fill_rect(x, y, w, 1, color);
+    gui_ext_fill_rect(x, y + h - 1, w, 1, color);
+    gui_ext_fill_rect(x, y, 1, h, color);
+    gui_ext_fill_rect(x + w - 1, y, 1, h, color);
+}
+
+void gui_ext_draw_line(int x0, int y0, int x1, int y1, uint32_t color) {
+    if (!g_ext_content_valid) return;
+    vbe_push_clip(g_ext_content.x, g_ext_content.y,
+                  g_ext_content.w, g_ext_content.h);
+    ui_line(g_ext_content.x + x0, g_ext_content.y + y0,
+            g_ext_content.x + x1, g_ext_content.y + y1, color);
+    vbe_pop_clip();
 }
 
 /* 最小化：保留 open 与内容，只从桌面与命中测试里移除；

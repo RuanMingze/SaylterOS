@@ -489,6 +489,38 @@ static int pe_resolve_imports(struct Process *p, const struct PeInfo *pi,
     return st.missing == 0;
 }
 
+/* DLL 名比较：链接器给出的大小写不固定（"USER32.dll" / "user32.dll"
+ * 都出现过），导入判定必须忽略大小写。 */
+static int pe_name_ieq(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a, cb = *b;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) return 0;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+int pe_imports_dll(const void *image, uint32_t len, const char *dll) {
+    const uint8_t *f = (const uint8_t *)image;
+    struct PeInfo pi;
+    if (!f || !dll || !pe_parse(f, len, &pi) || !pi.import_rva) return 0;
+
+    uint32_t desc = pi.import_rva;
+    for (uint32_t guard = 0; guard < 64u; guard++, desc += 20u) {
+        uint32_t off = 0;
+        if (!pe_rva_to_file(&pi, len, desc, &off) || off + 20u > len) break;
+        uint32_t dll_rva = rd32(f + off + 12);
+        if (!dll_rva) break;                 /* 全 0 描述符 = 表结束 */
+        uint32_t name_off = 0;
+        if (!pe_rva_to_file(&pi, len, dll_rva, &name_off)) break;
+        if (pe_name_ieq((const char *)(f + name_off), dll)) return 1;
+    }
+    return 0;
+}
+
 /* ============================================================
  * 镜像加载
  * ============================================================ */
@@ -635,22 +667,19 @@ static int pe_setup_teb(struct Process *p, const char *name) {
     return 1;
 }
 
-int pe_run_image(const char *name, const void *image, uint32_t len) {
+/* 把 TEB、运行时 shim、目标镜像依次装进进程，返回入口 VA（0 = 失败）。
+ * 不运行进程：调用方可以同步跑（runexe）也可以交给桌面托管（user32
+ * 窗口应用由 GUI 每帧推进一个时间片）。 */
+uint64_t pe_prepare_process(struct Process *p, const char *name,
+                            const void *image, uint32_t len) {
+    if (!p || !image || len == 0) return 0;
     if (!pe_runtime_init()) {
         printk("runexe: user runtime unavailable\n");
-        return -1;
+        return 0;
     }
-
-    struct Process *p = process_create(name ? name : "exe", 0);
-    if (!p) {
-        printk("runexe: process_create failed\n");
-        return -1;
-    }
-
     if (!pe_setup_teb(p, name)) {
         printk("runexe: TEB setup failed\n");
-        process_destroy(p);
-        return -1;
+        return 0;
     }
 
     uint32_t shim_len = (uint32_t)(peruntime_pe_blob_end - peruntime_pe_blob);
@@ -659,13 +688,26 @@ int pe_run_image(const char *name, const void *image, uint32_t len) {
                                                           : PE_SHIM_BASE);
     if (!shim_entry) {
         printk("runexe: loading runtime shim failed\n");
-        process_destroy(p);
-        return -1;
+        return 0;
     }
 
     uint64_t entry = pe_load_image(p, image, len, USER_BASE);
     if (!entry) {
         printk("runexe: loading exe failed\n");
+        return 0;
+    }
+    return entry;
+}
+
+int pe_run_image(const char *name, const void *image, uint32_t len) {
+    struct Process *p = process_create(name ? name : "exe", 0);
+    if (!p) {
+        printk("runexe: process_create failed\n");
+        return -1;
+    }
+
+    uint64_t entry = pe_prepare_process(p, name, image, len);
+    if (!entry) {
         process_destroy(p);
         return -1;
     }

@@ -50,6 +50,7 @@
 #include "tls.h"
 #include "js.h"
 #include "gui_internal.h"
+#include "gui_pe.h"
 #include "saylter_version.h"
 
 /* 界面文案统一走语言包：LTR("Files") 在当前语言为中文时返回"文件"，
@@ -62,6 +63,14 @@ extern void kserial_puts(const char *s);
 extern void kserial_dec32(uint32_t v);
 
 static uint32_t g_perf_stage_us;
+
+/* 图形会话是否已经跑起来。shell 的 runexe 用它判断带 USER32 导入的
+ * 程序该交给窗口宿主，还是明确拒绝（TTY 会话里没有窗口系统）。 */
+static int g_gui_live = 0;
+
+int gui_session_active(void) {
+    return g_gui_live;
+}
 
 /* 1 = 由 boot.mode=gui 直接启动，使用 Windows 风格开机画面 */
 static int g_boot_start = 0;
@@ -7224,11 +7233,13 @@ static int gui_desktop_run(void) {
     uint32_t last_sig = 0;
 
     gui_desktop_reset();
+    kserial_puts("[GUI] desktop state reset\r\n");
 
     dirty_reset();
 
     gui_mouse_update();
     gui_present_all();
+    kserial_puts("[GUI] desktop first frame presented\r\n");
 
     gui_clock_text(last_clock);
     last_sig = gui_state_sig();
@@ -7279,7 +7290,9 @@ static int gui_desktop_run(void) {
             dirty_all();
         }
         gui_app_begin_frame();
-
+        /* PE 图形应用（user32 子集）：推进进程、回收退出的应用。
+         * 应用自己开窗后才进入逐帧重绘节奏。 */
+        gui_pe_frame();
         /* SLYZ 应用按帧自绘：每帧把内容区标脏，渲染阶段由虚拟机
          * 推进一帧并完整重画。窗口尺寸变化时这里拿到的是新内容区。 */
         for (int sw = 0; sw < GUI_WIN_MAX; sw++) {
@@ -7758,7 +7771,9 @@ void gui_main(void) {
         }
         perf_boot_stage("login_done");
 
+        g_gui_live = 1;
         int action = gui_desktop_run();
+        g_gui_live = 0;
         perf_boot_stage("desktop_exit");
 
         if (action == ACT_LOGOUT) {

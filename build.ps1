@@ -490,6 +490,17 @@ if (!(Test-Path $peReg)) {
 }
 Write-Host ("  OK peregtest.exe ({0} bytes)" -f (Get-Item $peReg).Length)
 
+# 图形应用样本：导入 USER32.dll，由桌面窗口宿主托管运行。
+# GDI 原语来自 gdi32，注册窗口/消息循环来自 user32，两者都要显式链接。
+$peWin = "$bld\pewindow.exe"
+$peWinLog = & $gcc '-O2' '-o' $peWin 'samples\pe\window.c' '-lgdi32' '-luser32' 2>&1
+if (!(Test-Path $peWin)) {
+    Write-Host '  PE WINDOW SAMPLE BUILD FAILED' -ForegroundColor Red
+    $peWinLog | Select-Object -Last 20 | ForEach-Object { Write-Host "    $_" }
+    exit 1
+}
+Write-Host ("  OK pewindow.exe ({0} bytes)" -f (Get-Item $peWin).Length)
+
 foreach ($pair in @(@('peruntime_pe', 'peruntime.dll'), @('pehello', 'pehello.exe'))) {
     $sym = $pair[0]
     $file = "$bld\$($pair[1])"
@@ -604,6 +615,9 @@ foreach ($f in @('gui_core','gui_dwm','gui_taskbar','gui_dialog','gui','gui_inst
 # SLYZ 应用宿主：每帧执行虚拟机指令并绘制窗口内容区，
 # 同样放在绘制热路径，使用 -O2 编译。
 Build-CFile "$bld\gui_slyz.o" "src\kernel\gui_slyz.c" $cfVbeFastArgs 'gui_slyz'
+# PE 图形应用宿主：每帧推进 ring3 进程并把 GDI 指令落到窗口内容区，
+# 与 gui_slyz 同一条绘制热路径，使用 -O2 编译。
+Build-CFile "$bld\gui_pe.o" "src\kernel\gui_pe.c" $cfVbeFastArgs 'gui_pe'
 Build-CFile "$bld\slyzfs2_bridge.o" "src\fs\slyzfs2_bridge.c" $cfArgs 'slyzfs2_bridge'
 
 
@@ -678,7 +692,7 @@ $elfLinkArgs = @('-m64', '-nostdlib', '-nostartfiles', '-static', '-no-pie',
     "$bld\entry64.o" "$bld\tty.o" "$bld\keyboard.o" "$bld\mouse.o" `
     "$bld\vbe.o" "$bld\shell.o" "$bld\font16x32.o" "$bld\kernel.o" "$bld\reboot.o" "$bld\editor.o" "$bld\ui.o" "$bld\html.o" "$bld\image.o" "$bld\inflate.o" "$bld\png_dec.o" "$bld\jpeg_dec.o" "$bld\svg_dec.o" "$bld\audio.o" "$bld\crypto.o" "$bld\x509.o" "$bld\tls.o" "$bld\slys.o" "$bld\slyz3_tty.o" "$bld\gui_core.o" "$bld\gui_dwm.o" "$bld\gui_taskbar.o" "$bld\gui_dialog.o" "$bld\gui.o" "$bld\gui_slyz.o" "$bld\acpi.o" `
     "$bld\apic.o" "$bld\smp.o" "$bld\ap_tramp.o" `
-    "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\task.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\fdtest_blob.o" "$bld\fsd_blob.o" "$bld\netd_blob.o" "$bld\cmpd_blob.o" "$bld\srv_present.o" "$bld\pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" `
+    "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\task.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\fdtest_blob.o" "$bld\fsd_blob.o" "$bld\netd_blob.o" "$bld\cmpd_blob.o" "$bld\srv_present.o" "$bld\pe.o" "$bld\gui_pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" `
     "$bld\unicode.o" "$bld\ime.o" "$bld\ime_pinyin.o" "$bld\ime_words.o" "$bld\font_cjk.o" "$bld\slyertype.o" "$bld\vfs.o" "$bld\debug.o" `    "$bld\net.o" "$bld\netcmds.o" "$bld\system_cfg.o" "$bld\lang.o" `
     "$bld\slyzfs2_bridge.o" `
     "$bld\js_value.o" "$bld\js_lex.o" "$bld\js_parse.o" "$bld\js_exec.o" "$bld\js_builtin.o" "$bld\js_builtin2.o" "$bld\js_regex.o" "$bld\js_dom.o" `
@@ -1320,6 +1334,7 @@ $preload = @(
     "$bld\peclock.exe=C:\system\apps\clock.exe",
     "$bld\pecrash.exe=C:\system\apps\crash.exe",
     "$bld\peregtest.exe=C:\system\apps\regtest.exe",
+    "$bld\pewindow.exe=C:\system\apps\window.exe",
     "$bld\audio.slys=C:\system\drivers\audio.slys",
     "$bld\vizcormin.slys=C:\Programs\VizCormin\vizcormin.slys",
     "$bld\libmath.slyzd=C:\system\modules\libmath.slyzd",

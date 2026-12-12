@@ -56,13 +56,24 @@ int  gui_external_open(const char *title, int w, int h,
 void gui_external_close(void);
 int  gui_external_is_open(void);
 
+/* 原生应用窗口当前是否拥有焦点（PE 图形应用据此填 Win32 的
+ * 前台/后台状态，用于标题栏与光标闪烁这类判断）。 */
+int  gui_external_focused(void);
+
 /* 供 SlysKernelApi 转发：坐标相对窗口内容区，自动裁剪。 */
 void     gui_ext_fill_rect(int x, int y, int w, int h, uint32_t color);
 int      gui_ext_draw_cell(int x, int y, int cw, int ch,
                            uint32_t cp, uint32_t fg);
+void     gui_ext_draw_text(int x, int y, const char *s, uint32_t fg);
+void     gui_ext_draw_frame(int x, int y, int w, int h, uint32_t color);
+void     gui_ext_draw_line(int x0, int y0, int x1, int y1, uint32_t color);
 uint32_t gui_ext_width(void);
 uint32_t gui_ext_height(void);
 void     gui_ext_invalidate(void);
 void     gui_ext_request_close(void);
+
+/* 图形会话是否在运行。shell 用它决定 runexe 加载带 user32 导入的
+ * 程序时走"窗口托管"，还是直接拒绝（TTY 会话没有窗口系统）。 */
+int      gui_session_active(void);
 
 #endif /* GUI_H */

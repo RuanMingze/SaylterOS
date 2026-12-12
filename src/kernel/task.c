@@ -19,10 +19,14 @@ static uint32_t g_switch_count = 0;
 
 /* ============================================================
  * 上下文切换（AT&T 语法，x86_64 符号无前导下划线）
- * 入参：rcx = &old_rsp，rdx = new_rsp
+ * 入参（System V AMD64 ABI）：rdi = &old_rsp，rsi = new_rsp
  *
  * 保存顺序（压栈）：rbp rbx rdi rsi r12 r13 r14 r15
  * 因此 esp 指向 r15，恢复时反向弹出，最后 ret 回到切换点。
+ *
+ * 注意：这里必须用 rdi/rsi。内核统一切到 SysV 之后，前两个整数参数
+ * 走 rdi/rsi；残留 MS x64 的 rcx/rdx 会让切换出去的栈指针写到随机的
+ * 调用者寄存器上，第一次 task_yield 就整机复位（表现为一进桌面就重启）。
  * ============================================================ */
 __asm__(
     ".globl task_switch\n"
@@ -36,8 +40,8 @@ __asm__(
     "    pushq %r13\n"
     "    pushq %r14\n"
     "    pushq %r15\n"
-    "    movq %rsp, (%rcx)\n"      /* old_rsp = rsp */
-    "    movq %rdx, %rsp\n"       /* rsp = new_rsp */
+    "    movq %rsp, (%rdi)\n"      /* old_rsp = rsp */
+    "    movq %rsi, %rsp\n"       /* rsp = new_rsp */
     "    popq %r15\n"
     "    popq %r14\n"
     "    popq %r13\n"

@@ -32,6 +32,7 @@
 #include "cpu.h"
 #include "process.h"
 #include "pe.h"
+#include "gui_pe.h"
 #include "ime.h"
 #include "ime_pinyin.h"
 #include "unicode.h"
@@ -4175,7 +4176,39 @@ static void cmd_ttybench(const char *args) {
 }
 
 /* runexe [path]：加载 Windows PE64 程序到 ring3 进程运行。
- * 不带参数时运行构建期内嵌的示例（samples/pe/hello.exe）。 */
+ * 不带参数时运行构建期内嵌的示例（samples/pe/hello.exe）。
+ *
+ * 分两条路：
+ *   - 控制台程序：同步跑完，输出走 TTY / 串口（原来的行为）；
+ *   - 导入 USER32 的图形程序：它有消息循环，同步跑会把整个桌面
+ *     卡在它的事件等待里，所以交给 gui_pe 每帧托管一个时间片。
+ *     TTY 会话没有窗口系统，直接说明原因并拒绝。 */
+static int shell_pe_wants_window(const char *path) {
+    struct SlyzDirEntry ent;
+    for (uint32_t i = 0; i < sizeof(ent); i++) ((uint8_t *)&ent)[i] = 0;
+    if (!shell_stat_path(path, &ent)) return 0;
+    if (ent.size == 0 || ent.size > 4u * 1024u * 1024u) return 0;
+
+    void *fh = vfs_open(path, "r");
+    if (!fh) return 0;
+    uint8_t *buf = (uint8_t *)kmalloc(ent.size);
+    if (!buf) {
+        vfs_close(fh);
+        return 0;
+    }
+    uint32_t got = 0;
+    while (got < ent.size) {
+        int n = vfs_read(fh, buf + got, (int)(ent.size - got));
+        if (n <= 0) break;
+        got += (uint32_t)n;
+    }
+    vfs_close(fh);
+
+    int wants = (got > 0) ? pe_imports_dll(buf, got, "USER32.dll") : 0;
+    kfree(buf);
+    return wants;
+}
+
 static void cmd_runexe(const char *args) {
     if (!args || !*args) {
         pe_run_demo();
@@ -4187,6 +4220,19 @@ static void cmd_runexe(const char *args) {
         printk("runexe: invalid path\n");
         return;
     }
+
+    if (shell_pe_wants_window(path)) {
+        if (!gui_session_active()) {
+            printk("runexe: %s is a windowed program; run it from the GUI session\n",
+                   args);
+            return;
+        }
+        if (gui_pe_launch(path)) {
+            printk("runexe: %s hosted in a desktop window\n", args);
+        }
+        return;
+    }
+
     pe_run_path(path);
 }
 

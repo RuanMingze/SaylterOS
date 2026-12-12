@@ -37,6 +37,7 @@
 #include "net.h"
 #include "vbe.h"
 #include "svc_proto.h"
+#include "gui_pe.h"
 
 /* 文件访问全部经过 VFS 层：句柄表按进程隔离，缓存与后端切换
  * 都由 VFS 负责。process 不再直接依赖 SlyzFS 桥接函数。 */
@@ -2019,8 +2020,7 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
         break;
     }
 
-    case SYS_FB_PRESENT: {
-        int32_t rects[SAYLTER_FB_RECT_MAX * 4];
+    case SYS_FB_PRESENT: {        int32_t rects[SAYLTER_FB_RECT_MAX * 4];
         uint64_t count;
 
         if (!p) {
@@ -2058,6 +2058,28 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
         f->rax = 0;
         break;
     }
+
+    /* ---- PE 图形应用（user32 子集）：窗口归属由 gui_pe 登记，
+     * 不属于任何被托管进程的调用直接 EINVAL，不需要能力位。 ---- */
+    case SYS_GUI_WIN_OPEN:
+        f->rax = (uint64_t)gui_pe_sys_open(p, f->rdi);
+        break;
+
+    case SYS_GUI_DRAW:
+        f->rax = (uint64_t)gui_pe_sys_draw(p, f->rdi);
+        break;
+
+    case SYS_GUI_EVENT:
+        f->rax = (uint64_t)gui_pe_sys_event(p, f->rdi);
+        break;
+
+    case SYS_GUI_STATE:
+        f->rax = (uint64_t)gui_pe_sys_state(p, f->rdi);
+        break;
+
+    case SYS_GUI_WIN_CLOSE:
+        f->rax = (uint64_t)gui_pe_sys_close(p);
+        break;
 
     default:
         f->rax = (uint64_t)-1;
