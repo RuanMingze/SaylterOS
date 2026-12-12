@@ -33,6 +33,7 @@
 #include "sysreg.h"
 #include "vfs.h"
 #include "mem.h"
+#include "blk.h"
 
 /* 文件访问全部经过 VFS 层：句柄表按进程隔离，缓存与后端切换
  * 都由 VFS 负责。process 不再直接依赖 SlyzFS 桥接函数。 */
@@ -119,6 +120,7 @@ struct CpuSched {
     uint32_t deadline;
     int      active;
     int      queue_mode;     /* 1 = 共享队列模式（每进程跑完为止） */
+    int      resumable;      /* 1 = 切片模式（预算到点交还 CPU，进程保留） */
     uint32_t tick_budget;
 };
 
@@ -708,6 +710,13 @@ static uint64_t sched_tick_common(struct ExcFrame *f, int from_pic) {
     }
 
     if (g_timer_ticks >= cs->deadline) {
+        if (cs->resumable) {
+            /* 切片模式：预算到点只是把 CPU 交还内核，进程上下文已经
+             * 保存在 p->ctx 里，下一轮 poll 再继续跑，状态不能改成
+             * EXITED——服务是常驻的。 */
+            if (p->state == PROC_RUNNING) p->state = PROC_READY;
+            sched_return_to_kernel(cs, PROC_RUN_SLICE_OUT);
+        }
         for (int i = 0; i < cs->count; i++) {
             struct Process *q = cs->list[i];
             if (q->state == PROC_RUNNING || q->state == PROC_READY) {
@@ -763,6 +772,7 @@ int process_run_batch(struct Process **list, int count, uint32_t max_ticks) {
     cs->deadline = g_timer_ticks + (max_ticks ? max_ticks : 1u);
     cs->active = 1;
     cs->queue_mode = 0;
+    cs->resumable = 0;
 
     for (int i = 0; i < count; i++) {
         struct Process *p = list[i];
@@ -798,6 +808,70 @@ int process_run_batch(struct Process **list, int count, uint32_t max_ticks) {
     if (first->state == PROC_RUNNING) {
         first->state = PROC_EXITED;
         first->exit_code = status;
+    }
+    return status;
+}
+
+/* 切片式运行：把一组常驻进程各跑一个时间片后交还 CPU。
+ *
+ * 与 process_run_batch 的区别只在"预算到点"的处理：这里保留进程
+ * 与它们的用户上下文（定时器已经把上下文存进 ctx），下一轮继续，
+ * 所以服务可以长期驻留。退出、崩溃仍然按各自状态落盘，由服务层
+ * 回收并决定是否重启。 */
+int process_run_batch_resume(struct Process **list, int count, uint32_t max_ticks) {
+    if (!g_ready || !list || count <= 0) return -1;
+    if (count > PROC_MAX) count = PROC_MAX;
+
+    struct Process *first = 0;
+    int live = 0;
+    for (int i = 0; i < count; i++) {
+        struct Process *p = list[i];
+        if (!p) continue;
+        if (p->state != PROC_READY && p->state != PROC_RUNNING) continue;
+        p->slice_left = SCHED_SLICE_TICKS;
+        p->need_resched = 0;
+        p->ticks_run = 0;
+        if (!first) first = p;
+    }
+    if (!first) return -1;
+
+    /* 只保留可运行项，避免调度器在死进程上打转。 */
+    for (int i = 0; i < count; i++) {
+        if (list[i] && (list[i]->state == PROC_READY ||
+                        list[i]->state == PROC_RUNNING)) {
+            list[live++] = list[i];
+        }
+    }
+    if (live == 0) return -1;
+
+    struct CpuSched *cs = cpu_sched();
+    cs->list = list;
+    cs->count = live;
+    cs->owner = first;
+    cs->deadline = g_timer_ticks + (max_ticks ? max_ticks : 1u);
+    cs->active = 1;
+    cs->queue_mode = 0;
+    cs->resumable = 1;
+
+    first->kernel_cr3 = proc_read_cr3();
+    cs->current = first;
+    first->state = PROC_RUNNING;
+    cpu_fpu_load(first->fpu);
+    tss_set_rsp0(first->kernel_stack_top);
+    cpu_set_gs_base(first->teb_va);
+
+    int status = process_enter(first);
+
+    cpu_set_gs_base(0);
+    cs->current = 0;
+    cs->active = 0;
+    cs->list = 0;
+    cs->count = 0;
+    cs->owner = 0;
+    cs->resumable = 0;
+
+    if (first->state == PROC_RUNNING) {
+        first->state = PROC_READY;
     }
     return status;
 }
@@ -1364,6 +1438,78 @@ static int proc_port_recv(struct Process *p, struct SaylterMsg *out, uint32_t ca
     return 1;
 }
 
+/* ============================================================
+ * 块设备直通（Track 01：文件系统服务化的硬件原语）
+ * ------------------------------------------------------------
+ * 文件系统服务要在 ring3 实现，就必须能拿到原始扇区。这里把
+ * blk_read_multi / blk_write_multi 直接暴露给持有 CAP_BLK 的进程：
+ *
+ *   - 能力位是唯一门槛，普通程序即使知道 lba 也拿不到 EPERM 以外的东西；
+ *   - 单次上限 SAYLTER_BLK_MAX_SECTORS（32KB），由服务自己分块，
+ *     内核不会因为一次调用长时间占住 CPU；
+ *   - lba 范围按设备真实容量校验，越界在进入驱动前就被拒绝；
+ *   - 缓冲区先落在内核堆再与用户地址互拷，驱动永远看不到用户指针。
+ * ============================================================ */
+
+static uint64_t sys_blk_io(struct Process *p, uint64_t lba, uint64_t va,
+                           uint64_t count, int is_write) {
+    if (!p) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    if (!(p->caps & SAYLTER_CAP_BLK)) return (uint64_t)(int64_t)SAYLTER_EPERM;
+    if (count == 0 || count > (uint64_t)SAYLTER_BLK_MAX_SECTORS) {
+        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    }
+    if (!blk_present()) return (uint64_t)(int64_t)SAYLTER_EIO;
+
+    uint64_t total = (uint64_t)blk_total_sectors();
+    if (lba >= total || lba + count > total) {
+        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    }
+
+    uint32_t bytes = (uint32_t)count * SAYLTER_BLK_SECTOR;
+    uint8_t *buf = (uint8_t *)kmalloc(bytes);
+    if (!buf) return (uint64_t)(int64_t)SAYLTER_ENOSPC;
+
+    int err = 0;
+    if (is_write) {
+        if (user_read_buf(p, va, (char *)buf, (int)bytes) != 0) {
+            err = SAYLTER_EINVAL;
+        } else if (!blk_write_multi((uint32_t)lba, (uint32_t)count, buf)) {
+            err = SAYLTER_EIO;
+        }
+    } else {
+        if (!blk_read_multi((uint32_t)lba, (uint32_t)count, buf)) {
+            err = SAYLTER_EIO;
+        } else if (user_write_buf(p, va, (const char *)buf, (int)bytes) != 0) {
+            err = SAYLTER_EINVAL;
+        }
+    }
+
+    kfree(buf);
+    if (err) return (uint64_t)(int64_t)err;
+    return count;
+}
+
+static uint64_t sys_blk_info(struct Process *p, uint64_t va) {
+    struct SaylterBlkInfo info;
+
+    if (!p) return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    if (!(p->caps & SAYLTER_CAP_BLK)) return (uint64_t)(int64_t)SAYLTER_EPERM;
+    if (!user_range_ok(p, va, (uint64_t)sizeof(info))) {
+        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    }
+
+    info.sectors = (uint64_t)blk_total_sectors();
+    info.sector_size = SAYLTER_BLK_SECTOR;
+    info.read_only = 0;
+    info.max_sectors = SAYLTER_BLK_MAX_SECTORS;
+    info.present = blk_present() ? 1u : 0u;
+
+    if (user_write_buf(p, va, (const char *)&info, (int)sizeof(info)) != 0) {
+        return (uint64_t)(int64_t)SAYLTER_EINVAL;
+    }
+    return 0;
+}
+
 uint64_t syscall_dispatch(struct SysFrame *f) {
     struct CpuSched *cs = cpu_sched();
     struct Process *p = cs->current;
@@ -1653,6 +1799,18 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
 
     case SYS_CAP_GET:
         f->rax = p ? (uint64_t)p->caps : 0;
+        break;
+
+    case SYS_BLK_READ:
+        f->rax = sys_blk_io(p, f->rdi, f->rsi, f->rdx, 0);
+        break;
+
+    case SYS_BLK_WRITE:
+        f->rax = sys_blk_io(p, f->rdi, f->rsi, f->rdx, 1);
+        break;
+
+    case SYS_BLK_INFO:
+        f->rax = sys_blk_info(p, f->rdi);
         break;
 
     default:
@@ -2160,6 +2318,449 @@ int process_ring3_selftest(void) {
     process_destroy(c);
 
     printk("ring3test: ring3 foundation %s\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+/* ============================================================
+ * Ring3 服务宿主与守护（Track 01）
+ * ------------------------------------------------------------
+ * 一个"服务"= 带生命周期策略的 ring3 进程：
+ *
+ *   1. 内核登记镜像、能力位与重启上限；进程只能通过 SYS_* 原语
+ *      访问硬件（SYS_BLK_* 需要 CAP_BLK，SYS_FB_MAP 需要 CAP_GPU）；
+ *   2. 由 shell / GUI 的空闲轮转驱动，每轮一个时间片
+ *      （process_run_batch_resume），常驻进程不会被时间预算杀掉；
+ *   3. 崩溃或非零退出 -> 延迟 PROC_SVC_RESTART_MS 后重启，超过上限
+ *      标记 FAILED 并在串口留下审计记录；正常退出视为一次性任务；
+ *   4. 每次重启都新建进程，崩溃进程的句柄、邮箱与能力位不会被复用。
+ * ============================================================ */
+
+struct ProcService {
+    char     name[PROC_SVC_NAME_MAX];
+    const unsigned char *image;
+    uint32_t image_len;
+    uint32_t caps;
+    uint32_t max_restarts;
+    uint32_t restarts;          /* 实际执行的重启次数（<= max_restarts） */
+    uint32_t failures;          /* 累计异常退出次数（判定上限用） */
+    uint32_t starts;
+    uint32_t last_status;
+    uint64_t restart_at_ms;     /* 计划重启时刻（restart_pending 时有效） */
+    uint64_t restarted_at_ms;   /* 最近一次异常退出的时刻（审计用） */
+    int      state;
+    int      pid;
+    int      restart_pending;
+};
+
+static struct ProcService g_services[PROC_SVC_MAX];
+static uint32_t g_svc_rounds;
+
+static int svc_name_eq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    int i = 0;
+    while (a[i] && b[i]) {
+        if (a[i] != b[i]) return 0;
+        i++;
+    }
+    return a[i] == b[i];
+}
+
+/* 自测等待：中断开启时 g_uptime_ms 由 IRQ0 推进，
+ * 用 pause 空转让出流水线，不占满 CPU。 */
+static void svc_wait_ms(uint32_t ms) {
+    uint64_t until = g_uptime_ms + (uint64_t)ms;
+    while (g_uptime_ms < until) {
+        __asm__ volatile ("pause");
+    }
+}
+
+static struct ProcService *svc_find(const char *name) {
+    if (!name) return 0;
+    for (int i = 0; i < PROC_SVC_MAX; i++) {
+        if (g_services[i].state == PROC_SVC_FREE) continue;
+        if (svc_name_eq(g_services[i].name, name)) return &g_services[i];
+    }
+    return 0;
+}
+
+/* 新建服务进程：能力位只来自登记信息，不从镜像或用户输入推导。 */
+static int svc_spawn(struct ProcService *s) {
+    if (!s || !s->image || s->image_len == 0) return -1;
+
+    struct Process *p = process_create_caps(s->name, 0, s->caps);
+    if (!p) return -1;
+    if (!process_load_image(p, s->image, s->image_len)) {
+        process_destroy(p);
+        return -1;
+    }
+
+    p->user_rip = USER_BASE;
+    p->ctx.rip = USER_BASE;
+    p->ctx.rsp = p->user_rsp;
+    p->ctx.cs = p->user_cs;
+    p->ctx.ss = p->user_ss;
+    p->ctx.rflags = p->user_rflags;
+    p->state = PROC_READY;
+
+    s->pid = p->pid;
+    s->state = PROC_SVC_RUNNING;
+    s->restart_pending = 0;
+    s->starts++;
+    return 0;
+}
+
+int process_service_register(const char *name, const unsigned char *image,
+                             uint32_t len, uint32_t caps,
+                             uint32_t max_restarts) {
+    if (!g_ready || !name || !name[0] || !image || len == 0) return -1;
+    if (svc_find(name)) return -1;
+
+    for (int i = 0; i < PROC_SVC_MAX; i++) {
+        struct ProcService *s = &g_services[i];
+        if (s->state != PROC_SVC_FREE) continue;
+
+        int k = 0;
+        while (name[k] && k < PROC_SVC_NAME_MAX - 1) {
+            s->name[k] = name[k];
+            k++;
+        }
+        s->name[k] = '\0';
+        s->image = image;
+        s->image_len = len;
+        s->caps = caps;
+        s->max_restarts = max_restarts;
+        s->restarts = 0;
+        s->failures = 0;
+        s->starts = 0;
+        s->last_status = 0;
+        s->restart_at_ms = 0;
+        s->state = PROC_SVC_STOPPED;
+        s->pid = -1;
+        s->restart_pending = 0;
+        return 0;
+    }
+    return -1;
+}
+
+int process_service_start(const char *name) {
+    struct ProcService *s = svc_find(name);
+    if (!s) return -1;
+    if (s->state == PROC_SVC_RUNNING && s->pid >= 0) return -1;
+
+    /* 管理员显式启动：重置崩溃计数，重新获得完整重启预算。 */
+    s->restarts = 0;
+    s->failures = 0;
+    s->restart_pending = 0;
+    s->restart_at_ms = 0;
+    if (svc_spawn(s) != 0) {
+        s->state = PROC_SVC_FAILED;
+        printk("[SVC] %s: start failed\n", s->name);
+        return -1;
+    }
+    printk("[SVC] %s: started (pid %d, caps 0x%x)\n", s->name, s->pid,
+           (unsigned int)s->caps);
+    return 0;
+}
+
+int process_service_stop(const char *name) {
+    struct ProcService *s = svc_find(name);
+    if (!s) return -1;
+
+    s->restart_pending = 0;
+    s->restart_at_ms = 0;
+
+    if (s->pid >= 0) {
+        struct Process *p = proc_by_pid((uint32_t)s->pid);
+        if (p) {
+            if (p->state == PROC_RUNNING) {
+                /* 进程已被调度器切走但还没回收：标记为正常退出，
+                 * 下一轮 poll 会走统一的回收路径。 */
+                p->state = PROC_EXITED;
+                p->exit_code = 0;
+            } else {
+                process_destroy(p);
+            }
+        }
+        s->pid = -1;
+    }
+
+    s->state = PROC_SVC_STOPPED;
+    printk("[SVC] %s: stopped\n", s->name);
+    return 0;
+}
+
+int process_service_poll(void) {
+    if (!g_ready) return 0;
+
+    uint64_t now = g_uptime_ms;
+    struct Process *list[PROC_MAX];
+    int n = 0;
+
+    for (int i = 0; i < PROC_SVC_MAX; i++) {
+        struct ProcService *s = &g_services[i];
+        if (s->state == PROC_SVC_FREE) continue;
+
+        if (s->state == PROC_SVC_RUNNING && s->pid >= 0) {
+            struct Process *p = proc_by_pid((uint32_t)s->pid);
+            if (!p) {
+                s->pid = -1;
+                s->state = PROC_SVC_FAILED;
+                printk("[SVC] %s: process vanished\n", s->name);
+                continue;
+            }
+
+            if (p->state == PROC_EXITED || p->state == PROC_FAULTED) {
+                int faulted = (p->state == PROC_FAULTED);
+                int status = faulted ? -4 : p->exit_code;
+                int abnormal = faulted || (p->exit_code != 0);
+
+                s->last_status = (uint32_t)status;
+                process_destroy(p);
+
+                /* 进程槽位归还后立即清空 pid：旧端口、旧句柄全部失效，
+                 * 任何进程再向它发消息都会拿到 ENOENT。 */
+                s->pid = -1;
+
+                if (!abnormal) {
+                    s->state = PROC_SVC_STOPPED;
+                    s->restart_pending = 0;
+                    printk("[SVC] %s: finished, status 0\n", s->name);
+                    continue;
+                }
+
+                s->failures++;
+                s->restarted_at_ms = now;
+                if (s->failures > s->max_restarts) {
+                    s->state = PROC_SVC_FAILED;
+                    s->restart_pending = 0;
+                    printk("[SVC] %s: disabled after %u failures (last %d)\n",
+                           s->name, (unsigned int)s->failures, status);
+                } else {
+                    s->restarts++;
+                    s->state = PROC_SVC_STOPPED;
+                    s->restart_pending = 1;
+                    s->restart_at_ms = now + (uint64_t)PROC_SVC_RESTART_MS;
+                    printk("[SVC] %s: exited abnormally (%d), restart %u/%u in %ums\n",
+                           s->name, status, (unsigned int)s->restarts,
+                           (unsigned int)s->max_restarts,
+                           (unsigned int)PROC_SVC_RESTART_MS);
+                }
+                continue;
+            }
+
+            if (p->state == PROC_READY || p->state == PROC_RUNNING) {
+                if (n < PROC_MAX) list[n++] = p;
+            }
+            continue;
+        }
+
+        if (s->state == PROC_SVC_STOPPED && s->restart_pending &&
+            now >= s->restart_at_ms) {
+            if (svc_spawn(s) != 0) {
+                s->restart_pending = 0;
+                s->state = PROC_SVC_FAILED;
+                printk("[SVC] %s: restart failed\n", s->name);
+                continue;
+            }
+            struct Process *p = proc_by_pid((uint32_t)s->pid);
+            if (p && n < PROC_MAX) list[n++] = p;
+            printk("[SVC] %s: restarted (pid %d)\n", s->name, s->pid);
+        }
+    }
+
+    if (n <= 0) return 0;
+
+    g_svc_rounds++;
+    process_run_batch_resume(list, n, PROC_SVC_RUN_TICKS);
+    return 1;
+}
+
+int process_service_count(struct ProcServiceInfo *out, int cap) {
+    int n = 0;
+
+    for (int i = 0; i < PROC_SVC_MAX; i++) {
+        struct ProcService *s = &g_services[i];
+        if (s->state == PROC_SVC_FREE) continue;
+
+        if (out && n < cap) {
+            struct ProcServiceInfo *o = &out[n];
+            int k = 0;
+            while (s->name[k] && k < PROC_SVC_NAME_MAX - 1) {
+                o->name[k] = s->name[k];
+                k++;
+            }
+            o->name[k] = '\0';
+            o->state = s->state;
+            o->pid = s->pid;
+            o->caps = s->caps;
+            o->starts = s->starts;
+            o->restarts = s->restarts;
+            o->max_restarts = s->max_restarts;
+            o->last_status = s->last_status;
+            o->restarted_at_ms = s->restarted_at_ms;
+        }
+        n++;
+    }
+    return n;
+}
+
+/* 服务宿主自测：崩溃重启、重启间隔、重启上限、正常退出不重启。 */
+int process_service_selftest(void) {
+    uint32_t crash_len = (uint32_t)(userdemo_blob_end - userdemo_blob);
+    uint32_t once_len = (uint32_t)(fdtest_blob_end - fdtest_blob);
+    struct ProcServiceInfo info[PROC_SVC_MAX];
+    uint64_t start_ms[4] = { 0, 0, 0, 0 };
+    uint32_t seen_starts = 0;
+    int pass = 1;
+
+    if (!g_ready) {
+        printk("svctest: process subsystem not initialized\n");
+        return 0;
+    }
+
+    /* 崩溃服务：userdemo 故意访问野指针，用来验证守护策略。
+     * 上限 2 次：崩溃 -> 重启 -> 崩溃 -> 重启 -> 崩溃 -> 放弃。 */
+    if (process_service_register("svctest-crash", userdemo_blob, crash_len,
+                                 0, 2) != 0) {
+        printk("svctest: FAIL (register crash service)\n");
+        return 0;
+    }
+    if (process_service_register("svctest-crash", userdemo_blob, crash_len,
+                                 0, 2) == 0) {
+        printk("svctest: duplicate registration accepted\n");
+        pass = 0;
+    }
+    if (process_service_start("svctest-crash") != 0) {
+        printk("svctest: FAIL (start crash service)\n");
+        return 0;
+    }
+
+    if (process_service_count(info, PROC_SVC_MAX) != 1) {
+        printk("svctest: service count %d (expect 1)\n",
+               process_service_count(info, PROC_SVC_MAX));
+        pass = 0;
+    }
+
+    /* 反复 poll 直到服务放弃。中间记录每次启动被观察到的时刻，
+     * 用来核对"崩溃后 2 秒内拉起"这条验收线。 */
+    for (int round = 0; round < 200; round++) {
+        process_service_poll();
+
+        struct ProcServiceInfo snap[PROC_SVC_MAX];
+        int cnt = process_service_count(snap, PROC_SVC_MAX);
+        if (cnt < 1) break;
+
+        if (snap[0].starts > seen_starts && snap[0].starts <= 4) {
+            start_ms[snap[0].starts - 1] = g_uptime_ms;
+            seen_starts = snap[0].starts;
+        }
+        if (snap[0].state == PROC_SVC_FAILED) break;
+
+        svc_wait_ms(20);
+    }
+
+    if (process_service_count(info, PROC_SVC_MAX) < 1) {
+        printk("svctest: service disappeared\n");
+        return 0;
+    }
+    if (info[0].state != PROC_SVC_FAILED) {
+        printk("svctest: state %d (expect FAILED %d)\n",
+               info[0].state, PROC_SVC_FAILED);
+        pass = 0;
+    }
+    if (info[0].starts != 3) {
+        printk("svctest: starts %u (expect 3)\n",
+               (unsigned int)info[0].starts);
+        pass = 0;
+    }
+    if (info[0].restarts != 2) {
+        printk("svctest: restarts %u (expect 2)\n",
+               (unsigned int)info[0].restarts);
+        pass = 0;
+    }    if (start_ms[0] == 0 || start_ms[1] == 0) {
+        printk("svctest: restart timestamps missing\n");
+        pass = 0;
+    } else {
+        uint64_t gap = start_ms[1] - start_ms[0];
+        printk("svctest: restart gap %ums (limit 2000ms)\n",
+               (unsigned int)gap);
+        if (gap > 2000u) {
+            printk("svctest: restart too slow\n");
+            pass = 0;
+        }
+    }
+
+    /* 正常退出的一次性服务：不得重启。
+     * fdtest 是一个会自己收尾并 exit 0 的 ring3 程序，正好用来验证
+     * "正常结束 ≠ 崩溃"这条分支。 */
+    if (process_service_register("svctest-once", fdtest_blob, once_len,
+                                 SAYLTER_CAP_FS, 3) != 0) {
+        printk("svctest: FAIL (register one-shot service)\n");
+        pass = 0;
+    } else if (process_service_start("svctest-once") != 0) {
+        printk("svctest: FAIL (start one-shot service)\n");
+        pass = 0;
+    } else {
+        for (int round = 0; round < 200; round++) {
+            process_service_poll();
+
+            struct ProcServiceInfo snap[PROC_SVC_MAX];
+            int cnt = process_service_count(snap, PROC_SVC_MAX);
+            int idx = -1;
+            for (int i = 0; i < cnt; i++) {
+                if (svc_name_eq(snap[i].name, "svctest-once")) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx >= 0 && snap[idx].state == PROC_SVC_STOPPED) break;
+            svc_wait_ms(20);
+        }
+
+        int count = process_service_count(info, PROC_SVC_MAX);
+        for (int i = 0; i < count; i++) {
+            if (!svc_name_eq(info[i].name, "svctest-once")) continue;
+            if (info[i].starts != 1 || info[i].restarts != 0) {
+                printk("svctest: one-shot starts=%u restarts=%u (expect 1/0)\n",
+                       (unsigned int)info[i].starts,
+                       (unsigned int)info[i].restarts);
+                pass = 0;
+            }
+            if (info[i].state != PROC_SVC_STOPPED) {
+                printk("svctest: one-shot state %d (expect STOPPED)\n",
+                       info[i].state);
+                pass = 0;
+            }
+            break;
+        }
+    }
+
+    /* 自测结束后把两条记录归还服务表，避免占用真实服务的槽位。 */
+    for (int i = 0; i < PROC_SVC_MAX; i++) {
+        struct ProcService *s = &g_services[i];
+        if (s->state == PROC_SVC_FREE) continue;
+        if (!svc_name_eq(s->name, "svctest-crash") &&
+            !svc_name_eq(s->name, "svctest-once")) {
+            continue;
+        }
+        if (s->pid >= 0) {
+            struct Process *p = proc_by_pid((uint32_t)s->pid);
+            if (p) process_destroy(p);
+            s->pid = -1;
+        }
+        s->state = PROC_SVC_FREE;
+        s->name[0] = '\0';
+        s->image = 0;
+        s->image_len = 0;
+        s->caps = 0;
+        s->restarts = 0;
+        s->failures = 0;
+        s->starts = 0;
+        s->restart_pending = 0;
+        s->restart_at_ms = 0;
+    }
+
+    printk("svctest: service supervisor %s\n", pass ? "PASS" : "FAIL");
     return pass;
 }
 

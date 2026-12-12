@@ -47,7 +47,16 @@ enum {
     SYS_PORT_OPEN  = 20,  /* 启用当前进程的邮箱；返回端口号（等于 pid）或负错误码 */
     SYS_PORT_SEND  = 21,  /* rdi = 目标 pid, rsi = buf, rdx = len；0 = 成功 */
     SYS_PORT_RECV  = 22,  /* rdi = struct SaylterMsg *, rsi = 结构容量；1 = 收到，0 = 空 */
-    SYS_CAP_GET    = 23   /* 返回当前进程的能力位图 */
+    SYS_CAP_GET    = 23,  /* 返回当前进程的能力位图 */
+
+    /* ---- 块设备直通（Track 01：文件系统服务化） ----
+     * 只有持有 CAP_BLK 的服务进程能直接读写原始扇区，普通程序仍然
+     * 走 SYS_OPEN / SYS_READ 经 VFS。单次调用最多
+     * SAYLTER_BLK_MAX_SECTORS 个扇区：文件系统服务自己分块，
+     * 内核不会因为一次系统调用长时间占住 CPU。 */
+    SYS_BLK_READ   = 24,  /* rdi = lba, rsi = buf, rdx = 扇区数；返回扇区数或负错误码 */
+    SYS_BLK_WRITE  = 25,  /* rdi = lba, rsi = buf, rdx = 扇区数；返回扇区数或负错误码 */
+    SYS_BLK_INFO   = 26   /* rdi = struct SaylterBlkInfo *；0 = 成功 */
 };
 
 /* 能力位：服务启动时声明，越权调用直接 EPERM。
@@ -56,6 +65,7 @@ enum {
 #define SAYLTER_CAP_NET    (1u << 1)   /* 网络 */
 #define SAYLTER_CAP_GPU    (1u << 2)   /* 图形/帧缓冲 */
 #define SAYLTER_CAP_ADMIN  (1u << 3)   /* 用户/权限/卷管理 */
+#define SAYLTER_CAP_BLK    (1u << 4)   /* 原始块设备读写（仅文件系统服务） */
 #define SAYLTER_CAP_ALL    0xFFFFFFFFu
 
 #define SAYLTER_MSG_BYTES  96
@@ -109,6 +119,19 @@ struct SaylterMsg {
     uint32_t from;
     uint32_t len;
     uint8_t  data[SAYLTER_MSG_BYTES];
+};
+
+/* 块设备参数。扇区大小固定 512：ATA PIO / AHCI / NVMe 三套后端
+ * 都按 512 字节逻辑扇区暴露给上层，文件系统服务据此分块。 */
+#define SAYLTER_BLK_SECTOR      512u
+#define SAYLTER_BLK_MAX_SECTORS 64u
+
+struct SaylterBlkInfo {
+    uint64_t sectors;       /* 设备总扇区数 */
+    uint32_t sector_size;   /* 固定 512 */
+    uint32_t read_only;     /* 1 = 介质只读 */
+    uint32_t max_sectors;   /* 单次系统调用可传的上限 */
+    uint32_t present;       /* 1 = 块设备可用 */
 };
 
 /* SYS_CPU_FEATURES 返回位。用户程序据此选择 SSE4.2 / SSE3 / 标量实现。 */

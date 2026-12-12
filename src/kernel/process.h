@@ -204,6 +204,68 @@ int process_fd_selftest(void);
 /* Ring3 地基自测：能力位拦截越权、进程邮箱收发与队列上限。 */
 int process_ring3_selftest(void);
 
+/* ============================================================
+ * Ring3 服务宿主与守护（Track 01）
+ * ------------------------------------------------------------
+ * 一个服务就是"带生命周期策略的 ring3 进程"：
+ *   - 内核登记镜像、能力位与重启上限，进程只能靠 SYS_* 原语访问
+ *     硬件（CAP_BLK 块设备 / CAP_NET 网卡 / CAP_GPU 帧缓冲）；
+ *   - 由 shell / GUI 的空闲轮转驱动，每轮一个时间片，常驻进程
+ *     不会因为时间预算被杀掉；
+ *   - 崩溃或非零退出后延迟 PROC_SVC_RESTART_MS 重启，超过上限
+ *     标记 FAILED 并留下审计记录；正常退出视为一次性任务；
+ *   - 每次重启都新建进程，崩溃进程的句柄、邮箱与能力位不会被复用。
+ * ============================================================ */
+
+#define PROC_SVC_MAX           8
+#define PROC_SVC_NAME_MAX      24
+#define PROC_SVC_RESTART_MS    600u    /* 崩溃后的重启延迟（验收线 < 2s） */
+#define PROC_SVC_MAX_RESTARTS  5u
+#define PROC_SVC_RUN_TICKS     3u      /* 单次轮转给一个服务的时间片 */
+
+enum {
+    PROC_SVC_FREE = 0,
+    PROC_SVC_STOPPED,
+    PROC_SVC_RUNNING,
+    PROC_SVC_FAILED
+};
+
+struct ProcServiceInfo {
+    char     name[PROC_SVC_NAME_MAX];
+    int      state;
+    int      pid;
+    uint32_t caps;
+    uint32_t starts;
+    uint32_t restarts;
+    uint32_t max_restarts;
+    uint32_t last_status;
+    uint64_t restarted_at_ms;
+};
+
+/* 登记一个服务（同名只允许登记一次）。返回 0 = 成功。 */
+int process_service_register(const char *name, const unsigned char *image,
+                             uint32_t len, uint32_t caps,
+                             uint32_t max_restarts);
+
+/* 启动 / 停止服务。start 会把重启计数清零后重新拉起。 */
+int process_service_start(const char *name);
+int process_service_stop(const char *name);
+
+/* 空闲轮转：回收已退出/崩溃的服务、按延迟重启、给存活服务一个时间片。
+ * 返回 1 = 本轮有服务被运行，0 = 没有可运行的服务。 */
+int process_service_poll(void);
+
+/* 导出服务表快照，返回总条数（可能大于 cap）。 */
+int process_service_count(struct ProcServiceInfo *out, int cap);
+
+/* 服务宿主自测：崩溃重启、重启间隔、重启上限、正常退出不重启。 */
+int process_service_selftest(void);
+
+/* 切片式运行：常驻进程各跑一个时间片后交还 CPU，进程保留。
+ * 预算到点返回 PROC_RUN_SLICE_OUT。 */
+#define PROC_RUN_SLICE_OUT (-5)
+int process_run_batch_resume(struct Process **list, int count, uint32_t max_ticks);
+
 /* 运行内嵌的 ring3 演示程序（打印 + 故意野指针）。 */
 int process_run_usertest(void);
 

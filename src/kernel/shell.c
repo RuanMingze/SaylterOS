@@ -792,6 +792,8 @@ static const char *help_text[] = {
     "  usertest                        Run the ring3 demo (print + fault, no BSOD)",
     "  fdtest                          File handle isolation + ring3 file syscalls",
     "  ring3test                       Capability bits, process mailbox, IPC limits",
+    "  svc [list|start|stop|test] <n>  Ring3 service host: list, control, self-test",
+    "  svctest                         Service supervisor self-test (crash + restart)",
     "  schedtest                       Preemptive multiprocess test (spin/talk/crash)",
     "  smpusertest                     Run user processes on all CPU cores (Phase 10)",
     "  guibench [n]                    Measure VBE present latency (full frame + rect)",
@@ -1072,6 +1074,9 @@ static void readline(char *buf, int maxlen, uint16_t prompt_x) {
             tty_tick();
             /* 排空 ACPICA 的延迟调用（notify / GPE 后续处理） */
             acpica_drain_deferred();
+            /* ring3 常驻服务：命令行空闲时给它们一个时间片，崩溃由
+             * 守护策略在下一轮拉起。没有登记服务时立即返回。 */
+            process_service_poll();
             /* 电源键：优先走 ACPI fixed event（由 SCI 送达），
              * 没有 fixed event 时才回退到 PM1_STS 轮询。 */
             {
@@ -1375,7 +1380,7 @@ static const char *builtin_cmds[] = {
     "mkdir","rmdir","rm","del","df","nano","edit","vizcormin","app","cat","run","bg","kill","gui","ime","version","uname","systeminfo","whoami","date","mem","linktest",
     "reboot","poweroff","shutdown","halt","acpi","powercfg","bootmode","mouse","ps","smp","cpu",
     "useradd","passwd","su","logout","chmod","chown",
-    "proc","procselftest","usertest","fdtest","ring3test","vfs","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","serial","runexe","sfc",
+    "proc","procselftest","usertest","fdtest","ring3test","svc","svctest","vfs","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","serial","runexe","sfc",
     "ip","ifconfig","curl","ping","nslookup", 0
 };
 
@@ -3831,6 +3836,93 @@ static void cmd_ring3test(const char *args) {
     process_ring3_selftest();
 }
 
+static const char *svc_state_name(int state) {
+    switch (state) {
+    case 1:  return "stopped";
+    case 2:  return "running";
+    case 3:  return "failed";
+    default: return "free";
+    }
+}
+
+/* svc：ring3 服务宿主。
+ *   svc              列出服务表
+ *   svc start <name> 启动（重置崩溃计数）
+ *   svc stop <name>  停止
+ *   svc test         跑守护策略自测 */
+static void cmd_svc(const char *args) {
+    if (!process_ready()) {
+        printk("svc: process subsystem not initialized\n");
+        return;
+    }
+
+    const char *sub = args;
+    while (sub && (*sub == ' ' || *sub == '\t')) sub++;
+
+    if (sub && *sub) {
+        if (cmd_strncmp(sub, "test", 4) == 0) {
+            process_service_selftest();
+            return;
+        }
+        if (cmd_strncmp(sub, "start", 5) == 0) {
+            const char *name = sub + 5;
+            while (*name == ' ' || *name == '\t') name++;
+            if (!*name) {
+                printk("usage: svc start <name>\n");
+                return;
+            }
+            if (process_service_start(name) != 0) {
+                printk("svc: no such service '%s'\n", name);
+            }
+            return;
+        }
+        if (cmd_strncmp(sub, "stop", 4) == 0) {
+            const char *name = sub + 4;
+            while (*name == ' ' || *name == '\t') name++;
+            if (!*name) {
+                printk("usage: svc stop <name>\n");
+                return;
+            }
+            if (process_service_stop(name) != 0) {
+                printk("svc: no such service '%s'\n", name);
+            }
+            return;
+        }
+        if (cmd_strncmp(sub, "list", 4) != 0) {
+            printk("usage: svc [list|start <name>|stop <name>|test]\n");
+            return;
+        }
+    }
+
+    struct ProcServiceInfo info[8];
+    int n = process_service_count(info, 8);
+
+    printk("SERVICES  %d registered\n", n);
+    if (n == 0) {
+        printk("  (none) - kernel services are registered at boot\n");
+        return;
+    }
+    printk("  NAME                 STATE    PID  STARTS  RESTARTS  CAPS\n");
+    for (int i = 0; i < n && i < 8; i++) {
+        printk("  %s", info[i].name);
+        int pad = 21;
+        for (int k = 0; info[i].name[k] && k < 20; k++) pad--;
+        for (int k = 0; k < pad; k++) printk(" ");
+        printk("%s", svc_state_name(info[i].state));
+        printk("  %d  %u  %u/%u  0x%x\n",
+               info[i].pid,
+               (unsigned int)info[i].starts,
+               (unsigned int)info[i].restarts,
+               (unsigned int)info[i].max_restarts,
+               (unsigned int)info[i].caps);
+    }
+}
+
+static void cmd_svctest(const char *args) {
+    (void)args;
+    process_service_selftest();
+}
+
 /* vfs：查看 VFS 后端与页缓存状态。
  * 命中率是判断缓存是否真正生效的唯一依据，所以单独列出来。
  * `vfs test` 会跑一次缓存自测。 */
@@ -4795,6 +4887,8 @@ static int exec_cmd(const char *cmd, char *args) {
     else if (cmd_strcmp(cmd, "usertest") == 0) cmd_usertest(args);
     else if (cmd_strcmp(cmd, "fdtest") == 0) cmd_fdtest(args);
     else if (cmd_strcmp(cmd, "ring3test") == 0) cmd_ring3test(args);
+    else if (cmd_strcmp(cmd, "svc") == 0) cmd_svc(args);
+    else if (cmd_strcmp(cmd, "svctest") == 0) cmd_svctest(args);
     else if (cmd_strcmp(cmd, "vfs") == 0) cmd_vfs(args);
     else if (cmd_strcmp(cmd, "schedtest") == 0) cmd_schedtest(args);
     else if (cmd_strcmp(cmd, "smpusertest") == 0) cmd_smpusertest(args);
