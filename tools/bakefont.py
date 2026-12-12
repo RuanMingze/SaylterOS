@@ -37,7 +37,7 @@ CELL_H_TO_PX = 0.82
 SUPERSAMPLE = 4
 
 # 覆盖率 gamma：1.0 为原样，越小越实。
-ALPHA_GAMMA = 0.85
+ALPHA_GAMMA = 0.9
 
 
 def px_for_cell(cell_h):
@@ -45,10 +45,12 @@ def px_for_cell(cell_h):
 
 
 def dilation_for_cell(cell_h):
-    """返回超采样画布上的 MaxFilter 半径（奇数），1 表示不膨胀。"""
+    """返回超采样画布上的 MaxFilter 半径（奇数），1 表示不膨胀。
+
+    加粗量要克制：4 倍超采样下半径 3 等效原始尺度 0.25 像素，
+    已经能把"发虚"的观感压住；再大一档（0.5 像素）在 16px 宽的
+    单元格里会让笔画挤在一起，终端整屏看起来像加粗黑体。"""
     if cell_h >= 48:
-        return 7
-    if cell_h >= 32:
         return 5
     if cell_h >= 24:
         return 3
