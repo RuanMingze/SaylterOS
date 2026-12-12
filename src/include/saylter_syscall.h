@@ -204,6 +204,26 @@ static inline int saylter_sse_level(uint32_t f) {
     return 0;
 }
 
+/* ============================================================
+ * Windows PE 运行时契约（内核 PE 加载器 ↔ peruntime.dll）
+ * ------------------------------------------------------------
+ * 这几条不是系统调用，而是两边必须一致的布局约定。放进共享头文件
+ * 是为了避免"加载器按 32 项分配、shim 按 64 项索引"这种只会在
+ * 运行时才暴露的错位。
+ *
+ *   TEB + 0x58   ThreadLocalStoragePointer → SAYLTER_PE_TLS_SLOTS 项的
+ *                uint64 数组，每线程一份；peruntime 的 TlsAlloc /
+ *                TlsGetValue / TlsSetValue / TlsFree 直接读写它。
+ *   TEB + 0x68   LastErrorValue，GetLastError / SetLastError 的后端。
+ *
+ * 与真实 Win64 TEB 的字段偏移完全一致，所以将来把 .NET 或 COM 的
+ * 运行库塞进来时，它们按 Windows 布局读 TEB 也能读对。
+ * ============================================================ */
+
+/* 每线程可用的 TLS 索引数。Windows 保证 TLS_MINIMUM_AVAILABLE = 64，
+ * ucrt 自己只用其中 1~2 项，其余留给程序。 */
+#define SAYLTER_PE_TLS_SLOTS 64
+
 /* SYS_FB_MAP 的返回结构。内核写入用户地址空间，用户程序只读。 */
 struct SaylterFbInfo {
     uint64_t va;        /* 帧缓冲在当前进程中的用户虚拟地址 */

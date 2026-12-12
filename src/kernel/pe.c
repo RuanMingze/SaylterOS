@@ -16,6 +16,7 @@
 #include "mem.h"
 #include "tty.h"
 #include "bsod.h"
+#include "saylter_syscall.h"
 
 /* 构建期内嵌（build.ps1 用 objcopy 生成） */
 extern const unsigned char peruntime_pe_blob[];
@@ -391,12 +392,37 @@ static int pe_apply_relocs(struct Process *p, const struct PeInfo *pi,
     return 1;
 }
 
+/* 一条缺失导入最多打印多少行。真实工具可能一次缺几十个 API，刷屏会把
+ * 崩溃现场的关键行冲出串口缓冲区，所以超出部分只给总数。 */
+#define PE_IMPORT_REPORT_MAX 24
+
+struct PeImportStats {
+    uint32_t dlls;       /* 导入描述符（DLL）数 */
+    uint32_t symbols;    /* 导入符号总数 */
+    uint32_t resolved;   /* 成功绑定 */
+    uint32_t missing;    /* 未找到（含序号导入与损坏项） */
+};
+
+static void pe_report_missing(const char *dll, const char *name) {
+    kserial_puts("[PE] missing import ");
+    kserial_puts(dll);
+    kserial_puts("!");
+    kserial_puts(name);
+    kserial_puts("\r\n");
+}
+
+/* 按序解析整张导入表：把每个 DLL 的每个 thunk 都过一遍，缺失的统一
+ * 报告完再判定失败。以前遇到第一个缺失就 return 0，导致"缺 A 修好
+ * 才发现还缺 B"的来回拉锯，也看不到真实工具到底需要多少 API。 */
 static int pe_resolve_imports(struct Process *p, const struct PeInfo *pi,
                               uint64_t load_base) {
     if (!pi->import_rva || pi->import_size == 0) return 1;
 
     uint32_t img = pi->size_of_image;
     uint32_t desc = pi->import_rva;
+    struct PeImportStats st;
+    for (uint32_t i = 0; i < sizeof(st); i++) ((uint8_t *)&st)[i] = 0;
+
     for (uint32_t guard = 0; guard < 64u; guard++, desc += 20u) {
         if (img && desc + 20u > img) break;
         uint32_t oft = pe_read32(p, load_base + desc);
@@ -412,35 +438,55 @@ static int pe_resolve_imports(struct Process *p, const struct PeInfo *pi,
         char dll[96];
         if (dll_rva) pe_read_str(p, load_base + dll_rva, dll, sizeof(dll));
         else dll[0] = '\0';
+        st.dlls++;
 
         for (uint32_t i = 0; i < 4096u; i++) {
             uint64_t thunk = pe_read64(p, load_base + oft + i * 8u);
             if (!thunk) break;
+            st.symbols++;
             if (thunk & (1ull << 63)) {
                 kserial_puts("[PE] ordinal import unsupported in ");
                 kserial_puts(dll);
                 kserial_puts("\r\n");
-                return 0;
+                st.missing++;
+                continue;               /* 序号导入解析不了，但不影响继续盘点 */
             }
             uint32_t name_rva = (uint32_t)thunk;
             if (img && name_rva + 2u >= img) break;
             char name[128];
             if (!pe_read_str(p, load_base + name_rva + 2u, name, sizeof(name))) {
-                continue;
+                kserial_puts("[PE] import name unreadable in ");
+                kserial_puts(dll);
+                kserial_puts("\r\n");
+                st.missing++;
+                break;
             }
             uint64_t addr = pe_resolve(name);
             if (!addr) {
-                kserial_puts("[PE] unresolved import ");
-                kserial_puts(dll);
-                kserial_puts("!");
-                kserial_puts(name);
-                kserial_puts("\r\n");
-                return 0;
+                st.missing++;
+                if (st.missing <= PE_IMPORT_REPORT_MAX) pe_report_missing(dll, name);
+                continue;
             }
+            st.resolved++;
             if (!pe_write64(p, load_base + ft + i * 8u, addr)) return 0;
         }
     }
-    return 1;
+
+    kserial_puts("[PE] imports: ");
+    kserial_dec32(st.symbols);
+    kserial_puts(" symbols / ");
+    kserial_dec32(st.dlls);
+    kserial_puts(" dlls, resolved ");
+    kserial_dec32(st.resolved);
+    kserial_puts(", missing ");
+    kserial_dec32(st.missing);
+    kserial_puts("\r\n");
+    if (st.missing > PE_IMPORT_REPORT_MAX) {
+        kserial_puts("[PE] ");
+        kserial_dec32(st.missing - PE_IMPORT_REPORT_MAX);
+        kserial_puts(" more missing imports not listed\r\n");
+    }
+    return st.missing == 0;
 }
 
 /* ============================================================
@@ -511,6 +557,7 @@ uint64_t pe_load_image(struct Process *p, const void *image, uint32_t len,
 #define USER_PEB_BASE   (USER_BASE + 0x00E01000ull)
 #define USER_PARAM_BASE (USER_BASE + 0x00E02000ull)
 #define USER_STR_BASE   (USER_BASE + 0x00E03000ull)
+#define USER_TLS_BASE   (USER_BASE + 0x00E04000ull)
 
 static int pe_write16(struct Process *p, uint64_t va, uint16_t v) {
     uint8_t b[2];
@@ -550,6 +597,19 @@ static int pe_setup_teb(struct Process *p, const char *name) {
                     USER_STACK_TOP - USER_STACK_SIZE)) return 0;
     if (!pe_write64(p, USER_TEB_BASE + 0x30, USER_TEB_BASE)) return 0;
     if (!pe_write64(p, USER_TEB_BASE + 0x60, USER_PEB_BASE)) return 0;
+
+    /* TLS 槽位表：TEB+0x58 = ThreadLocalStoragePointer，与真实 Win64
+     * 布局一致。peruntime 的 TlsAlloc/TlsGetValue 通过 gs:0x58 直接
+     * 读写这块数组，所以槽位是"每线程一份"而不是全局共享。
+     * 这里先把整片清零（map_zero 保证页存在），再挂到 TEB 上。 */
+    if (!pe_map_zero(p, USER_TLS_BASE,
+                     SAYLTER_PE_TLS_SLOTS * (uint32_t)sizeof(uint64_t))) {
+        return 0;
+    }
+    if (!pe_write64(p, USER_TEB_BASE + 0x58, USER_TLS_BASE)) return 0;
+
+    /* TEB+0x68 = LastErrorValue：GetLastError / SetLastError 的后端。 */
+    if (!pe_write64(p, USER_TEB_BASE + 0x68, 0)) return 0;
 
     /* PEB */
     if (!pe_write64(p, USER_PEB_BASE + 0x08, USER_BASE)) return 0;

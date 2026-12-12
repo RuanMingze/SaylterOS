@@ -1111,10 +1111,19 @@ static uint64_t sys_write(struct Process *p, uint64_t va, uint64_t len) {
         return (uint64_t)-1;
     }
     const char *s = (const char *)(uintptr_t)va;
-    for (uint64_t i = 0; i < len; i++) {
-        kserial_putchar(s[i]);
+    /* 串口镜像由 tty_putchar 统一负责：镜像开着的时候再直接写一遍
+     * COM1，串口日志里每个字符都会出现两次（程序输出"双打"）。
+     * 只在镜像被 `serial off` 关掉时补一条直写通道，保证自动化脚本
+     * 仍然能从串口日志里读到程序输出。 */
+    if (!tty_serial_mirror()) {
+        for (uint64_t i = 0; i < len; i++) {
+            kserial_putchar(s[i]);
+        }
     }
+    /* 一次 SYS_WRITE 只做一次屏幕回写，避免逐字符 swap 拖慢大段输出。 */
+    tty_begin_batch();
     tty_write(s, (int)len);
+    tty_end_batch();
     return len;
 }
 

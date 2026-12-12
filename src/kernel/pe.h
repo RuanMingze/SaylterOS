@@ -15,6 +15,9 @@
  *   USER_BASE + 8MB      用户栈（process_create 建立）
  *   PE_SHIM_BASE         运行时 shim（16MB 处）
  *   USER_HEAP_BASE       堆起点（32MB 处）
+ *   USER_BASE + 14MB     TEB / PEB / ProcessParameters / 字符串区
+ *   USER_BASE + 14MB+4KB TLS 槽位表（TEB+0x58 指向它，见
+ *                        saylter_syscall.h 的 SAYLTER_PE_TLS_SLOTS）
  * ============================================================ */
 
 #ifndef PE_H

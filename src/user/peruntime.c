@@ -545,8 +545,87 @@ void _assert_fail(const char *msg) { (void)msg; exit(3); }
 
 /* ---------------- Win32 base ---------------- */
 
-unsigned long GetLastError(void) { return 0; }
-void SetLastError(unsigned long e) { (void)e; }
+/* ---------------- TLS 与 LastError ----------------
+ * 内核 PE 加载器在 TEB+0x58 挂了一块 SAYLTER_PE_TLS_SLOTS 项的 uint64
+ * 数组，TEB+0x68 是 LastErrorValue，偏移与真实 Win64 TEB 完全一致。
+ * ring3 里 GS 基址就是 TEB，所以这里一条 gs 访问就能取到"当前线程"的
+ * 槽位表——不是全局静态数组，多线程时每个 TEB 各自一份。
+ *
+ * 槽位占用位图 g_tls_used 放在 shim 的 .data 里：shim 是每个进程独立
+ * 映射的一份镜像，所以进程 A 分配的索引不会泄露给进程 B。 */
+
+static uint64_t *tls_slots(void) {
+    uint64_t *slots;
+    __asm__ volatile ("movq %%gs:0x58, %0" : "=r"(slots));
+    return slots;
+}
+
+unsigned long GetLastError(void) {
+    uint64_t v;
+    __asm__ volatile ("movq %%gs:0x68, %0" : "=r"(v));
+    return (unsigned long)v;
+}
+
+void SetLastError(unsigned long e) {
+    __asm__ volatile ("movq %0, %%gs:0x68" :: "r"((uint64_t)e) : "memory");
+}
+
+#define TLS_OUT_OF_INDEXES 0xFFFFFFFFul
+#define ERROR_NO_MORE_ITEMS 259ul
+#define ERROR_INVALID_PARAMETER 87ul
+
+static unsigned char g_tls_used[(SAYLTER_PE_TLS_SLOTS + 7) / 8];
+
+unsigned long TlsAlloc(void) {
+    uint64_t *slots = tls_slots();
+    for (unsigned long i = 0; i < SAYLTER_PE_TLS_SLOTS; i++) {
+        unsigned char bit = (unsigned char)(1u << (i & 7u));
+        if (g_tls_used[i >> 3] & bit) continue;
+        g_tls_used[i >> 3] |= bit;
+        if (slots) slots[i] = 0;
+        SetLastError(0);
+        return i;
+    }
+    SetLastError(ERROR_NO_MORE_ITEMS);
+    return TLS_OUT_OF_INDEXES;
+}
+
+int TlsFree(unsigned long idx) {
+    if (idx >= SAYLTER_PE_TLS_SLOTS) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    uint64_t *slots = tls_slots();
+    if (slots) slots[idx] = 0;
+    g_tls_used[idx >> 3] &= (unsigned char)~(1u << (idx & 7u));
+    SetLastError(0);
+    return 1;
+}
+
+void *TlsGetValue(unsigned long idx) {
+    if (idx >= SAYLTER_PE_TLS_SLOTS) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    uint64_t *slots = tls_slots();
+    SetLastError(0);
+    return slots ? (void *)(uintptr_t)slots[idx] : 0;
+}
+
+int TlsSetValue(unsigned long idx, void *val) {
+    if (idx >= SAYLTER_PE_TLS_SLOTS) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    uint64_t *slots = tls_slots();
+    if (!slots) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    slots[idx] = (uint64_t)(uintptr_t)val;
+    SetLastError(0);
+    return 1;
+}
 int IsDebuggerPresent(void) { return 0; }
 
 void Sleep(unsigned long ms) {
