@@ -51,6 +51,9 @@ struct VfsDirEntry {
 /* 最大同时打开文件数（内核侧，所有进程共享的后端句柄池）。 */
 #define VFS_MAX_OPEN 48
 
+/* 规范化后的路径上限（含结尾 NUL）。 */
+#define VFS_PATH_MAX 128
+
 /* 初始化：注册当前后端、分配页缓存。失败仍返回 0，
  * 但 vfs_ready() 为假时所有接口直接返回失败。 */
 int  vfs_init(void);
@@ -60,6 +63,16 @@ const char *vfs_status(void);
 /* 路径校验：拒绝控制字符、超长与任何 ".." 独立段。
  * 返回 1 = 合法。syscall 层复用它，避免两份规则漂移。 */
 int vfs_path_ok(const char *path);
+
+/* 路径规范化：
+ *   - '/' 与 '\' 都表示目录层级，统一写成 '\'；
+ *   - 折叠重复分隔符、丢弃 "." 段与末尾分隔符；
+ *   - ".." 段直接拒绝（返回 0），不做目录穿越；
+ *   - 保留盘符（C:）与前导分隔符；
+ *   - 文件名里的其它字符（含 '<' '>' '|'）原样保留：SlyzFS 用
+ *     name_len + name[256] 精确记录，不靠分隔符解析文件名。
+ * 返回 1 = 成功，规范化结果写入 out。 */
+int vfs_path_normalize(const char *in, char *out, int cap);
 
 /* 元数据 */
 int vfs_stat(const char *path, struct VfsStat *out);

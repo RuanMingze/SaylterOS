@@ -182,12 +182,6 @@ static void vfs_strcpy(char *dst, const char *src, uint32_t cap) {
     dst[i] = '\0';
 }
 
-static uint32_t vfs_strlen(const char *s) {
-    uint32_t n = 0;
-    while (s[n]) n++;
-    return n;
-}
-
 static uint32_t vfs_hash(const char *s) {
     uint32_t h = 2166136261u;
     while (*s) {
@@ -202,31 +196,96 @@ static uint32_t vfs_hash(const char *s) {
  * 路径校验
  * ============================================================ */
 
-int vfs_path_ok(const char *path) {
-    int len;
-    int seg;
+/* ============================================================
+ * 路径规范化
+ * ------------------------------------------------------------
+ * 文件名由文件系统用长度前缀精确记录，不依赖任何分隔符解析，
+ * 所以 '<' '>' '|' ':' 这些字符都可以出现在文件名里。
+ *
+ * 但 '/' 与 '\' 永远是层级分隔符：这是可读性的底线。指向不存在
+ * 的目录时由后端报错，绝不会把 "a/b" 当成一个叫 "a/b" 的文件。
+ *
+ * 规则：
+ *   '/' -> '\'、折叠重复分隔符、丢弃 "." 段与末尾分隔符、
+ *   ".." 段直接拒绝、保留盘符与前导分隔符。
+ * ============================================================ */
 
-    if (!path || !path[0]) return 0;
+int vfs_path_normalize(const char *in, char *out, int cap) {
+    int i = 0;
+    int oi = 0;
 
-    len = 0;
-    while (path[len]) {
-        unsigned char c = (unsigned char)path[len];
-        if (c < 0x20u || c == 0x7Fu) return 0;
-        len++;
-        if (len > 120) return 0;
+    if (!in || !out || cap < 2) return 0;
+
+    /* 空路径表示卷根目录。shell 的 cwd 在根处就是空字符串，
+     * 必须映射成 "\" 才能交给后端枚举。 */
+    if (in[0] == '\0') {
+        out[0] = '\\';
+        out[1] = '\0';
+        return 1;
     }
 
-    seg = 0;
-    for (int i = 0; i <= len; i++) {
-        char c = (i < len) ? path[i] : '\\';
+    /* 盘符原样保留，大小写不转换。 */
+    if (((in[0] >= 'A' && in[0] <= 'Z') || (in[0] >= 'a' && in[0] <= 'z'))
+        && in[1] == ':') {
+        out[oi++] = in[0];
+        out[oi++] = ':';
+        i = 2;
+    }
+
+    /* 前导分隔符只保留一个，后续一律按相对层级处理。 */
+    if (in[i] == '\\' || in[i] == '/') {
+        if (oi + 1 >= cap) return 0;
+        out[oi++] = '\\';
+        while (in[i] == '\\' || in[i] == '/') i++;
+    }
+
+    while (in[i]) {
+        unsigned char c = (unsigned char)in[i];
+
+        if (c < 0x20u || c == 0x7Fu) return 0;
+
         if (c == '\\' || c == '/') {
-            if (i - seg == 2 && path[seg] == '.' && path[seg + 1] == '.') {
-                return 0;
-            }
-            seg = i + 1;
+            while (in[i] == '\\' || in[i] == '/') i++;
+            if (!in[i]) break;
+            if (oi + 1 >= cap) return 0;
+            out[oi++] = '\\';
+            continue;
         }
+
+        /* "." 与 ".." 只在成为完整段时才特殊处理。 */
+        if (c == '.' && (in[i + 1] == '\\' || in[i + 1] == '/' || in[i + 1] == '\0')) {
+            i += 1;
+            while (in[i] == '\\' || in[i] == '/') i++;
+            continue;
+        }
+        if (c == '.' && in[i + 1] == '.' &&
+            (in[i + 2] == '\\' || in[i + 2] == '/' || in[i + 2] == '\0')) {
+            return 0;
+        }
+
+        if (oi + 1 >= cap) return 0;
+        out[oi++] = (char)c;
+        i++;
+    }
+
+    /* 丢弃规范化后残留的末尾分隔符（根路径 "\" 除外）。 */
+    if (oi > 1 && out[oi - 1] == '\\') oi--;
+    out[oi] = '\0';
+
+    if (oi == 0) return 0;
+    if (oi == 2 && out[1] == ':') {
+        /* 只有盘符：补一个根分隔符，例如 "C:" -> "C:\" */
+        if (cap < 4) return 0;
+        out[2] = '\\';
+        out[3] = '\0';
     }
     return 1;
+}
+
+int vfs_path_ok(const char *path) {
+    char norm[VFS_PATH_MAX];
+
+    return vfs_path_normalize(path, norm, (int)sizeof(norm));
 }
 
 /* ============================================================
@@ -384,55 +443,73 @@ const char *vfs_status(void) {
  * ============================================================ */
 
 int vfs_stat(const char *path, struct VfsStat *out) {
+    char norm[VFS_PATH_MAX];
+
     if (!g_ready || !path || !out) return 0;
-    if (!vfs_path_ok(path)) return 0;
-    return g_backend->stat(path, out);
+    if (!vfs_path_normalize(path, norm, (int)sizeof(norm))) return 0;
+    return g_backend->stat(norm, out);
 }
 
 int vfs_list(const char *path, struct VfsDirEntry *out, int max) {
+    char norm[VFS_PATH_MAX];
+
     if (!g_ready || !out || max <= 0) return -1;
-    if (!vfs_path_ok(path)) return -1;
-    return g_backend->list(path, out, max);
+    if (!vfs_path_normalize(path, norm, (int)sizeof(norm))) return -1;
+    return g_backend->list(norm, out, max);
 }
 
 /* 所有会改变文件系统内容的操作都让缓存整份失效。
  * 桥接层被绕过直接调用时也会回调这里（见 slyzfs2_bridge.c）。 */
 int vfs_mkdir(const char *path) {
+    char norm[VFS_PATH_MAX];
     int r;
-    if (!g_ready || !vfs_path_ok(path)) return 0;
-    r = g_backend->mkdir(path);
+
+    if (!g_ready || !vfs_path_normalize(path, norm, (int)sizeof(norm))) return 0;
+    r = g_backend->mkdir(norm);
     if (r) vfs_cache_invalidate_all();
     return r;
 }
 
 int vfs_rmdir(const char *path) {
+    char norm[VFS_PATH_MAX];
     int r;
-    if (!g_ready || !vfs_path_ok(path)) return 0;
-    r = g_backend->rmdir(path);
+
+    if (!g_ready || !vfs_path_normalize(path, norm, (int)sizeof(norm))) return 0;
+    r = g_backend->rmdir(norm);
     if (r) vfs_cache_invalidate_all();
     return r;
 }
 
 int vfs_remove(const char *path) {
+    char norm[VFS_PATH_MAX];
     int r;
-    if (!g_ready || !vfs_path_ok(path)) return 0;
-    r = g_backend->remove(path);
+
+    if (!g_ready || !vfs_path_normalize(path, norm, (int)sizeof(norm))) return 0;
+    r = g_backend->remove(norm);
     if (r) vfs_cache_invalidate_all();
     return r;
 }
 
 int vfs_rename(const char *old_path, const char *new_path) {
+    char a[VFS_PATH_MAX];
+    char b[VFS_PATH_MAX];
     int r;
-    if (!g_ready || !vfs_path_ok(old_path) || !vfs_path_ok(new_path)) return 0;
-    r = g_backend->rename(old_path, new_path);
+
+    if (!g_ready) return 0;
+    if (!vfs_path_normalize(old_path, a, (int)sizeof(a))) return 0;
+    if (!vfs_path_normalize(new_path, b, (int)sizeof(b))) return 0;
+
+    r = g_backend->rename(a, b);
     if (r) vfs_cache_invalidate_all();
     return r;
 }
 
 int vfs_create(const char *path) {
+    char norm[VFS_PATH_MAX];
     int r;
-    if (!g_ready || !vfs_path_ok(path)) return 0;
-    r = g_backend->create(path);
+
+    if (!g_ready || !vfs_path_normalize(path, norm, (int)sizeof(norm))) return 0;
+    r = g_backend->create(norm);
     if (r) vfs_cache_invalidate_all();
     return r;
 }
@@ -442,21 +519,21 @@ int vfs_create(const char *path) {
  * ============================================================ */
 
 void *vfs_open(const char *path, const char *mode) {
+    char norm[VFS_PATH_MAX];
     struct VfsFile *f;
     struct VfsStat st;
     void *bh;
     int write_mode;
 
     if (!g_ready || !path || !mode) return 0;
-    if (!vfs_path_ok(path)) return 0;
-    if (vfs_strlen(path) >= sizeof(((struct VfsFile *)0)->path)) return 0;
+    if (!vfs_path_normalize(path, norm, (int)sizeof(norm))) return 0;
 
     write_mode = (mode[0] == 'w' || mode[0] == 'a');
 
     f = vfs_file_alloc();
     if (!f) return 0;
 
-    bh = g_backend->open(path, mode);
+    bh = g_backend->open(norm, mode);
     if (!bh) return 0;
 
     vfs_memzero(f, (uint32_t)sizeof(*f));
@@ -465,13 +542,23 @@ void *vfs_open(const char *path, const char *mode) {
     f->size = 0;
     f->version = 0;
     f->flags = write_mode ? VFS_F_WRITE : VFS_F_READ;
-    vfs_strcpy(f->path, path, (uint32_t)sizeof(f->path));
-    f->path_id = vfs_hash(path);
+    vfs_strcpy(f->path, norm, (uint32_t)sizeof(f->path));
+    f->path_id = vfs_hash(norm);
 
-    if (g_backend->stat(path, &st)) {
+    if (g_backend->stat(norm, &st)) {
         f->size = st.size;
         f->version = st.mtime;
     }
+
+    /* "w" 是截断写入：旧大小不能参与追加定位。
+     * "a" 是追加写入：把偏移对齐到文件末尾，保证 vfs_write 的
+     * seek(pos) 落在末尾而不是从头覆盖。 */
+    if (mode[0] == 'w') {
+        f->size = 0;
+    } else if (mode[0] == 'a' && f->size > 0) {
+        f->pos = f->size;
+    }
+
     f->used = 1;
 
     /* 写模式打开会截断文件：旧缓存必须立刻作废。 */

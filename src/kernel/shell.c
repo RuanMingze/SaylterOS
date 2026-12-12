@@ -77,12 +77,7 @@ struct SlyzDirEntry {
 
 extern int slyzfs_try_mount(void);
 extern int slyzfs_format_and_mount(void);
-extern int slyzfs_mkdir(const char* path);
-extern int slyzfs_rmdir(const char* path);
-extern int slyzfs_list_dir(const char* path, struct SlyzDirEntry* out, int out_max);
-extern int slyzfs_stat(const char* path, struct SlyzDirEntry* out);
-extern int slyzfs_create(const char* path);
-extern int slyzfs_remove(const char* path);
+/* 文件访问统一走 VFS（vfs.h）；下面只保留 VFS 暂未抽象的卷管理接口。 */
 extern int slyzfs_usage(uint32_t* total_clusters, uint32_t* used_clusters,
                         uint32_t* cluster_bytes);
 extern int slyzfs_mklazy(void);
@@ -95,10 +90,11 @@ extern int  slyzfs_chmod(const char* path, int mode);
 extern int  slyzfs_chown(const char* path, int uid);
 extern int  slyzfs_set_protected(const char* path, int on);
 extern int  slyzfs_is_protected(const char* path);
-extern void* slyzfs_open(const char* path, const char* mode);
-extern int slyzfs_read(void* fh, uint8_t* buf, int n);
-extern int slyzfs_write(void* fh, const uint8_t* buf, int n);
-extern void slyzfs_close(void* fh);
+/* open/read/write/close/mkdir/rmdir/remove/create/stat/list 已迁移到 VFS。 */
+
+/* shell 侧目录项转换（实现在文件操作区，这里前置声明给 dir/cat 等使用）。 */
+static int shell_stat_path(const char *path, struct SlyzDirEntry *out);
+static int shell_list_path(const char *path, struct SlyzDirEntry *out, int max);
 #ifdef SAYLTER_VBE
 #include "vbe.h"
 #include "mouse.h"
@@ -1562,7 +1558,7 @@ static void cmd_dir(const char *args) {
 
     /* 目标是普通文件：SlyzFS 的 list_dir 只接受目录，这里提前分流 */
     struct SlyzDirEntry single;
-    if (path[0] != '\0' && slyzfs_stat(path, &single)) {
+    if (path[0] != '\0' && shell_stat_path(path, &single)) {
         if (single.type != SLYZFS_DIR_DIR) {
             printk("File: %s\n", shown);
             printk("  MODE        UID  SIZE  NAME\n");
@@ -1572,7 +1568,7 @@ static void cmd_dir(const char *args) {
         }
     }
 
-    int n = slyzfs_list_dir(path, entries, 128);
+    int n = shell_list_path(path, entries, 128);
     if (n < 0) {
         printk("dir: cannot read '%s' (permission denied or missing)\n", shown);
         return;
@@ -1710,7 +1706,7 @@ static void cmd_cd(const char *args) {
     }
 
     struct SlyzDirEntry ent;
-    if (!slyzfs_stat(target, &ent)) {
+    if (!shell_stat_path(target, &ent)) {
         printk("cd: '%s' does not exist\n", target);
         return;
     }
@@ -1730,7 +1726,7 @@ static void cmd_mkdir(const char *args) {
     }
     char path[SHELL_PATH_MAX];
     shell_resolve_path(path, shell_cwd, args);
-    if (slyzfs_mkdir(path)) {
+    if (vfs_mkdir(path)) {
         printk("mkdir: '%s' created\n", path);
     } else {
         printk("mkdir: cannot create '%s'\n", path);
@@ -1744,7 +1740,7 @@ static void cmd_rmdir(const char *args) {
     }
     char path[SHELL_PATH_MAX];
     shell_resolve_path(path, shell_cwd, args);
-    if (slyzfs_rmdir(path)) {
+    if (vfs_rmdir(path)) {
         printk("rmdir: '%s' removed\n", path);
     } else {
         printk("rmdir: cannot remove '%s'\n", path);
@@ -1767,7 +1763,7 @@ static int rm_remove_target(const char *target, int force) {
     }
 
     struct SlyzDirEntry ent;
-    if (!slyzfs_stat(path, &ent)) {
+    if (!shell_stat_path(path, &ent)) {
         /* 路径不存在：-f 下保持静默，和 Unix rm 的行为一致 */
         if (!force) {
             printk("rm: cannot remove '%s': no such file or directory\n", path);
@@ -1788,7 +1784,7 @@ static int rm_remove_target(const char *target, int force) {
         }
     }
 
-    if (!slyzfs_remove(path)) {
+    if (!vfs_remove(path)) {
         /* stat 已确认条目存在且是文件，remove 失败只可能是父目录写权限不足 */
         printk("rm: '%s': permission denied\n", path);
         return 0;
@@ -1910,13 +1906,13 @@ static void cmd_edit(const char *args) {
     /* 已存在的文件先试读打开：这样能在进入全屏界面之前就拒绝无权限的文件，
      * 而不是让用户编辑半天后在保存时才失败。 */
     struct SlyzDirEntry probe_ent;
-    if (slyzfs_stat(path, &probe_ent)) {
-        void *probe = slyzfs_open(path, "r");
+    if (shell_stat_path(path, &probe_ent)) {
+        void *probe = vfs_open(path, "r");
         if (!probe) {
             printk("nano: %s: permission denied\n", path);
             return;
         }
-        slyzfs_close(probe);
+        vfs_close(probe);
     }
 
     int rc = 0;
@@ -1993,7 +1989,7 @@ static void cmd_vizcormin(const char *args) {
         }
         struct SlyzDirEntry probe;
         for (uint32_t i = 0; i < sizeof(probe); i++) ((uint8_t *)&probe)[i] = 0;
-        if (!slyzfs_stat(path, &probe)) {
+        if (!shell_stat_path(path, &probe)) {
             printk("vizcormin: %s: no such file\n", path);
             return;
         }
@@ -2080,7 +2076,7 @@ static void cmd_cat(const char *args) {
     }
 
     struct SlyzDirEntry ent;
-    if (!slyzfs_stat(path, &ent)) {
+    if (!shell_stat_path(path, &ent)) {
         printk("cat: %s: no such file\n", path);
         return;
     }
@@ -2089,7 +2085,7 @@ static void cmd_cat(const char *args) {
         return;
     }
 
-    void *fh = slyzfs_open(path, "r");
+    void *fh = vfs_open(path, "r");
     if (!fh) {
         /* 前面已用 stat 确认条目存在且不是目录，open 失败只可能是权限 */
         printk("cat: %s: permission denied\n", path);
@@ -2097,24 +2093,39 @@ static void cmd_cat(const char *args) {
     }
 
     uint8_t chunk[512];
+    char line[128];
+    int line_len = 0;
     int total = 0;
     int ended_with_newline = 1;
     int n;
-    while ((n = slyzfs_read(fh, chunk, (int)sizeof(chunk))) > 0) {
+
+    /* 内容必须经过 printk 输出，不能直写 tty：
+     * 输出重定向靠 tty_set_output_hook 截获 printk，直写屏幕的内容
+     * 既进不了文件，也会在重定向时把屏幕打乱。 */
+    while ((n = vfs_read(fh, chunk, (int)sizeof(chunk))) > 0) {
         for (int i = 0; i < n; i++) {
             char c = (char)chunk[i];
             /* CRLF 文本只保留 '\n'，否则屏幕上每行之间会多出空行 */
             if (c == '\r') continue;
-            tty_putchar_vga(c);
+            line[line_len++] = c;
+            if (c == '\n' || line_len >= (int)sizeof(line) - 1) {
+                line[line_len] = '\0';
+                printk("%s", line);
+                line_len = 0;
+            }
             total++;
             ended_with_newline = (c == '\n');
         }
     }
-    slyzfs_close(fh);
+    if (line_len > 0) {
+        line[line_len] = '\0';
+        printk("%s", line);
+    }
+    vfs_close(fh);
 
     /* 文件末尾没有换行时补一个，避免下一条输出粘在最后一行行尾 */
     if (!ended_with_newline) {
-        tty_putchar_vga('\n');
+        printk("\n");
     }
 
     kserial_puts("[cat] ");
@@ -2272,7 +2283,7 @@ static int slyz_fs_read(struct SlyzVm *vm, const char *path, struct SlyzVal *ret
     char full[SHELL_PATH_MAX];
     slyz_path_of(path, full);
 
-    void *fh = slyzfs_open(full, "r");
+    void *fh = vfs_open(full, "r");
     if (!fh) {
         slyz_ret_nil(ret);
         return 0;
@@ -2280,12 +2291,12 @@ static int slyz_fs_read(struct SlyzVm *vm, const char *path, struct SlyzVal *ret
 
     int total = 0;
     while (total < (int)sizeof(slyz_text_buf) - 1) {
-        int n = slyzfs_read(fh, slyz_text_buf + total,
+        int n = vfs_read(fh, slyz_text_buf + total,
                             (int)sizeof(slyz_text_buf) - 1 - total);
         if (n <= 0) break;
         total += n;
     }
-    slyzfs_close(fh);
+    vfs_close(fh);
 
     slyz_text_buf[total] = '\0';
     if (!slyz_ret_str(vm, ret, (const char *)slyz_text_buf, total)) {
@@ -2298,16 +2309,16 @@ static int slyz_fs_write(const char *path, const char *text, int len) {
     char full[SHELL_PATH_MAX];
     slyz_path_of(path, full);
 
-    void *fh = slyzfs_open(full, "w");
+    void *fh = vfs_open(full, "w");
     if (!fh) return -1;
 
     int written = 0;
     while (written < len) {
-        int n = slyzfs_write(fh, (const uint8_t *)text + written, len - written);
+        int n = vfs_write(fh, (const uint8_t *)text + written, len - written);
         if (n <= 0) break;
         written += n;
     }
-    slyzfs_close(fh);
+    vfs_close(fh);
 
     return written == len ? written : -1;
 }
@@ -2317,7 +2328,7 @@ static int slyz_fs_list(struct SlyzVm *vm, const char *path, struct SlyzVal *ret
     slyz_path_of(path, full);
 
     static struct SlyzDirEntry entries[64];
-    int n = slyzfs_list_dir(full, entries, 64);
+    int n = shell_list_path(full, entries, 64);
     if (n < 0) n = 0;
 
     if (!slyz_ret_arr(vm, ret, n)) return -1;
@@ -2342,11 +2353,11 @@ static int slyz_fs_list(struct SlyzVm *vm, const char *path, struct SlyzVal *ret
 static int slyz_cfg_get(const char *key, char *out, int cap) {
     out[0] = '\0';
 
-    void *fh = slyzfs_open(SYSTEM_CFG_PATH, "r");
+    void *fh = vfs_open(SYSTEM_CFG_PATH, "r");
     if (!fh) return 0;
 
-    int n = slyzfs_read(fh, slyz_text_buf, (int)sizeof(slyz_text_buf) - 1);
-    slyzfs_close(fh);
+    int n = vfs_read(fh, slyz_text_buf, (int)sizeof(slyz_text_buf) - 1);
+    vfs_close(fh);
     if (n <= 0) return 0;
     slyz_text_buf[n] = '\0';
 
@@ -2565,7 +2576,7 @@ static int slyz_host_sys(struct SlyzVm *vm, uint16_t id,
             char full[SHELL_PATH_MAX];
             slyz_path_of(slyz_arg_text(args, argc, 0), full);
             struct SlyzDirEntry ent;
-            slyz_ret_int(ret, slyzfs_stat(full, &ent) ? 1 : 0);
+            slyz_ret_int(ret, shell_stat_path(full, &ent) ? 1 : 0);
             return 0;
         }
 
@@ -2575,14 +2586,14 @@ static int slyz_host_sys(struct SlyzVm *vm, uint16_t id,
         case SLE_SYS_FS_REMOVE: {
             char full[SHELL_PATH_MAX];
             slyz_path_of(slyz_arg_text(args, argc, 0), full);
-            slyz_ret_int(ret, slyzfs_remove(full) ? 0 : -1);
+            slyz_ret_int(ret, vfs_remove(full) ? 0 : -1);
             return 0;
         }
 
         case SLE_SYS_FS_MKDIR: {
             char full[SHELL_PATH_MAX];
             slyz_path_of(slyz_arg_text(args, argc, 0), full);
-            slyz_ret_int(ret, slyzfs_mkdir(full) ? 0 : -1);
+            slyz_ret_int(ret, vfs_mkdir(full) ? 0 : -1);
             return 0;
         }
 
@@ -2838,7 +2849,7 @@ static int try_run_slyz_by_name(const char *name) {
         }
 
         struct SlyzDirEntry ent;
-        if (!slyzfs_stat(path, &ent)) continue;
+        if (!shell_stat_path(path, &ent)) continue;
         if (ent.type == SLYZFS_DIR_DIR || ent.size == 0) continue;
         if (ent.size > SLYZ_MAX_FILE) {
             printk("run: image is too large (max %u bytes)\n", (unsigned)SLYZ_MAX_FILE);
@@ -2851,7 +2862,7 @@ static int try_run_slyz_by_name(const char *name) {
             return 2;
         }
 
-        void *fh = slyzfs_open(path, "r");
+        void *fh = vfs_open(path, "r");
         if (!fh) {
             kfree(buf);
             continue;
@@ -2859,11 +2870,11 @@ static int try_run_slyz_by_name(const char *name) {
 
         int total = 0;
         while (total < (int)ent.size) {
-            int n = slyzfs_read(fh, buf + total, (int)ent.size - total);
+            int n = vfs_read(fh, buf + total, (int)ent.size - total);
             if (n <= 0) break;
             total += n;
         }
-        slyzfs_close(fh);
+        vfs_close(fh);
 
         if (total <= 0) {
             kfree(buf);
@@ -3056,6 +3067,173 @@ static void cmd_mouse(char *args) {
     printk("mouse: usage: mouse on|off\n");
 }
 static void cmd_echo(const char *args)  { printk("%s\n", args); }
+
+/* ============================================================
+ * shell 侧文件访问：统一走 VFS
+ * ------------------------------------------------------------
+ * shell 的目录项结构 struct SlyzDirEntry 是 280 字节布局，VFS 的
+ * 公共结构 VfsDirEntry 是 120 字节。这里做一层转换，让 shell 的
+ * 显示代码保持原样，同时所有访问都经过 VFS 的路径规范化与页缓存。
+ *
+ * 迁移后 shell 不再直接调用 slyzfs_open/read/write/stat/list，
+ * 只保留卷管理类接口（usage/mklazy/chmod/chown/...）。
+ * ============================================================ */
+
+static void shell_zero(void *dst, uint32_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    for (uint32_t i = 0; i < n; i++) d[i] = 0;
+}
+
+static int shell_stat_path(const char *path, struct SlyzDirEntry *out) {
+    struct VfsStat st;
+
+    if (!out) return 0;
+    shell_zero(out, (uint32_t)sizeof(*out));
+
+    if (!vfs_stat(path, &st)) return 0;
+
+    out->type = (uint8_t)st.type;
+    out->size = st.size;
+    out->mode = (uint16_t)st.mode;
+    out->modified_ts = st.mtime;
+
+    {
+        int n = 0;
+        while (st.name[n] && n < (int)sizeof(out->name) - 1) {
+            out->name[n] = st.name[n];
+            n++;
+        }
+        out->name[n] = '\0';
+        out->name_len = (uint16_t)n;
+    }
+    return 1;
+}
+
+static int shell_list_path(const char *path, struct SlyzDirEntry *out, int max) {
+    struct VfsDirEntry *tmp;
+    int n;
+    int i;
+
+    if (!out || max <= 0) return -1;
+
+    tmp = (struct VfsDirEntry *)kmalloc(
+        (uint32_t)(sizeof(struct VfsDirEntry) * (uint32_t)max));
+    if (!tmp) return -1;
+
+    n = vfs_list(path, tmp, max);
+    if (n < 0) {
+        kfree(tmp);
+        return -1;
+    }
+    if (n > max) n = max;
+
+    for (i = 0; i < n; i++) {
+        int k = 0;
+
+        shell_zero(&out[i], (uint32_t)sizeof(out[i]));
+        out[i].type = (uint8_t)tmp[i].type;
+        out[i].size = tmp[i].size;
+        out[i].mode = (uint16_t)tmp[i].mode;
+        out[i].uid = (uint8_t)tmp[i].uid;
+        out[i].gid = (uint8_t)tmp[i].gid;
+        out[i].modified_ts = tmp[i].mtime;
+
+        while (tmp[i].name[k] && k < (int)sizeof(out[i].name) - 1) {
+            out[i].name[k] = tmp[i].name[k];
+            k++;
+        }
+        out[i].name[k] = '\0';
+        out[i].name_len = (uint16_t)k;
+    }
+
+    kfree(tmp);
+    return n;
+}
+
+/* ============================================================
+ * 输出重定向
+ * ------------------------------------------------------------
+ * 识别规则刻意保守，绝不因为重定向解析破坏文件名：
+ *   - '>' 只有出现在 token 起始位置（行首或空白之后）才是操作符；
+ *   - ">>" 追加，">" 覆盖；
+ *   - 目标取 '>' 之后的剩余部分，允许空格分隔；
+ *   - "echo a>b" 里的 '>' 前面是字母，不识别为操作符，整串仍是参数；
+ *   - '<' 不是操作符（本系统没有输入重定向），可以出现在参数里。
+ *
+ * 捕获借 tty_set_output_hook：命令继续调用 printk，字符流向缓冲
+ * 而不是屏幕；命令结束后经 VFS 写入目标文件（共享路径规范化、
+ * 页缓存与失效策略）。
+ * ============================================================ */
+
+#define SHELL_REDIR_BYTES (64u * 1024u)
+
+struct ShellRedir {
+    int  has;
+    int  append;
+    char path[128];
+    char line[256];
+};
+
+static char     g_redir_buf[SHELL_REDIR_BYTES];
+static uint32_t g_redir_len;
+
+static void shell_redir_sink(const char *s, int len) {
+    for (int i = 0; i < len; i++) {
+        if (g_redir_len < SHELL_REDIR_BYTES) {
+            g_redir_buf[g_redir_len++] = s[i];
+        }
+    }
+}
+
+static int shell_parse_redir(const char *in, struct ShellRedir *r) {
+    int i = 0;
+
+    r->has = 0;
+    r->append = 0;
+    r->path[0] = '\0';
+    r->line[0] = '\0';
+    if (!in) return 0;
+
+    while (in[i]) {
+        int token_start = (i == 0) || in[i - 1] == ' ' || in[i - 1] == '\t';
+
+        if (in[i] == '>' && token_start) {
+            int j = i + 1;
+            int append = 0;
+            int k;
+            int plen;
+            int m;
+
+            if (in[j] == '>') {
+                append = 1;
+                j++;
+            }
+            while (in[j] == ' ' || in[j] == '\t') j++;
+            if (!in[j]) return 0;
+
+            k = j;
+            while (in[k]) k++;
+            while (k > j && (in[k - 1] == ' ' || in[k - 1] == '\t')) k--;
+
+            plen = k - j;
+            if (plen <= 0 || plen >= (int)sizeof(r->path)) return 0;
+            for (int t = 0; t < plen; t++) r->path[t] = in[j + t];
+            r->path[plen] = '\0';
+
+            m = i;
+            while (m > 0 && (in[m - 1] == ' ' || in[m - 1] == '\t')) m--;
+            if (m <= 0 || m >= (int)sizeof(r->line)) return 0;
+            for (int t = 0; t < m; t++) r->line[t] = in[t];
+            r->line[m] = '\0';
+
+            r->has = 1;
+            r->append = append;
+            return 1;
+        }
+        i++;
+    }
+    return 0;
+}
 
 /* ============================================================
  * dd —— 统一的裸扇区 / 文本读写命令
@@ -3252,7 +3430,7 @@ static void cmd_dd(char *args) {
 
     if (src.kind == DD_SPEC_FILE) {
         shell_resolve_path(src_path, shell_cwd, src.text);
-        src_fh = slyzfs_open(src_path, "r");
+        src_fh = vfs_open(src_path, "r");
         if (!src_fh) {
             printk("dd: cannot open %s\n", src_path);
             return;
@@ -3262,13 +3440,13 @@ static void cmd_dd(char *args) {
         shell_resolve_path(dst_path, shell_cwd, dst.text);
         if (dst_path[0] == '\0') {
             printk("dd: invalid output path\n");
-            if (src_fh) slyzfs_close(src_fh);
+            if (src_fh) vfs_close(src_fh);
             return;
         }
-        dst_fh = slyzfs_open(dst_path, "w");
+        dst_fh = vfs_open(dst_path, "w");
         if (!dst_fh) {
             printk("dd: cannot create %s\n", dst_path);
-            if (src_fh) slyzfs_close(src_fh);
+            if (src_fh) vfs_close(src_fh);
             return;
         }
     }
@@ -3281,7 +3459,7 @@ static void cmd_dd(char *args) {
 
         /* ---- 填充缓冲区 ---- */
         if (src.kind == DD_SPEC_FILE) {
-            int got = slyzfs_read(src_fh, buf, (int)bytes);
+            int got = vfs_read(src_fh, buf, (int)bytes);
             if (got <= 0) break;               /* 读到文件尾 */
             actual = (uint32_t)got;
             for (uint32_t i = actual; i < bytes; i++) buf[i] = 0;
@@ -3319,7 +3497,7 @@ static void cmd_dd(char *args) {
                 : done * bs;
             dd_hexdump(buf, actual, base_addr);
         } else if (dst.kind == DD_SPEC_FILE) {
-            int n = slyzfs_write(dst_fh, buf, (int)actual);
+            int n = vfs_write(dst_fh, buf, (int)actual);
             if (n != (int)actual) {
                 printk("dd: file write failed\n");
                 break;
@@ -3330,14 +3508,14 @@ static void cmd_dd(char *args) {
                     uint32_t lba = dst.sector + (seek + done + b) * sectors_per_block + s;
                     if (lba >= DISK_MAX_SECTORS) {
                         printk("dd: of sector %u out of range\n", (unsigned)lba);
-                        if (src_fh) slyzfs_close(src_fh);
-                        if (dst_fh) slyzfs_close(dst_fh);
+                        if (src_fh) vfs_close(src_fh);
+                        if (dst_fh) vfs_close(dst_fh);
                         return;
                     }
                     if (!blk_write(lba, buf + b * bs + s * 512u)) {
                         printk("dd: write failed at sector %u\n", (unsigned)lba);
-                        if (src_fh) slyzfs_close(src_fh);
-                        if (dst_fh) slyzfs_close(dst_fh);
+                        if (src_fh) vfs_close(src_fh);
+                        if (dst_fh) vfs_close(dst_fh);
                         return;
                     }
                 }
@@ -3348,8 +3526,8 @@ static void cmd_dd(char *args) {
         done += chunk;
     }
 
-    if (src_fh) slyzfs_close(src_fh);
-    if (dst_fh) slyzfs_close(dst_fh);
+    if (src_fh) vfs_close(src_fh);
+    if (dst_fh) vfs_close(dst_fh);
 
     if (!quiet) {
         printk("dd: %u bytes (%u block(s) x %u) done\n",
@@ -3997,7 +4175,7 @@ static void cmd_protect(const char *args) {
     }
 
     struct SlyzDirEntry ent;
-    if (!slyzfs_stat(path, &ent)) {
+    if (!shell_stat_path(path, &ent)) {
         printk("protect: '%s' not found\n", path);
         return;
     }
@@ -4402,7 +4580,7 @@ static void cmd_ps(void)      { task_dump(); }
  * 与 `nano etc\system.cfg` 完全等价，只是提供一个不用进编辑器的快捷入口。 */
 static int find_home_mp3(char *out, int cap) {
     static struct SlyzDirEntry entries[32];
-    int n = slyzfs_list_dir("home\\root", entries, 32);
+    int n = shell_list_path("home\\root", entries, 32);
     if (n < 0) n = 0;
 
     for (int i = 0; i < n; i++) {
@@ -4825,7 +5003,7 @@ void shell_main(void) {
 
     if (mount_ok || fresh_volume) {
         static struct SlyzDirEntry root_entries[32];
-        int root_count = slyzfs_list_dir("", root_entries, 32);
+        int root_count = shell_list_path("", root_entries, 32);
         if (root_count < 0) root_count = 0;
         if (fresh_volume) {
             printk("[OK] SlyzFS formatted: new volume, %d root entries\n", root_count);
@@ -4889,6 +5067,25 @@ void shell_main(void) {
         while (*cmd == ' ' || *cmd == '\t') cmd++;
         if (*cmd == '\0') continue;
 
+        /* 输出重定向：把目标路径摘出来，line 只保留命令本身。
+         * 解析在拆分参数之前完成，所以 "echo Hello > f" 与
+         * "echo Hello>f"（后者不识别为重定向）的行为都可预期。 */
+        struct ShellRedir redir;
+        if (shell_parse_redir(cmd, &redir)) {
+            int n = 0;
+            while (redir.line[n] && n < (int)sizeof(line) - 1) {
+                line[n] = redir.line[n];
+                n++;
+            }
+            line[n] = '\0';
+            cmd = line;
+            while (*cmd == ' ' || *cmd == '\t') cmd++;
+            if (*cmd == '\0') {
+                printk("saylter: 重定向缺少命令\n");
+                continue;
+            }
+        }
+
         /* 切分 cmd + args */
         char *args = cmd;
         while (*args && *args != ' ' && *args != '\t') args++;
@@ -4897,15 +5094,51 @@ void shell_main(void) {
             while (*args == ' ' || *args == '\t') args++;
         }
 
+        /* 重定向目标：先打开文件，再把命令输出导入缓冲。
+         * 打开失败时直接报错，不执行命令。 */
+        void *rfh = 0;
+        if (redir.has) {
+            rfh = vfs_open(redir.path, redir.append ? "a" : "w");
+            if (!rfh) {
+                printk("saylter: 无法写入 '%s'：路径不存在或没有权限\n", redir.path);
+                continue;
+            }
+            g_redir_len = 0;
+            tty_set_output_hook(shell_redir_sink);
+        }
+
         /* 先查内置命令：内置命令必须优先响应。
          * 若先扫描磁盘查找同名 .slyz 可执行文件，每条命令都要遍历数万个扇区，
          * 在 9600 波特率串口下会表现为"任意命令都卡死"。 */
         int rc = exec_cmd(cmd, args);
-        if (rc == 2) break;
-        if (rc == 1) continue;
+        int found = (rc != 0);
 
         /* 内置没有 → 再尝试作为 .slyz 可执行文件执行 */
-        if (try_run_slyz_by_name(cmd)) continue;
+        if (rc == 0) {
+            if (try_run_slyz_by_name(cmd)) found = 1;
+        }
+
+        /* 重定向收尾必须在任何 break/continue 之前完成，
+         * 否则 hook 会挂着，后续输出全被吞进缓冲。 */
+        if (redir.has) {
+            tty_set_output_hook(0);
+            if (g_redir_len > 0 && rfh) {
+                vfs_write(rfh, g_redir_buf, (int)g_redir_len);
+            }
+            if (rfh) vfs_close(rfh);
+            rfh = 0;
+
+            if (rc == 2) break;
+            if (found) {
+                printk("saylter: %s '%s'（%u 字节）\n",
+                       redir.append ? "追加到" : "写入",
+                       redir.path, (unsigned int)g_redir_len);
+                continue;
+            }
+        } else {
+            if (rc == 2) break;
+            if (found) continue;
+        }
 
         /* 未找到：报告错误并给出最相似命令。
          * 不弹交互式确认——命令写错时直接告诉用户哪里错、
