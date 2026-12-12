@@ -5,7 +5,7 @@
  * SlyzFS v2 本体在 src/fs/slyzfs2.slyz3，用 Slyz v3 编写，由
  * slyz3c --baremetal 编译成 .slys 模块；内核只负责加载与转发。
  *
- * 模块入口遵循 Microsoft x64 ABI：
+ * 模块入口遵循 System V AMD64 ABI：
  *     void *slyzfs_start(SlysFsApi *api);
  * 返回值是 SlysFsCall 函数指针（5 个 64 位参数）。
  *

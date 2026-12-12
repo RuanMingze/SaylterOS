@@ -76,11 +76,10 @@ struct SlysKernelApi {
 
 /* 内核错误码约定：POSIX 段返回 -errno（如 -2 = -ENOENT）。 */
 
-/* ---- 跨 ABI 调用桥 ----
- * 内核用 MinGW（Microsoft x64 ABI）编译，本模块用 x86_64-elf
- * （SysV ABI）编译。所有通过 SlysKernelApi 函数指针发起的调用都必须
- * 经过 port/msabi.s 的 thunk，否则参数会落在错误的寄存器里：
- * SysV 第一个参数在 rdi，MS 第一个参数在 rcx。 */
+/* ---- API 调用转发 ----
+ * 内核与模块现在同为 System V AMD64 ABI。这些函数保留下来是为了
+ * 让所有经过 SlysKernelApi 函数指针的调用点集中在一处（msabi.s），
+ * 内部只做"把 fn 从第一个参数位挪走再跳转"，不再需要跨 ABI 重排。 */
 long __slyz_api_call0(const void *fn);
 long __slyz_api_call1(const void *fn, long a1);
 long __slyz_api_call2(const void *fn, long a1, long a2);

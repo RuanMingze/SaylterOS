@@ -9,11 +9,12 @@
  *      flat binary，加载后程序头已不存在；
  *   3. 用 setjmp/longjmp 把 exit/_Exit 变成"从入口返回"，让内核
  *      在模块调用结束后继续运行，而不是停机；
- *   4. 把内核 API 的 Win64 调用约定桥接到本模块的 SysV 约定。
+ *   4. 保持与内核一致的 System V AMD64 调用约定（模块与内核现在
+ *      使用同一套 ABI，msabi.s 只保留函数指针转发的薄壳）。
  *
- * 导出入口是 port/msabi.s 里的 slyzposix_entry：内核按 Microsoft
- * x64 ABI 把 SlysKernelApi* 放在 rcx，汇编跳板把它搬到 rdi 后进入
- * 这里的 slyz_entry_sysv。
+ * 导出入口是 port/msabi.s 里的 slyzposix_entry：内核按 System V
+ * AMD64 ABI 把 SlysKernelApi* 放在 rdi，跳板直接进入这里的
+ * slyz_entry_sysv。
  * ============================================================ */
 
 #include <stdint.h>
@@ -47,8 +48,8 @@ extern char __tls_end[];
 static struct tls_module main_tls;
 static unsigned char tls_area[SLYZ_TLS_AREA_BYTES];
 
-/* -DSLYZ_TRACE=1 时把启动阶段打到串口。内核 API 是 Win64 ABI，
- * 所以这里也必须走 msabi.s 的 thunk。 */
+/* -DSLYZ_TRACE=1 时把启动阶段打到串口。内核 API 与模块同为 SysV
+ * ABI，这里仍统一走 msabi.s 的转发壳，保持调用点集中。 */
 #ifdef SLYZ_TRACE
 #define SLYZ_LOG(s) do { const struct SlysKernelApi *a_ = __slyz_api(); \
                          if (a_ && a_->log) { \
@@ -102,7 +103,7 @@ void __slyz_exit_to_host(int status)
 static uintptr_t bootstrap[32];
 static char arg0[] = "app";
 
-/* 真正的 SysV 入口；slyzposix_entry（msabi.s）负责 ABI 转换后跳到这里。 */
+/* 真正的 SysV 入口；slyzposix_entry（msabi.s）直接跳到这里。 */
 void *slyz_entry_sysv(const struct SlysKernelApi *api)
 {
     if (!api || api->version < SLYZ_POSIX_ABI) return 0;

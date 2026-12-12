@@ -168,7 +168,7 @@ int task_spawn(const char *name, void (*entry)(void), uint32_t quota) {
      *   pad, trampoline, rbp, rbx, rdi, rsi, r12, r13, r14, r15
      * task_switch 恢复时依次 pop r15..rbp，最后 ret 跳到 trampoline；
      * 多垫一个 qword 让 trampoline 入口 rsp % 16 == 8，
-     * 符合 Win64 函数入口约定（返回地址占 8 字节）。 */
+     * 符合 SysV 函数入口约定（返回地址占 8 字节）。 */
     uint64_t *top = (uint64_t *)(g_stacks[id] + TASK_STACK_SIZE);
     *(--top) = 0;                                       /* pad */
     *(--top) = (uint64_t)(uintptr_t)task_trampoline;    /* ret 目标 */

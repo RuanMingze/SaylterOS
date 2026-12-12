@@ -4,9 +4,10 @@
 ; 链接地址由 linker.ld 决定（0x10000，PE image base 64KB 对齐）。
 ; pm.asm 完成长模式切换、页表、64 位 IDT、PIC remap 后跳到这里。
 ;
-; x86_64-w64-mingw32 使用 Win64 调用约定：
+; x86_64-elf gcc 使用 System V AMD64 调用约定：
 ;   - 调用点 RSP 必须 16 字节对齐
-;   - 调用者必须预留 32 字节 shadow space
+;   - 没有 shadow space
+;   - 前六个整型参数在 rdi/rsi/rdx/rcx/r8/r9
 ;   - 符号没有前导下划线
 ; ============================================================
 [BITS 64]
@@ -25,7 +26,7 @@ _start:
     xor ebp, ebp
     cld
 
-    ; shadow space（Win64 要求），同时保持 RSP 16 字节对齐
+    ; 预留 32 字节：保持 16 字节对齐，同时给早期调用留出余量
     sub rsp, 32
 
     ; 清 BSS：4 字节时代遗留的 32 位实现已改为指针宽度循环

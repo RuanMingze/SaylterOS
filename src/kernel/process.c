@@ -2927,6 +2927,7 @@ int process_service_rpc(const char *name, const void *req, uint32_t req_len,
     }
 
     uint64_t deadline = g_uptime_ms + (uint64_t)(timeout_ms ? timeout_ms : 2000u);
+    uint32_t round = 0;
 
     for (;;) {
         uint32_t len = 0;
@@ -2961,6 +2962,9 @@ int process_service_rpc(const char *name, const void *req, uint32_t req_len,
             return SAYLTER_ETIMEDOUT;
         }
         if (g_uptime_ms >= deadline) {
+            printk("[RPC] %s: timeout (%u ms), round %u\n", name,
+                   (unsigned int)(timeout_ms ? timeout_ms : 2000u),
+                   (unsigned int)round);
             rpc_lock_release();
             g_rpc_active[cpu] = 0;
             return SAYLTER_ETIMEDOUT;

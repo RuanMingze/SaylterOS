@@ -855,8 +855,10 @@
         <li class="done">系统调用表补齐：文件句柄、内存映射、IPC、进程生命周期、时间与随机源</li>
         <li class="done">句柄表按进程隔离，句柄不再是全局编号</li>
         <li class="done">进程邮箱 IPC：SYS_PORT_OPEN / SEND / RECV 与 SYS_CAP_GET，定长消息 + 固定深度 + ENOSPC 背压</li>
-        <li class="doing">文件系统服务化：fsd 已在 ring3 加载 SlyzFS 模块并完成挂载，内核 VFS 后端、RPC 与自动回退全部就位；
-          受模块 32 位指针 ABI 限制，路径类调用暂未启用，握手探测失败时保持内核后端（不损坏卷）</li>
+        <li class="done">文件系统服务化：fsd 在 ring3 加载 SlyzFS 模块并完成挂载，内核 VFS 后端、RPC 与自动回退全部就位；
+          根路径 STAT/LIST 握手通过后整体切换到服务后端，<span class="cmd">dir</span> / <span class="cmd">cat</span> / <span class="cmd">mkdir</span> / <span class="cmd">rmdir</span> 全部走 fsd</li>
+        <li class="done">调用约定统一：内核主体、NASM 胶水、.slys 模块与 slyz3c 生成代码全部改用 System V AMD64 ABI，
+          只有 Windows PE（peruntime.dll / slyzc 产物）保留 Microsoft x64 约定</li>
         <li class="done">网络栈下沉：netd 在 ring3 处理 ARP / ICMP / UDP / DNS，内核只做协议号分发与以太帧转发，TCP 保留内核</li>
         <li class="done">图形合成：cmpd 裁剪合并脏矩形后经 SYS_FB_PRESENT 提交，GUI 每帧优先走服务，失败自动回退内核呈现</li>
         <li class="doing">能力模型：能力位已生效（FS / NET / GPU / ADMIN / BLK，越权返回 EPERM），审计日志待补</li>

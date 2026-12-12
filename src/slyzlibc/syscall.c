@@ -24,8 +24,8 @@ static const struct SlysKernelApi *g_api;
 
 long __slyz_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6);
 
-/* 内核是 Win64 ABI，本模块是 SysV ABI：所有 API 调用都必须经过
- * msabi.s 的 thunk，否则第一个参数会落在 rdi，而内核去 rcx 里取。
+/* 内核与模块同为 System V ABI：API 调用统一经过 msabi.s 的转发壳，
+ * 保证所有 SlysKernelApi 调用点只有一处实现。
  * 这一层内联包装把跨 ABI 的细节收在一处。 */
 static inline long api_write(int fd, const void *buf, int len)
 {

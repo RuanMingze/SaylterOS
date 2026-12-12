@@ -42,7 +42,7 @@ if ($Crazy) {
     $dbgDefine += ' -DSAYLTER_CRAZY=1'
 }
 
-$cf = '-ffreestanding -m64 -mabi=ms -nostdlib -nostartfiles -fno-builtin -O0 ' +
+$cf = '-ffreestanding -m64 -nostdlib -nostartfiles -fno-builtin -O0 ' +
       '-Isrc\include -Isrc\include\freestanding ' +
       '-fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables ' +
       '-fno-stack-protector -mno-red-zone ' +
@@ -59,9 +59,13 @@ $cfVbeFast = $cfVbe + ' -O2 -fno-tree-loop-distribute-patterns'
 $cfFastArgs = $cfFast.Split(' ')
 $cfVbeFastArgs = $cfVbeFast.Split(' ')
 
-# SysV x86-64 ABI 用 XMM 传递/返回浮点参数；内核全部代码（含 NASM
-# 胶水与 .slys 模块）沿用 Microsoft x64 ABI（-mabi=ms）。含 float/double
-# 的文件单独启用 SSE2，其余保持 -mno-sse。
+# x86_64-elf-gcc 默认使用 System V AMD64 ABI：整型/指针参数走
+# rdi/rsi/rdx/rcx/r8/r9，浮点参数走 XMM0-7，非易失寄存器为
+# rbx/rbp/r12-r15。内核主体、NASM 胶水（usermode.asm）与 .slys
+# 模块全部按这一套约定编写；只有 Windows PE（peruntime.dll /
+# slyzc 生成的 exe）之所以单独保持 Microsoft x64 ABI，是因为
+# 那是 Windows 二进制的既有格式，用 EFIAPI(ms_abi) 显式标注。
+# 含 float/double 的文件单独启用 SSE2，其余保持 -mno-sse。
 $cfFp = $cf + ' -msse2 -mfpmath=sse -fno-tree-vectorize'
 $cfFpArgs = $cfFp.Split(' ')
 
@@ -331,14 +335,14 @@ foreach ($blobName in $userBlobNames) {
 # 扁平镜像时才会用 0 把静态数组补齐。
 $fsdBin = "$bld\fsd.bin"
 $fsdObj = "$bld\fsd_blob.o"
-$fsdCf = @('-m64','-mabi=ms','-ffreestanding','-nostdlib','-nostartfiles',
+$fsdCf = @('-m64','-ffreestanding','-nostdlib','-nostartfiles',
            '-fno-builtin','-O2','-fno-tree-loop-distribute-patterns',
            '-Isrc\include','-Isrc\include\freestanding',
            '-fno-exceptions','-fno-asynchronous-unwind-tables','-fno-unwind-tables',
            '-fno-stack-protector','-mno-red-zone','-mno-sse','-mno-sse2',
            '-mno-mmx','-mno-3dnow','-mcmodel=large','-fno-pic','-fno-pie',
            '-fcf-protection=none','-Wall','-Wextra')
-$fsdLf = @('-m64','-mabi=ms','-nostdlib','-nostartfiles','-static','-no-pie',
+$fsdLf = @('-m64','-nostdlib','-nostartfiles','-static','-no-pie',
            '-Wl,--build-id=none','-Wl,-z,max-page-size=0x1000',
            '-T','src\services\fsd.ld','-o',"$bld\fsd.elf","$bld\fsd.o")
 & $x64gcc @fsdCf -c -o "$bld\fsd.o" 'src\services\fsd.c' 2>&1
@@ -372,7 +376,7 @@ Write-Host ("  embedded fsd.bin ({0} bytes)" -f (Get-Item $fsdBin).Length)
 # large，只通过 int 0x80 访问网卡帧队列与进程邮箱。
 $netdBin = "$bld\netd.bin"
 $netdObj = "$bld\netd_blob.o"
-$netdLf = @('-m64','-mabi=ms','-nostdlib','-nostartfiles','-static','-no-pie',
+$netdLf = @('-m64','-nostdlib','-nostartfiles','-static','-no-pie',
             '-Wl,--build-id=none','-Wl,-z,max-page-size=0x1000',
             '-T','src\services\fsd.ld','-o',"$bld\netd.elf","$bld\netd.o")
 & $x64gcc @fsdCf -c -o "$bld\netd.o" 'src\services\netd.c' 2>&1
@@ -404,7 +408,7 @@ Write-Host ("  embedded netd.bin ({0} bytes)" -f (Get-Item $netdBin).Length)
 # ---- ring3 合成服务（cmpd，Track 01） ----
 $cmpdBin = "$bld\cmpd.bin"
 $cmpdObj = "$bld\cmpd_blob.o"
-$cmpdLf = @('-m64','-mabi=ms','-nostdlib','-nostartfiles','-static','-no-pie',
+$cmpdLf = @('-m64','-nostdlib','-nostartfiles','-static','-no-pie',
             '-Wl,--build-id=none','-Wl,-z,max-page-size=0x1000',
             '-T','src\services\fsd.ld','-o',"$bld\cmpd.elf","$bld\cmpd.o")
 & $x64gcc @fsdCf -c -o "$bld\cmpd.o" 'src\services\cmpd.c' 2>&1
@@ -522,7 +526,7 @@ Set-Content -LiteralPath $modeFile -Value $buildMode -NoNewline
 
 # 交叉工具链标识：从 ucrt64(PE) 切到 x86_64-elf 后旧对象全部不可复用。
 # 这里只清掉带独立增量逻辑的目录；内核对象由 $forceAll 强制重编。
-$toolchainStamp = 'x86_64-elf-gcc15.2-msabi + i686-elf-gcc15.2'
+$toolchainStamp = 'x86_64-elf-gcc15.2-sysv + i686-elf-gcc15.2'
 $tcFile = "$bld\.toolchain"
 $tcOld = ''
 if (Test-Path $tcFile) {
@@ -668,7 +672,7 @@ foreach ($o in @('entry64','tty','keyboard','mouse','vbe','shell','font16x32','k
 Write-Host '===== link ====='
 # 真正的 x86_64-elf 链接：ELF 符号值就是 linker.ld 的 VMA
 # （_start = 0x100000），不再需要 PE 的 --image-base=0 补丁。
-$elfLinkArgs = @('-m64', '-mabi=ms', '-nostdlib', '-nostartfiles', '-static', '-no-pie',
+$elfLinkArgs = @('-m64', '-nostdlib', '-nostartfiles', '-static', '-no-pie',
                  '-Wl,--build-id=none', '-Wl,-z,max-page-size=0x1000')
 & $x64gcc @elfLinkArgs -o "$bld\kernel.elf" `
     "$bld\entry64.o" "$bld\tty.o" "$bld\keyboard.o" "$bld\mouse.o" `

@@ -61,6 +61,7 @@ global isr_ap_wake
 ; ============================================================
 ; int process_enter(struct Process *p)
 ; ------------------------------------------------------------
+; System V AMD64 ABI：第一个参数在 rdi。
 ; 在调用者的内核栈上压入 iretq 帧并切到 ring 3。
 ; 用户态结束时不会正常返回到这里，而是由
 ; process_abort_to_kernel() 恢复下面保存的内核栈并 ret，
@@ -69,13 +70,15 @@ global isr_ap_wake
 process_enter:
     push rbp
     push rbx
+    push rdi
+    push rsi
     push r12
     push r13
     push r14
     push r15
-    mov [rcx + P_KERNEL_RSP], rsp
+    mov [rdi + P_KERNEL_RSP], rsp
 
-    mov rax, [rcx + P_CR3]
+    mov rax, [rdi + P_CR3]
     mov cr3, rax
 
     ; 用户态数据段。64 位模式下段基址被忽略，但 DPL 检查仍然生效：
@@ -84,11 +87,11 @@ process_enter:
     mov ds, ax
     mov es, ax
 
-    push qword [rcx + P_USER_SS]
-    push qword [rcx + P_USER_RSP]
-    push qword [rcx + P_USER_RFLAGS]
-    push qword [rcx + P_USER_CS]
-    push qword [rcx + P_USER_RIP]
+    push qword [rdi + P_USER_SS]
+    push qword [rdi + P_USER_RSP]
+    push qword [rdi + P_USER_RFLAGS]
+    push qword [rdi + P_USER_CS]
+    push qword [rdi + P_USER_RIP]
 
     ; 用户程序从"上次让出时的完整寄存器上下文"继续：
     ; iretq 不恢复通用寄存器，而服务进程会在任意指令中间被时间片
@@ -96,7 +99,7 @@ process_enter:
     ; callee-saved 与 caller-saved 一起恢复；只恢复 rbp/rbx 会让
     ; 循环里的指针变成 0，下一次解引用直接缺页。
     ; 首次进入时 ctx 全 0，等价于旧版"清零寄存器"的语义。
-    mov r11, rcx
+    mov r11, rdi
     mov rax, [r11 + CTX_RAX]
     mov rbx, [r11 + CTX_RBX]
     mov rdx, [r11 + CTX_RDX]
@@ -117,6 +120,7 @@ process_enter:
 ; ============================================================
 ; void process_abort_to_kernel(struct Process *p, int status)
 ; ------------------------------------------------------------
+; System V AMD64 ABI：p 在 rdi，status 在 esi。
 ; 从系统调用或异常上下文直接终止当前进程：
 ;   1. 切回内核 CR3
 ;   2. 恢复 process_enter 保存的内核栈
@@ -125,20 +129,22 @@ process_enter:
 ; 不返回。
 ; ============================================================
 process_abort_to_kernel:
-    mov rax, [rcx + P_KERNEL_CR3]
+    mov rax, [rdi + P_KERNEL_CR3]
     mov cr3, rax
 
     mov ax, 0x20
     mov ds, ax
     mov es, ax
 
-    mov rsp, [rcx + P_KERNEL_RSP]
-    mov rax, rdx
+    mov rsp, [rdi + P_KERNEL_RSP]
+    mov rax, rsi
 
     pop r15
     pop r14
     pop r13
     pop r12
+    pop rsi
+    pop rdi
     pop rbx
     pop rbp
     sti
@@ -168,7 +174,7 @@ isr_syscall_entry:
     mov rbp, rsp
     and rsp, -16
     sub rsp, 32
-    mov rcx, rbp
+    mov rdi, rbp
     call syscall_dispatch
     mov rsp, rbp
 
@@ -275,7 +281,7 @@ exc_common:
     mov rbp, rsp
     and rsp, -16
     sub rsp, 32
-    mov rcx, rbp
+    mov rdi, rbp
     call exception_dispatch
     mov rsp, rbp
 
@@ -342,7 +348,7 @@ sched_timer_common:
     mov rbp, rsp
     and rsp, -16
     sub rsp, 32
-    mov rcx, rbp
+    mov rdi, rbp
     call sched_timer
     mov rsp, rbp
 
@@ -391,7 +397,7 @@ sched_ipi_common:
     mov rbp, rsp
     and rsp, -16
     sub rsp, 32
-    mov rcx, rbp
+    mov rdi, rbp
     call sched_timer_ipi
     mov rsp, rbp
 

@@ -202,12 +202,6 @@ static void fsd_putdec(uint32_t v) {
     while (i > 0) fsd_putc(b[--i]);
 }
 
-static void fsd_puthex8(uint8_t v) {
-    static const char hex[] = "0123456789abcdef";
-    fsd_putc(hex[(v >> 4) & 0xFu]);
-    fsd_putc(hex[v & 0xFu]);
-}
-
 /* ============================================================
  * 全局状态
  * ============================================================ */
@@ -443,19 +437,32 @@ static int fsd_norm_path(const char *in, char *out, uint32_t cap) {
 
     if (!in || !out || cap < 4) return 0;
 
+    /* 前导分隔符必须保留：内核桥接传给 SlyzFS 模块的根路径是 "\"，
+     * 模块按这个形状识别根目录。旧实现把前导分隔符当重复分隔符
+     * 吃掉，根路径变成空字符串，模块的 STAT/LIST 全部返回"找不到"，
+     * 表现为"卷挂载成功但所有路径都打不开"。 */
+    if (in[0] == '/' || in[0] == '\\') {
+        out[oi++] = '\\';
+        while (in[i] == '/' || in[i] == '\\') i++;
+    }
+
     while (in[i]) {
         uint8_t c = (uint8_t)in[i];
         if (c < 0x20u || c == 0x7Fu) return 0;
         if (c == '/' || c == '\\') {
             while (in[i] == '/' || in[i] == '\\') i++;
+            if (!in[i]) break;
             if (oi + 2u >= cap) return 0;
-            if (oi > 0) out[oi++] = '\\';
+            out[oi++] = '\\';
             continue;
         }
         if (oi + 2u >= cap) return 0;
         out[oi++] = (char)c;
         i++;
     }
+
+    /* 空路径（客户端直接传 ""）统一成根目录。 */
+    if (oi == 0) out[oi++] = '\\';
     out[oi] = '\0';
     return 1;
 }

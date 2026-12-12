@@ -218,6 +218,8 @@ static int vfs_svc_rpc(struct SvcMsg *req, struct SvcMsg *rep) {
     if (rep->magic != SVC_MAGIC || rep->seq != req->seq ||
         rep->version > SVC_VERSION) {
         g_svc_failures++;
+        printk("[VFS] svc rpc rejected op=%u (magic/seq/version mismatch)\n",
+               (unsigned int)req->op);
         return SAYLTER_EIO;
     }
     return rep->status;

@@ -970,8 +970,8 @@ exc_common:
 ;   [rsp+32] rsp（CPL 变化时压入；本内核异常始终来自 ring0）
 ;   [rsp+40] ss
 ;
-; 调用 C 处理函数前必须满足 Win64 ABI：
-;   - 32 字节 shadow space
+; 调用 C 处理函数前必须满足 System V AMD64 ABI：
+;   - 没有 shadow space
 ;   - call 指令执行时 rsp 16 字节对齐
 ; 中断可能发生在任意指令边界，进入时 rsp 不保证对齐，
 ; 因此保存现场后用 and rsp, -16 动态对齐，调用结束再回到 rbp。
@@ -980,7 +980,7 @@ exc_common:
 ;   int page_fault_handler(uint64_t cr2, uint64_t error, uint64_t rip)
 ; 返回 1 = 映射已建立，恢复现场后 iretq 重新执行触发缺页的指令。
 ;
-; 保存 r12/r13 是必须的：它们属于 Win64 的 callee-saved 寄存器，
+; 保存 r12/r13 是必须的：它们属于 SysV 的 callee-saved 寄存器，
 ; 被中断的代码可能正在使用；不保存会在成功续跑后悄悄改坏调用者状态。
 ; ============================================================
 isr_exc14:
@@ -1012,10 +1012,9 @@ isr_exc14:
     jz .fatal
 
     and rsp, -16
-    sub rsp, 32                  ; Win64 shadow space
-    mov rcx, cr2
-    mov rdx, r12
-    mov r8, r13
+    mov rdi, cr2
+    mov rsi, r12
+    mov rdx, r13
     call rax
     mov rsp, rbp
 
@@ -1210,8 +1209,9 @@ isr_keyboard:
 ; 必须在中断上下文里清掉 GPE（ACPICA 的 SCI handler 会做），
 ; 否则 EOI 之后 SCI 电平仍然有效，会立刻再次进入本 ISR。
 ;
-; Win64 ABI：被调函数需要 32 字节 shadow space，而且是 16 字节对齐；
-; 9 个 push（72 字节）刚好把 RSP 从 8 mod 16 对齐到 0 mod 16。
+; SysV ABI：被调函数不需要 shadow space，但要求 call 指令处
+; 16 字节对齐；9 个 push（72 字节）刚好把 RSP 从 8 mod 16 对齐到
+; 0 mod 16。
 ; ============================================================
 isr_sci:
     push rax
@@ -1227,9 +1227,7 @@ isr_sci:
     mov rax, [SCI_CALLBACK_ADDR]
     test rax, rax
     jz .no_handler
-    sub rsp, 32
     call rax
-    add rsp, 32
 
 .no_handler:
     ; IRQ9 在从片：必须用特定 EOI（OCW2 = 0x60 | IRQ 位）。

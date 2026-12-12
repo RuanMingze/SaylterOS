@@ -24,26 +24,32 @@
 
 #include "slysfs.h"
 
-typedef int64_t (*FsCall)(int64_t op, int64_t a, int64_t b, int64_t c, int64_t d);
+/* SlyzFS v2 模块由 x86_64-elf gcc / slyz3c 按 System V AMD64 ABI 生成，
+ * 而本工具是 ucrt64 g++ 编译的 Windows 程序（Microsoft x64 ABI）。
+ * 跨过这条边界必须显式标注 sysv_abi：模块入口、调用入口与模块回调
+ * 全部按 SysV 传参，否则参数会整体错位（FORMAT_DISK 直接返回失败）。 */
+typedef int64_t (__attribute__((sysv_abi)) *FsCall)(int64_t op, int64_t a,
+                                                   int64_t b, int64_t c,
+                                                   int64_t d);
 
 static FILE *g_img;
 static uint32_t g_sectors;
 
-static int img_read(uint32_t lba, void *buf) {
+static __attribute__((sysv_abi)) int img_read(uint32_t lba, void *buf) {
     if (!g_img || lba >= g_sectors) return 0;
     if (_fseeki64(g_img, (long long)lba * 512LL, SEEK_SET) != 0) return 0;
     return fread(buf, 1, 512, g_img) == 512 ? 1 : 0;
 }
 
-static int img_write(uint32_t lba, const void *buf) {
+static __attribute__((sysv_abi)) int img_write(uint32_t lba, const void *buf) {
     if (!g_img || lba >= g_sectors) return 0;
     if (_fseeki64(g_img, (long long)lba * 512LL, SEEK_SET) != 0) return 0;
     return fwrite(buf, 1, 512, g_img) == 512 ? 1 : 0;
 }
 
-static uint32_t img_sectors(void) { return g_sectors; }
-static void img_log(const char *s) { std::fputs(s, stderr); }
-static int img_flush(void) {
+static __attribute__((sysv_abi)) uint32_t img_sectors(void) { return g_sectors; }
+static __attribute__((sysv_abi)) void img_log(const char *s) { std::fputs(s, stderr); }
+static __attribute__((sysv_abi)) int img_flush(void) {
     if (g_img) std::fflush(g_img);
     return 1;
 }
@@ -172,15 +178,19 @@ int main(int argc, char **argv) {
     std::free(mod);
 
     struct SlysFsApi api;
+    /* 结构体字段的类型不带 sysv_abi 属性，但这里存的只是地址：
+     * 真正按 SysV 约定被模块调用的是上面那几个 sysv_abi 函数本体，
+     * 所以显式转换不会改变调用语义。 */
     api.version = SLYSFS_ABI;
     api.reserved = 0;
-    api.disk_read = img_read;
-    api.disk_write = img_write;
-    api.total_sectors = img_sectors;
-    api.log = img_log;
-    api.flush = img_flush;
+    api.disk_read = (int (*)(uint32_t, void *))img_read;
+    api.disk_write = (int (*)(uint32_t, const void *))img_write;
+    api.total_sectors = (uint32_t (*)(void))img_sectors;
+    api.log = (void (*)(const char *))img_log;
+    api.flush = (int (*)(void))img_flush;
 
-    void *(*start)(void *) = (void *(*)(void *))mem;
+    void *(__attribute__((sysv_abi)) *start)(void *) =
+        (void *(__attribute__((sysv_abi)) *)(void *))mem;
     FsCall fs = (FsCall)start(&api);
     if (!fs) {
         std::fprintf(stderr, "mkfs2: module entry is null\n");

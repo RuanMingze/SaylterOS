@@ -45,11 +45,10 @@
 #include "vfs.h"
 #include "svc_proto.h"
 
-/* 文件系统服务开关：见 shell_main 中的说明。默认 0 = 使用内核内的
- * SlyzFS 模块后端；改成 1 会在启动时拉起 ring3 的 fsd 服务并要求
- * VFS 握手（PING + 根目录 STAT）成功。 */
+/* 文件系统服务开关：默认 1 = 启动时拉起 ring3 的 fsd 并切换 VFS
+ * 后端；握手（PING + 根目录 STAT）失败时自动回退到内核模块后端。 */
 #ifndef SAYLTER_ENABLE_FSD_SERVICE
-#define SAYLTER_ENABLE_FSD_SERVICE 0
+#define SAYLTER_ENABLE_FSD_SERVICE 1
 #endif
 #include "debug.h"
 #include "slys.h"

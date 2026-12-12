@@ -2091,8 +2091,8 @@ static void write_image(const char *out_path) {
  * 约定：
  *   - 所有值都是 64 位整数；字符串是 .rodata 里的零结尾字节串，
  *     表达式结果是它的地址。
- *   - 函数调用遵循 Microsoft x64 ABI（rcx rdx r8 r9，第 5 个起走栈），
- *     返回值在 rax。内核与 .slys 模块都由 MinGW gcc 构建，使用同一套
+ *   - 函数调用遵循 System V AMD64 ABI（rdi rsi rdx rcx r8 r9，第 7 个起走栈），
+ *     返回值在 rax。内核与 .slys 模块都由 x86_64-elf gcc 构建，使用同一套
  *     约定，因此 C 侧可以按普通函数指针直接调用模块入口。
  *   - 模块自带极小的运行时（内存分配、磁盘转发、字符串/输出），
  *     不链接 libc，也不依赖内核里的 Slyz VM。
@@ -2344,31 +2344,41 @@ static void bm_assign(Expr *e) {
     bm_store_target(e->a);
 }
 
-/* 参数传递遵循 Microsoft x64 ABI：
- *   rcx, rdx, r8, r9 依次是前四个整数参数，第 5 个起放在
- *   [rsp+32]、[rsp+40]…（调用者预留 32 字节 shadow space）。
- * 内核与 .slys 模块都由 MinGW gcc 构建，使用同一套 ABI，
+/* 参数传递遵循 System V AMD64 ABI：
+ *   rdi, rsi, rdx, rcx, r8, r9 依次是前六个整数参数，
+ *   第 7 个起放在 [rsp+0]、[rsp+8]…（没有 shadow space，调用点
+ *   rsp 必须 16 字节对齐）。
+ * 内核与 .slys 模块都由 x86_64-elf gcc 构建，使用同一套 ABI，
  * 因此 C 侧的 SlysFsCall 函数指针可以直接调用模块入口。
+ *
+ * 布局：低地址放栈参数（第 7 个起），高地址是前 6 个的暂存槽，
+ * 这样表达式求值里的嵌套调用不会覆盖已经就位的栈参数。
  *
  * 返回值为本次调用压掉的栈字节数，调用方在 call 之后补 add rsp。 */
 static int bm_push_args(Expr **args, int count) {
-    if (count > 6) {
-        die("baremetal functions support at most 6 arguments");
+    if (count > 8) {
+        die("baremetal functions support at most 8 arguments");
     }
 
-    int stack_args = (count > 4) ? count - 4 : 0;
-    int frame = 32 + 8 * stack_args;
-    int pad = ((frame / 8) & 1) ? 8 : 0;
+    int reg_args = (count > 6) ? 6 : count;
+    int stack_args = count - reg_args;
+    int spill = 48;
+    int frame = 8 * stack_args + spill;
+    int pad = (frame % 16) ? (16 - frame % 16) : 0;
 
     aemit("    sub rsp, %d\n", frame + pad);
     for (int i = 0; i < count; i++) {
         bm_expr(args[i]);
-        aemit("    mov [rsp+%d], rax\n", 8 * i);
+        if (i < 6) {
+            aemit("    mov [rsp+%d], rax\n", 8 * stack_args + 8 * i);
+        } else {
+            aemit("    mov [rsp+%d], rax\n", 8 * (i - 6));
+        }
     }
 
-    static const char *regs[4] = { "rcx", "rdx", "r8", "r9" };
-    for (int i = 0; i < count && i < 4; i++) {
-        aemit("    mov %s, [rsp+%d]\n", regs[i], 8 * i);
+    static const char *regs[6] = { "rdi", "rsi", "rdx", "rcx", "r8", "r9" };
+    for (int i = 0; i < reg_args; i++) {
+        aemit("    mov %s, [rsp+%d]\n", regs[i], 8 * stack_args + 8 * i);
     }
     return frame + pad;
 }
@@ -2569,8 +2579,8 @@ static void bm_stmt(Stmt *s) {
 /* ---------------- 函数与模块 ---------------- */
 
 static void bm_function(FnDef *f) {
-    if (f->argc > 6) {
-        die_at(f->line, f->col, "baremetal functions support at most 6 arguments");
+    if (f->argc > 8) {
+        die_at(f->line, f->col, "baremetal functions support at most 8 arguments");
     }
 
     g_bm_cur_fn = f->name;
@@ -2578,25 +2588,26 @@ static void bm_function(FnDef *f) {
     g_bm_nlocals = 0;
     g_bm_nloops = 0;
 
-    static const char *regs[4] = { "rcx", "rdx", "r8", "r9" };
+    static const char *regs[6] = { "rdi", "rsi", "rdx", "rcx", "r8", "r9" };
     int exported = (g_bm_entry[0] && strcmp(f->name, g_bm_entry) == 0);
 
     aemit("\n__fn_%s:\n", f->name);
     aemit("    push rbp\n    mov rbp, rsp\n    sub rsp, 1024\n");
     if (exported) {
-        /* 导出函数直接由内核 C 代码调用，必须遵守 MS x64 的非易失
-         * 寄存器约定：rbx/rsi/rdi/r12-r15 由被调者保存。 */
+        /* 导出函数直接由内核 C 代码调用，必须遵守 System V 的非易失
+         * 寄存器约定：rbx/rbp/r12-r15 由被调者保存（rdi/rsi 是易失的，
+         * 这里一并压栈只是为了保持 7 个 push + 8 字节的 16 对齐布局）。 */
         aemit("    push rbx\n    push rsi\n    push rdi\n");
         aemit("    push r12\n    push r13\n    push r14\n    push r15\n");
         aemit("    sub rsp, 8\n");
     }
     for (int i = 0; i < f->argc; i++) {
-        if (i < 4) {
+        if (i < 6) {
             aemit("    mov [rbp-%d], %s\n", 8 * (i + 1), regs[i]);
         } else {
-            /* 第 5 个起的参数在调用者栈帧：[rbp+48] 是第一个栈参数，
-             * 之后每 8 字节一个（rbp+8 是返回地址，rbp+16..47 是 shadow space）。 */
-            aemit("    mov rax, [rbp+%d]\n", 48 + 8 * (i - 4));
+            /* 第 7 个起的参数在调用者栈帧：[rbp+16] 是第一个栈参数，
+             * 之后每 8 字节一个（rbp+8 是返回地址，SysV 没有 shadow space）。 */
+            aemit("    mov rax, [rbp+%d]\n", 16 + 8 * (i - 6));
             aemit("    mov [rbp-%d], rax\n", 8 * (i + 1));
         }
         bm_alloc_local(f->params[i], f->line, f->col);
@@ -2616,20 +2627,20 @@ static void bm_function(FnDef *f) {
 
 static void bm_emit_runtime(void) {
     /* 自带运行时：不引用任何内核符号，只通过 __api 里的函数指针
-     * 访问磁盘与日志。约定与生成代码一致——Microsoft x64 ABI：
-     * 参数依次在 rcx / rdx / r8 / r9，返回值在 rax。
+     * 访问磁盘与日志。约定与生成代码一致——System V AMD64 ABI：
+     * 参数依次在 rdi / rsi / rdx / rcx，返回值在 rax。
      * SlysFsApi 的布局见 src/include/slysfs.h。 */
     aemit(
-        "\n; ---------- baremetal runtime (Microsoft x64 ABI) ----------\n"
+        "\n; ---------- baremetal runtime (System V AMD64 ABI) ----------\n"
         "__api: dq 0\n"
         "__heap_used: dq 0\n"
         "__scratch: times 32 db 0\n"
         "\n"
-        "__bm_alloc:                 ; rcx = bytes -> rax = ptr\n"
+        "__bm_alloc:                 ; rdi = bytes -> rax = ptr\n"
         "    mov rax, [rel __heap_used]\n"
         "    add rax, 15\n"
         "    and rax, -16\n"
-        "    lea rdx, [rax + rcx]\n"
+        "    lea rdx, [rax + rdi]\n"
         "    cmp rdx, %u\n"
         "    ja .oom\n"
         "    mov [rel __heap_used], rdx\n"
@@ -2644,21 +2655,18 @@ static void bm_emit_runtime(void) {
         "    xor eax, eax\n"
         "    ret\n"
         "\n"
-        "__bm_zero:                  ; rcx = ptr, rdx = len\n"
-        "    mov rdi, rcx\n"
-        "    mov rcx, rdx\n"
+        "__bm_zero:                  ; rdi = ptr, rsi = len\n"
+        "    mov rcx, rsi\n"
         "    xor eax, eax\n"
         "    rep stosb\n"
         "    ret\n"
         "\n"
-        "__bm_copy:                  ; rcx = dst, rdx = src, r8 = len\n"
-        "    mov rdi, rcx\n"
-        "    mov rsi, rdx\n"
-        "    mov rcx, r8\n"
+        "__bm_copy:                  ; rdi = dst, rsi = src, rdx = len\n"
+        "    mov rcx, rdx\n"
         "    rep movsb\n"
         "    ret\n"
         "\n"
-        "__bm_dread:                 ; rcx = lba, rdx = buf\n"
+        "__bm_dread:                 ; rdi = lba, rsi = buf\n"
         "    mov rax, [rel __api]\n"
         "    test rax, rax\n"
         "    jz .fail\n"
@@ -2670,7 +2678,7 @@ static void bm_emit_runtime(void) {
         "    xor eax, eax\n"
         "    ret\n"
         "\n"
-        "__bm_dwrite:                ; rcx = lba, rdx = buf\n"
+        "__bm_dwrite:                ; rdi = lba, rsi = buf\n"
         "    mov rax, [rel __api]\n"
         "    test rax, rax\n"
         "    jz .fail\n"
@@ -2706,7 +2714,7 @@ static void bm_emit_runtime(void) {
         "    xor eax, eax\n"
         "    ret\n"
         "\n"
-        "__bm_puts:                  ; rcx = zero-terminated string\n"
+        "__bm_puts:                  ; rdi = zero-terminated string\n"
         "    mov rax, [rel __api]\n"
         "    test rax, rax\n"
         "    jz .done\n"
@@ -2717,51 +2725,51 @@ static void bm_emit_runtime(void) {
         ".done:\n"
         "    ret\n"
         "\n"
-        "__bm_load8:                 ; rcx = ptr, rdx = offset\n"
-        "    movzx eax, byte [rcx + rdx]\n"
+        "__bm_load8:                 ; rdi = ptr, rsi = offset\n"
+        "    movzx eax, byte [rdi + rsi]\n"
         "    ret\n"
         "__bm_load16:\n"
-        "    movzx eax, word [rcx + rdx]\n"
+        "    movzx eax, word [rdi + rsi]\n"
         "    ret\n"
         "__bm_load32:\n"
-        "    mov eax, dword [rcx + rdx]\n"
+        "    mov eax, dword [rdi + rsi]\n"
         "    ret\n"
         "__bm_load64:\n"
-        "    mov rax, qword [rcx + rdx]\n"
+        "    mov rax, qword [rdi + rsi]\n"
         "    ret\n"
         "\n"
-        "__bm_store8:                ; rcx = ptr, rdx = offset, r8 = value\n"
-        "    mov [rcx + rdx], r8b\n"
+        "__bm_store8:                ; rdi = ptr, rsi = offset, rdx = value\n"
+        "    mov [rdi + rsi], dl\n"
         "    xor eax, eax\n"
         "    ret\n"
         "__bm_store16:\n"
-        "    mov [rcx + rdx], r8w\n"
+        "    mov [rdi + rsi], dx\n"
         "    xor eax, eax\n"
         "    ret\n"
         "__bm_store32:\n"
-        "    mov [rcx + rdx], r8d\n"
+        "    mov [rdi + rsi], edx\n"
         "    xor eax, eax\n"
         "    ret\n"
         "__bm_store64:\n"
-        "    mov [rcx + rdx], r8\n"
+        "    mov [rdi + rsi], rdx\n"
         "    xor eax, eax\n"
         "    ret\n"
         "\n"
-        "__bm_strlen:                ; rcx = str -> rax\n"
+        "__bm_strlen:                ; rdi = str -> rax\n"
         "    xor eax, eax\n"
         ".loop:\n"
-        "    cmp byte [rcx + rax], 0\n"
+        "    cmp byte [rdi + rax], 0\n"
         "    je .done\n"
         "    inc rax\n"
         "    jmp .loop\n"
         ".done:\n"
         "    ret\n"
         "\n"
-        "__bm_strcmp:                ; rcx, rdx -> rax (<0/0/>0)\n"
+        "__bm_strcmp:                ; rdi, rsi -> rax (<0/0/>0)\n"
         "    xor r8d, r8d\n"
         ".loop:\n"
-        "    mov al, [rcx + r8]\n"
-        "    mov r9b, [rdx + r8]\n"
+        "    mov al, [rdi + r8]\n"
+        "    mov r9b, [rsi + r8]\n"
         "    cmp al, r9b\n"
         "    jne .diff\n"
         "    test al, al\n"
@@ -2777,11 +2785,11 @@ static void bm_emit_runtime(void) {
         "    xor eax, eax\n"
         "    ret\n"
         "\n"
-        "__bm_putdec:                ; rcx = signed value\n"
+        "__bm_putdec:                ; rdi = signed value\n"
         "    lea rsi, [rel __scratch]\n"
         "    add rsi, 31\n"
         "    mov byte [rsi], 0\n"
-        "    mov rax, rcx\n"
+        "    mov rax, rdi\n"
         "    xor r9d, r9d\n"
         "    test rax, rax\n"
         "    jns .pos\n"
@@ -2802,14 +2810,14 @@ static void bm_emit_runtime(void) {
         "    dec rsi\n"
         "    mov byte [rsi], '-'\n"
         ".out:\n"
-        "    mov rcx, rsi\n"
+        "    mov rdi, rsi\n"
         "    jmp __bm_puts\n"
         "\n"
-        "__bm_puthex:                ; rcx = value\n"
+        "__bm_puthex:                ; rdi = value\n"
         "    lea rsi, [rel __scratch]\n"
         "    add rsi, 31\n"
         "    mov byte [rsi], 0\n"
-        "    mov rax, rcx\n"
+        "    mov rax, rdi\n"
         "    mov r8d, 16\n"
         ".loop:\n"
         "    mov rdx, rax\n"
@@ -2826,7 +2834,7 @@ static void bm_emit_runtime(void) {
         "    shr rax, 4\n"
         "    dec r8d\n"
         "    jnz .loop\n"
-        "    mov rcx, rsi\n"
+        "    mov rdi, rsi\n"
         "    jmp __bm_puts\n"
         "\n"
         "__bm_halt:\n"
@@ -2850,7 +2858,7 @@ static void bm_emit_program(const char *out_path) {
      * （或直接执行 on start / main）。 */
     aemit("_start:\n");
     aemit("    push rbp\n    mov rbp, rsp\n    sub rsp, 1024\n");
-    aemit("    mov [rel __api], rcx\n");
+    aemit("    mov [rel __api], rdi\n");
     aemit("    push rbx\n    push rsi\n    push rdi\n");
     aemit("    push r12\n    push r13\n    push r14\n    push r15\n");
     aemit("    sub rsp, 8\n");
