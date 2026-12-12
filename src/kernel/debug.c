@@ -63,7 +63,7 @@ static int      g_log_retry;
  * （blk_init 已按 USB 优先选择），固定 LBA 区间不会碰到内核/模块/FS。
  * ============================================================ */
 
-#define DBG_RAW_LBA     7296u      /* 预留区起始 LBA（内核/模块之后、FS 之前） */
+#define DBG_RAW_LBA     7808u      /* 预留区起始 LBA（内核/模块之后、FS 之前） */
 #define DBG_RAW_SECTORS 128u       /* 64 KB */
 #define DBG_RAW_SYNC    8u         /* 每 8 个扇区刷一次设备缓存 */
 
@@ -504,7 +504,7 @@ static void hud_render_buf(const char lines[3][28]) {
  * 对比两者即可区分"没画"与"画了但没显示"。
  *
  * 为控制体积按 320x180 采样并转 RGB565：每帧 225 个扇区，两块
- * 共 451 个扇区，放在 raw log（7296..7423）之后的 7424..8191
+ * 共 451 个扇区，放在 raw log（7808..7935）之后的 7936..8191
  * 预留区，不碰 SlyzFS（8192 起）。
  *
  * 只写 USB 启动盘，与 raw log 同样的安全策略：USB 探测失败时
@@ -512,8 +512,8 @@ static void hud_render_buf(const char lines[3][28]) {
  * ============================================================ */
 #if SAYLTER_CRAZY
 
-#define CRAZY_LBA           7424u
-#define CRAZY_MAX_SECTORS   768u
+#define CRAZY_LBA           7936u
+#define CRAZY_MAX_SECTORS   256u
 #define CRAZY_TW            320u
 #define CRAZY_TH            180u
 #define CRAZY_PIX_BYTES     (CRAZY_TW * CRAZY_TH * 2u)
@@ -750,7 +750,7 @@ static void con_header(void) {
 
 static void con_settings(void) {
     printk(" seriallog : %s\n", g_serial_on ? "ON  -> system\\logs\\debug-serial.log" : "OFF");
-    printk(" rawlog    : %s\n", g_raw_on ? "ON  -> boot disk raw LBA 7296+" : "OFF");
+    printk(" rawlog    : %s\n", g_raw_on ? "ON  -> boot disk raw LBA 7808+" : "OFF");
     printk(" hud       : %s\n", g_hud_on ? "ON  -> top-right overlay" : "OFF");
     printk(" safeformat: %s\n", g_safe_format ? "ON  (never auto-format)" : "OFF (mount failure may format)");
 }
@@ -885,7 +885,7 @@ static int handle_command(const char *line) {
     if (dbg_streq(cmd, "rawlog")) {
         if (dbg_streq(arg, "on")) {
             debug_rawlog_begin();
-            printk(" rawlog ON: %s\n", g_raw_on ? "boot disk LBA 7296+" : "unavailable");
+            printk(" rawlog ON: %s\n", g_raw_on ? "boot disk LBA 7808+" : "unavailable");
         } else if (dbg_streq(arg, "off")) {
             debug_rawlog_end(0);
             printk(" rawlog OFF\n");

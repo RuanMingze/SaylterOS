@@ -11,6 +11,7 @@
 #include "font_cjk.h"
 #include "unicode.h"
 #include "slyertype.h"
+#include "sfont.h"
 #include <stddef.h>
 
 /* GPU 搬运的最小面积：小矩形（光标、单行文本）走 GPU 的提交/等待
@@ -714,6 +715,14 @@ void vbe_draw_char(uint16_t cx, uint16_t cy, char c, uint32_t fg, uint32_t bg) {
         return;
     }
 
+    /* 预烘平滑位图：关闭平滑时也保留抗锯齿观感。
+     * SlyerType 已接手的情况不会走到这里；字体文件缺失时本调用
+     * 直接返回 0，继续走点阵，不改变原有回退行为。 */
+    if (sfont_draw_buf_px((int)px, (int)py, FONT16_W, FONT16_H,
+                          (uint32_t)(uint8_t)c, fg, bg)) {
+        return;
+    }
+
     build_row_lut(fg, bg);
 
     const uint8_t (*glyph)[2] = font16x32[(uint8_t)c];
@@ -749,6 +758,12 @@ static void draw_ascii_px(uint16_t x, uint16_t y, uint8_t ch,
     if (g_smooth_text &&
         slyertype_draw_cell_buf_opaque(x, y, FONT16_W, FONT16_H,
                                        (uint32_t)ch, fg, bg)) {
+        return;
+    }
+
+    /* 预烘平滑位图兜底：GUI 关闭平滑开关时仍有抗锯齿字形。 */
+    if (sfont_draw_buf_px((int)x, (int)y, FONT16_W, FONT16_H,
+                          (uint32_t)ch, fg, bg)) {
         return;
     }
 
@@ -966,6 +981,13 @@ void vbe_fb_draw_char(uint16_t cx, uint16_t cy, char c, uint32_t fg, uint32_t bg
     if (g_smooth_text && slyertype_available() &&
         slyertype_draw_cell_fb((int)px, (int)py, FONT16_W, FONT16_H,
                                (uint32_t)(uint8_t)c, fg, bg)) {
+        return;
+    }
+
+    /* 预烘平滑位图：默认（ttyfont bitmap）关闭 SlyerType 时，
+     * 终端仍用 8 位覆盖率字形上屏，不再是 1 bit 锯齿点阵。 */
+    if (sfont_draw_fb_px((int)px, (int)py, FONT16_W, FONT16_H,
+                         (uint32_t)(uint8_t)c, fg, bg)) {
         return;
     }
 

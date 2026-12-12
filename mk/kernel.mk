@@ -16,7 +16,7 @@ KOBJS := \
   $(BUILD)/pe.o $(BUILD)/peruntime_pe_blob.o $(BUILD)/pehello_blob.o \
   $(BUILD)/faultlab.o $(BUILD)/unicode.o $(BUILD)/ime.o \
   $(BUILD)/ime_pinyin.o $(BUILD)/ime_words.o $(BUILD)/font_cjk.o \
-  $(BUILD)/slyertype.o $(BUILD)/debug.o $(BUILD)/net.o $(BUILD)/netcmds.o \
+  $(BUILD)/slyertype.o $(BUILD)/sfont.o $(BUILD)/debug.o $(BUILD)/net.o $(BUILD)/netcmds.o \
   $(BUILD)/system_cfg.o $(BUILD)/lang.o $(BUILD)/slyzfs2_bridge.o \
   $(BUILD)/vdisk.o $(BUILD)/js_value.o $(BUILD)/js_lex.o $(BUILD)/js_parse.o \
   $(BUILD)/js_exec.o $(BUILD)/js_builtin.o $(BUILD)/js_builtin2.o \
@@ -60,7 +60,7 @@ $(BUILD)/slyzfs2_bridge.o: $(ROOT)/src/fs/slyzfs2_bridge.c
 
 FAST_C := tty ui html image inflate png_dec jpeg_dec audio crypto x509 tls \
   net netcmds slyzvm3 slyz3_tty slyzui gpu usb_msc ehci_msc ahci blk \
-  slyertype debug
+  slyertype sfont debug
 $(foreach f,$(FAST_C),$(eval $(BUILD)/$(f).o: CFLAGS := $(CF_FAST)))
 
 FP_C := svg_dec mp3 js_value js_lex js_parse js_exec js_builtin js_builtin2 js_regex js_dom

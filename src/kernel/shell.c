@@ -42,6 +42,7 @@
 #include "usb_msc.h"
 #include "ehci_msc.h"
 #include "slyertype.h"
+#include "sfont.h"
 #include "debug.h"
 #include "slys.h"
 #include "install_marker.h"
@@ -6021,6 +6022,18 @@ void shell_main(void) {
     slyertype_init();
     if (install_mode) kserial_puts("[INSTALL] fonts ready\r\n");
     printk("[SlyerType] %s\n", slyertype_status());
+
+    /* ---- 预烘平滑位图字体 ----
+     * SlyerType 关闭（ttyfont bitmap）时，终端改用这份多尺寸 Alpha
+     * 位图，避免退回 1 bit 点阵的锯齿。字体不存在属于正常情况：
+     * 全新安装的卷没有该文件，sfont_init 静默失败，绘制继续走点阵。 */
+    uint32_t sfont_t0 = net_now_ms();
+    sfont_init(SFONT_DEFAULT_PATH);
+    printk("[SFont] %s\n", sfont_status());
+    kserial_puts("[PERF] sfont +");
+    kserial_dec32(net_now_ms() - sfont_t0);
+    kserial_puts("ms\r\n");
+
     kserial_puts("[PERF] tty_fonts +");
     kserial_dec32(net_now_ms() - st_t0);
     kserial_puts("ms\r\n");
