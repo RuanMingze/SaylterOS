@@ -9,12 +9,15 @@
   数据区：逐字形 cell_w*cell_h 字节 alpha
 
 排版规则：
-  - 字号按单元格高度取 0.82 em，宽度上限由单元格宽度决定
-    （Ubuntu Mono 的 advance 是 0.6 em，16px 宽最多容纳 26px 字号）；
+  - 字号按单元格高度取 0.9 em。这个比例已经超过单元格宽度能容纳的
+    上限（Ubuntu Mono 的 advance 是 0.6 em，16px 宽最多容纳 26px），
+    所以字形在水平方向按 advance 归一化压缩到单元格宽度：纵向不变形，
+    横向压掉 8% 左右。终端点阵字本来就是"窄高"比例，等比缩放反而
+    显得字小；压缩后大写高度接近 16x32 点阵的 21px。
   - 所有字符共享同一个基线，用 anchor="ls" 直接落在基线上。
     不能用"字形墨迹底部对齐基线"的做法：y/g/p 这类带下伸部的
     字母会被整体上移，看起来像浮在中间；
-  - 水平位置按字体的固定 advance 居中，而不是每个字形各自居中，
+  - 水平位置按字体的固定 advance 对齐，而不是每个字形各自居中，
     否则 ink 宽度不同的字符会左右抖动。
 
 字重规则：
@@ -30,8 +33,8 @@ import struct
 
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-# 字号相对单元格高度的比例。再大就会超过单元格宽度。
-CELL_H_TO_PX = 0.82
+# 字号相对单元格高度的比例。超过 0.9 会把 ascent/descent 挤出格子。
+CELL_H_TO_PX = 0.9
 
 # 超采样倍数。4 倍下 MaxFilter(5) 等效原始尺度 0.5 像素膨胀。
 SUPERSAMPLE = 4
@@ -41,7 +44,7 @@ ALPHA_GAMMA = 0.9
 
 
 def px_for_cell(cell_h):
-    return max(8, int(cell_h * CELL_H_TO_PX))
+    return max(8, int(round(cell_h * CELL_H_TO_PX)))
 
 
 def dilation_for_cell(cell_h):
@@ -58,7 +61,11 @@ def dilation_for_cell(cell_h):
 
 
 def face_metrics(font_path, cell_w, cell_h):
-    """返回 (4x 字体, 原始 px, 基线 y, 笔起点 x)，均为原始像素尺度。"""
+    """返回 (4x 字体, 原始 px, 基线 y, 水平笔距 advance)。
+
+    垂直方向按 ascent/descent 在单元格内居中；水平方向不再按单元格
+    宽度排 advance，而是把整条 advance 归一化到 cell_w（见 bake_size）。
+    """
     px = px_for_cell(cell_h)
     font4 = ImageFont.truetype(font_path, px * SUPERSAMPLE)
 
@@ -74,12 +81,7 @@ def face_metrics(font_path, cell_w, cell_h):
         baseline = cell_h - desc
 
     advance = font4.getlength("M") / SUPERSAMPLE
-    x0 = (cell_w - advance) / 2.0
-    return font4, px, baseline, x0
-
-
-def topoint(lut):
-    return lut
+    return font4, px, baseline, advance
 
 
 def gamma_lut(gamma):
@@ -87,17 +89,24 @@ def gamma_lut(gamma):
 
 
 def bake_size(font_path, cell_w, cell_h, first, count):
-    font4, _px, baseline, x0 = face_metrics(font_path, cell_w, cell_h)
+    font4, _px, baseline, advance = face_metrics(font_path, cell_w, cell_h)
     radius = dilation_for_cell(cell_h)
     lut = gamma_lut(ALPHA_GAMMA)
 
     # 画布四周留 1 原始像素的余量：膨胀在画布边缘会被 Pillow 缩小邻域，
     # 造成字形贴边处只朝内加粗。留边后四向一致，再裁回单元格。
+    #
+    # 横向只在 advance 超过单元格宽度时才压缩；Ubuntu Mono 的 advance
+    # 是 0.5 em，29px 字号下只有 14.5px，仍小于 16px 格宽，所以这里
+    # 保持原始比例、把字形居中，不做任何拉伸——拉伸会连笔画一起加粗。
+    draw_w = advance if advance > cell_w else float(cell_w)
+    x0 = (draw_w - advance) / 2.0
     pad = 1
-    canvas_w = (cell_w + pad * 2) * SUPERSAMPLE
+    canvas_w = int(round((draw_w + pad * 2) * SUPERSAMPLE))
     canvas_h = (cell_h + pad * 2) * SUPERSAMPLE
     crop_box = (pad * SUPERSAMPLE, pad * SUPERSAMPLE,
-                (pad + cell_w) * SUPERSAMPLE, (pad + cell_h) * SUPERSAMPLE)
+                int(round((pad + draw_w) * SUPERSAMPLE)),
+                (pad + cell_h) * SUPERSAMPLE)
 
     glyphs = []
     for cp in range(first, first + count):
@@ -182,8 +191,8 @@ def main():
     metrics = []
     for cw, ch in sizes:
         payloads.append(bake_size(font_path, cw, ch, first, count))
-        _font, px, baseline, x0 = face_metrics(font_path, cw, ch)
-        metrics.append((cw, ch, px, baseline, x0, dilation_for_cell(ch)))
+        _font, px, baseline, advance = face_metrics(font_path, cw, ch)
+        metrics.append((cw, ch, px, baseline, advance, dilation_for_cell(ch)))
 
     header = b"SLYFSF01" + struct.pack("<II", 1, len(sizes))
     dir_size = len(sizes) * 24
@@ -204,9 +213,11 @@ def main():
             f.write(blob)
     print("wrote", out, os.path.getsize(out), "bytes")
 
-    for cw, ch, px, baseline, x0, dil in metrics:
-        print("  cell {}x{} -> {}px, baseline={:.2f}, pen_x={:.2f}, dilate={}".format(
-            cw, ch, px, baseline, x0, dil))
+    for cw, ch, px, baseline, advance, dil in metrics:
+        scale = cw / advance if advance > cw else 1.0
+        print("  cell {}x{} -> {}px, baseline={:.2f}, advance={:.2f} "
+              "(x-scale {:.3f}), dilate={}".format(
+                  cw, ch, px, baseline, advance, scale, dil))
 
     prev_dir = os.path.join(root, "assets", "fonts", "preview")
     os.makedirs(prev_dir, exist_ok=True)
