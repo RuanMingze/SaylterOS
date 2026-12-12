@@ -798,8 +798,8 @@
         <div class="track-desc">
           文件系统、网络、图形合成、服务宿主全部下沉到用户态进程，内核只保留调度、内存、中断与最小驱动。
         </div>
-        <div class="track-meter"><span data-fill="35"></span></div>
-        <div class="track-state"><span class="on">进行中</span><span>地基 35%</span></div>
+        <div class="track-meter"><span data-fill="65"></span></div>
+        <div class="track-state"><span class="on">进行中</span><span>地基 65%</span></div>
       </div>
 
       <div class="track-card">
@@ -847,15 +847,18 @@
         <dt>目标</dt>
         <dd>内核里只留下「必须在内核态才能做的事」：中断、调度、页表、DMA 驱动与 IPC 转发。其余全部变成可重启、可替换的 ring3 服务。</dd>
         <dt>现有地基</dt>
-        <dd>process.c 已能创建 ring3 进程、建立 int 0x80 系统调用门与 TSS；webdavd / rcd / sited 三个服务已经在 ring3 运行；内核日志里能看到 <span class="violet">[PROC] ring3 ready</span>。</dd>
+        <dd>process.c 已能创建 ring3 进程、建立 int 0x80 系统调用门与 TSS；webdavd / rcd / sited 三个服务已经在 ring3 运行；内核日志里能看到 <span class="violet">[PROC] ring3 ready</span>。
+        系统调用表补齐到 23 项（含文件、目录、IPC、能力查询），句柄与邮箱都按进程隔离；
+        <span class="cmd">fdtest</span> 验证句柄闭环，<span class="cmd">ring3test</span> 验证越权 EPERM、消息内容与队列上限。</dd>
       </dl>
       <ul class="task-list">
         <li class="done">系统调用表补齐：文件句柄、内存映射、IPC、进程生命周期、时间与随机源</li>
         <li class="done">句柄表按进程隔离，句柄不再是全局编号</li>
-        <li class="doing">文件系统服务化：SlyzFS 以服务进程运行，内核只保留块设备读写</li>
+        <li class="done">进程邮箱 IPC：SYS_PORT_OPEN / SEND / RECV 与 SYS_CAP_GET，定长消息 + 固定深度 + ENOSPC 背压</li>
+        <li class="doing">文件系统服务化：SlyzFS 以服务进程运行，内核只保留块设备读写（VFS 后端切换点已就位）</li>
         <li class="doing">网络栈下沉：TCP/IP 移入服务进程，内核只转发以太网帧</li>
         <li class="todo">图形合成服务化：窗口管理在 ring3，内核只提供 framebuffer 映射</li>
-        <li class="todo">能力模型：服务启动时声明所需权限，越权调用返回 EPERM 并记录审计日志</li>
+        <li class="doing">能力模型：能力位已生效（FS / NET / GPU / ADMIN，越权返回 EPERM），审计日志待补</li>
         <li class="todo">服务守护：关键服务崩溃后由 init 进程按策略重启，不牵连内核</li>
       </ul>
       <div class="accept">
@@ -1136,7 +1139,7 @@
     { cls: 'output', text: '\u2588 TRACKS  : 01 Ring3 \u00B7 02 GPU \u00B7 03 PE \u00B7 04 $UP!' },
     { cls: 'output', text: '\u2588 RULE    : \u6BCF\u6761\u4E3B\u7EBF\u72EC\u7ACB\u9A8C\u6536\u3001\u72EC\u7ACB\u56DE\u9000\uFF0C\u4E0D\u628A\u53E6\u5916\u4E09\u6761\u62D6\u4E0B\u6C34' },
     { cls: 'output', text: ' ' },
-    { cls: 'success', text: '[OK] \u5E95\u5EA7\uFF1Aring3 \u670D\u52A1\u5BBF\u4E3B \u00B7 GGTT + \u547D\u4EE4\u73AF\u81EA\u6D4B \u00B7 PE64 \u52A0\u8F7D\u5668 \u00B7 \u810F\u77E9\u5F62\u5408\u6210' },
+    { cls: 'success', text: '[OK] \u5E95\u5EA7\uFF1Aring3 \u670D\u52A1\u5BBF\u4E3B \u00B7 GGTT + \u547D\u4EE4\u73AF\u81EA\u6D4B \u00B7 PE64 \u52A0\u8F7D\u5668 \u00B7 \u810F\u77E9\u5F62\u5408\u6210 \u00B7 \u8FDB\u7A0B\u90AE\u7BB1 IPC \u00B7 \u80FD\u529B\u4F4D EPERM' },
     { cls: 'warn', text: '[..] \u672C\u8F6E\uFF1A\u628A\u300C\u80FD\u6F14\u793A\u300D\u53D8\u6210\u300C\u9ED8\u8BA4\u8DEF\u5F84\u300D\uFF0C\u6BCF\u6761\u4E3B\u7EBF\u90FD\u8981\u6709\u53EF\u6D4B\u7684\u9A8C\u6536\u6807\u51C6' },
     { cls: 'output', text: ' ' },
     { cls: 'violet', text: 'root@saylter:~$ ', cursor: true }

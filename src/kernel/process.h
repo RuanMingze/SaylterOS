@@ -50,6 +50,25 @@ struct ProcFile {
     char     name[32];  /* 打开时的文件名（不含路径），供 SYS_FSTAT 使用 */
 };
 
+/* 进程邮箱：定长消息、拷贝传递，深度固定。
+ * 服务化之后，文件系统/网络服务靠它接收请求。 */
+#define PROC_MSG_DEPTH 4
+#define PROC_MSG_BYTES 96
+
+struct ProcMsg {
+    uint32_t from;
+    uint32_t len;
+    uint8_t  data[PROC_MSG_BYTES];
+};
+
+struct ProcPort {
+    struct ProcMsg msgs[PROC_MSG_DEPTH];
+    uint32_t head;
+    uint32_t tail;
+    uint32_t count;
+    uint8_t  open;
+};
+
 /* 用户 CS/SS：GDT 0x30 用户代码 DPL3，0x28 用户数据 DPL3 */
 #define USER_CS_SEL        0x33u
 #define USER_SS_SEL        0x2Bu
@@ -117,7 +136,11 @@ struct Process {
 
     /* 文件句柄表：句柄号 = 下标，进程私有命名空间。 */
     struct ProcFile files[PROC_MAX_FDS];
-    uint32_t files_open;        /* 已占用槽数（统计 / 泄租检测） */
+    uint32_t files_open;        /* 已占用槽数（统计 / 泄漏检测） */
+
+    /* 能力位与邮箱：服务化与 IPC 的地基。 */
+    uint32_t caps;
+    struct ProcPort port;
 
     /* FXSAVE 区域（512 字节，16 字节对齐）：只保存 XMM/x87，
      * 内核自身不执行 SSE，切换进程时显式保存/恢复。 */
@@ -143,6 +166,11 @@ struct Process *process_current(void);
 
 /* 创建进程：分配 PML4、映射用户栈。失败返回 0。 */
 struct Process *process_create(const char *name, uint32_t quota);
+
+/* 带能力位创建：caps 是 SAYLTER_CAP_* 的位或。内核与特权服务用它，
+ * 普通程序由 process_create 授予 CAP_FS。 */
+struct Process *process_create_caps(const char *name, uint32_t quota,
+                                    uint32_t caps);
 
 /* 把一段扁平镜像复制到 USER_BASE 起（按需映射页面）。成功返回 1。 */
 int process_load_image(struct Process *p, const void *image, uint32_t len);
@@ -172,6 +200,9 @@ int process_selftest(void);
 /* 句柄隔离自测：两个进程各自打开文件，句柄号相同但实例独立，
  * 一个进程关闭不影响另一个；进程销毁后槽位全部释放。 */
 int process_fd_selftest(void);
+
+/* Ring3 地基自测：能力位拦截越权、进程邮箱收发与队列上限。 */
+int process_ring3_selftest(void);
 
 /* 运行内嵌的 ring3 演示程序（打印 + 故意野指针）。 */
 int process_run_usertest(void);

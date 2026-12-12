@@ -394,6 +394,11 @@ struct Process *process_current(void) {
 }
 
 struct Process *process_create(const char *name, uint32_t quota) {
+    return process_create_caps(name, quota, SAYLTER_CAP_FS);
+}
+
+struct Process *process_create_caps(const char *name, uint32_t quota,
+                                    uint32_t caps) {
     if (!g_ready) return 0;
 
     struct Process *p = 0;
@@ -432,6 +437,11 @@ struct Process *process_create(const char *name, uint32_t quota) {
         p->files[i].type = 0;
     }
     p->files_open = 0;
+    p->caps = caps;
+    p->port.head = 0;
+    p->port.tail = 0;
+    p->port.count = 0;
+    p->port.open = 0;
     p->kernel_stack_top = (uint64_t)(uintptr_t)&g_kstacks[p->pid][PROC_KSTACK_SIZE];
     proc_strcpy(p->name, name ? name : "process", PROC_NAME_MAX);
 
@@ -844,6 +854,21 @@ void process_destroy(struct Process *p) {
         p->files[i].type = 0;
     }
     p->files_open = 0;
+
+    /* 邮箱随进程一起回收：清空队列并把端口标记为关闭，这样别的进程
+     * 再向这个 pid 发消息会拿到 ENOENT，而不是投进一个死邮箱。 */
+    p->port.head = 0;
+    p->port.tail = 0;
+    p->port.count = 0;
+    p->port.open = 0;
+    for (int i = 0; i < PROC_MSG_DEPTH; i++) {
+        p->port.msgs[i].from = 0;
+        p->port.msgs[i].len = 0;
+        for (int k = 0; k < PROC_MSG_BYTES; k++) p->port.msgs[i].data[k] = 0;
+    }
+
+    /* 能力位归零：槽位被复用时必须从最小权限重新授予。 */
+    p->caps = 0;
 }
 
 void process_dump(void) {
@@ -1084,6 +1109,7 @@ static int proc_file_slot(struct Process *p) {
  * 不经过 int 0x80，因此不需要伪造用户态上下文。 */
 static int proc_file_open(struct Process *p, const char *path, int mode) {
     if (!p) return SAYLTER_EINVAL;
+    if (!(p->caps & SAYLTER_CAP_FS)) return SAYLTER_EPERM;
     if (mode != (int)SAYLTER_O_RDONLY && mode != (int)SAYLTER_O_WRONLY) {
         return SAYLTER_EINVAL;
     }
@@ -1117,6 +1143,7 @@ static int proc_file_open(struct Process *p, const char *path, int mode) {
 
 static int proc_file_read(struct Process *p, int fd, uint8_t *buf, int len) {
     if (!p || fd < 0 || fd >= PROC_MAX_FDS || len <= 0) return SAYLTER_EBADF;
+    if (!(p->caps & SAYLTER_CAP_FS)) return SAYLTER_EPERM;
 
     struct ProcFile *pf = &p->files[fd];
     if (!pf->fh) return SAYLTER_EBADF;
@@ -1130,6 +1157,7 @@ static int proc_file_read(struct Process *p, int fd, uint8_t *buf, int len) {
 
 static int proc_file_write(struct Process *p, int fd, const uint8_t *buf, int len) {
     if (!p || fd < 0 || fd >= PROC_MAX_FDS || len <= 0) return SAYLTER_EBADF;
+    if (!(p->caps & SAYLTER_CAP_FS)) return SAYLTER_EPERM;
 
     struct ProcFile *pf = &p->files[fd];
     if (!pf->fh) return SAYLTER_EBADF;
@@ -1144,6 +1172,7 @@ static int proc_file_write(struct Process *p, int fd, const uint8_t *buf, int le
 
 static int proc_file_close(struct Process *p, int fd) {
     if (!p || fd < 0 || fd >= PROC_MAX_FDS) return SAYLTER_EBADF;
+    if (!(p->caps & SAYLTER_CAP_FS)) return SAYLTER_EPERM;
 
     struct ProcFile *pf = &p->files[fd];
     if (!pf->fh) return SAYLTER_EBADF;
@@ -1164,6 +1193,7 @@ static int proc_file_stat(struct Process *p, int fd, struct SaylterFileStat *out
     int i;
 
     if (!p || !out || fd < 0 || fd >= PROC_MAX_FDS) return SAYLTER_EBADF;
+    if (!(p->caps & SAYLTER_CAP_FS)) return SAYLTER_EPERM;
 
     struct ProcFile *pf = &p->files[fd];
     if (!pf->fh) return SAYLTER_EBADF;
@@ -1181,6 +1211,7 @@ static int proc_file_stat(struct Process *p, int fd, struct SaylterFileStat *out
 
 static int proc_file_seek(struct Process *p, int fd, uint32_t offset) {
     if (!p || fd < 0 || fd >= PROC_MAX_FDS) return SAYLTER_EBADF;
+    if (!(p->caps & SAYLTER_CAP_FS)) return SAYLTER_EPERM;
 
     struct ProcFile *pf = &p->files[fd];
     if (!pf->fh) return SAYLTER_EBADF;
@@ -1261,6 +1292,76 @@ static uint64_t sys_write_file(struct Process *p, uint64_t fd, uint64_t va,
 
     if (err && done == 0) return (uint64_t)(int64_t)err;
     return done;
+}
+
+/* ============================================================
+ * 进程邮箱（Track 01：Ring3 服务化的地基）
+ * ------------------------------------------------------------
+ * 服务化之后，文件系统/网络服务是独立的 ring3 进程，客户端不能
+ * 共享指针，只能由内核中转消息。因此这里刻意做成：
+ *
+ *   - 消息定长（PROC_MSG_BYTES），拷贝入队，不传递任何用户指针；
+ *   - 队列深度固定（PROC_MSG_DEPTH），不动态分配，不会在中断
+ *     上下文里触发内存分配；
+ *   - 满则 ENOSPC、空则返回 0，由发送方自己退避重试，内核不阻塞。
+ *
+ * 端口号就是 pid：进程被 process_destroy 回收时邮箱一并清空，
+ * 所以不存在"pid 复用后收到上个进程的残留消息"。
+ * ============================================================ */
+
+static struct Process *proc_by_pid(uint32_t pid) {
+    for (int i = 0; i < PROC_MAX; i++) {
+        if (g_procs[i].state != PROC_FREE && (uint32_t)g_procs[i].pid == pid) {
+            return &g_procs[i];
+        }
+    }
+    return 0;
+}
+
+static int proc_port_open(struct Process *p) {
+    if (!p) return SAYLTER_EINVAL;
+    p->port.head = 0;
+    p->port.tail = 0;
+    p->port.count = 0;
+    p->port.open = 1;
+    return p->pid;
+}
+
+static int proc_port_send(struct Process *from, uint32_t to_pid,
+                          const uint8_t *data, uint32_t len) {
+    if (!from || !data) return SAYLTER_EINVAL;
+    if (len == 0 || len > PROC_MSG_BYTES) return SAYLTER_EINVAL;
+
+    struct Process *to = proc_by_pid(to_pid);
+    if (!to || !to->port.open) return SAYLTER_ENOENT;
+    if (to->port.count >= PROC_MSG_DEPTH) return SAYLTER_ENOSPC;
+
+    struct ProcMsg *m = &to->port.msgs[to->port.tail];
+    m->from = (uint32_t)from->pid;
+    m->len = len;
+    /* 整块清零再拷有效长度：接收方会拷出定长结构，不清零就等于把
+     * 上一条消息的残留字节泄漏给下一个接收者。 */
+    for (uint32_t i = 0; i < PROC_MSG_BYTES; i++) {
+        m->data[i] = (i < len) ? data[i] : 0;
+    }
+    to->port.tail = (to->port.tail + 1u) % (uint32_t)PROC_MSG_DEPTH;
+    to->port.count++;
+    return 0;
+}
+
+static int proc_port_recv(struct Process *p, struct SaylterMsg *out, uint32_t cap) {
+    if (!p || !out) return SAYLTER_EINVAL;
+    if (cap < (uint32_t)sizeof(struct SaylterMsg)) return SAYLTER_EINVAL;
+    if (!p->port.open) return SAYLTER_EPERM;
+    if (p->port.count == 0) return 0;
+
+    struct ProcMsg *m = &p->port.msgs[p->port.head];
+    out->from = m->from;
+    out->len = m->len;
+    for (uint32_t i = 0; i < SAYLTER_MSG_BYTES; i++) out->data[i] = m->data[i];
+    p->port.head = (p->port.head + 1u) % (uint32_t)PROC_MSG_DEPTH;
+    p->port.count--;
+    return 1;
 }
 
 uint64_t syscall_dispatch(struct SysFrame *f) {
@@ -1445,7 +1546,15 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
         int listed;
         int written = 0;
 
-        if (!p || user_copy_str(p, f->rdi, path, (int)sizeof(path)) < 0) {
+        if (!p) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        if (!(p->caps & SAYLTER_CAP_FS)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        if (user_copy_str(p, f->rdi, path, (int)sizeof(path)) < 0) {
             f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
             break;
         }
@@ -1488,6 +1597,62 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
 
     case SYS_SEEK:
         f->rax = (uint64_t)(int64_t)proc_file_seek(p, (int)f->rdi, (uint32_t)f->rsi);
+        break;
+
+    case SYS_PORT_OPEN:
+        f->rax = (uint64_t)(int64_t)proc_port_open(p);
+        break;
+
+    case SYS_PORT_SEND: {
+        char msg[PROC_MSG_BYTES];
+
+        if (!p) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        if (f->rdx == 0 || f->rdx > (uint64_t)PROC_MSG_BYTES) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        if (user_read_buf(p, f->rsi, msg, (int)f->rdx) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        f->rax = (uint64_t)(int64_t)proc_port_send(p, (uint32_t)f->rdi,
+                                                   (const uint8_t *)msg,
+                                                   (uint32_t)f->rdx);
+        break;
+    }
+
+    case SYS_PORT_RECV: {
+        struct SaylterMsg msg;
+
+        if (!p) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        /* 先验证用户缓冲可写，再出队：否则消息会在出队后写回失败，
+         * 接收方既拿不到内容也丢掉了这条消息。 */
+        if (f->rsi < (uint64_t)sizeof(struct SaylterMsg) ||
+            !user_range_ok(p, f->rdi, (uint64_t)sizeof(struct SaylterMsg))) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        int r = proc_port_recv(p, &msg, (uint32_t)f->rsi);
+        if (r <= 0) {
+            f->rax = (uint64_t)(int64_t)r;
+            break;
+        }
+        if (user_write_buf(p, f->rdi, (const char *)&msg, (int)sizeof(msg)) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        f->rax = 1;
+        break;
+    }
+
+    case SYS_CAP_GET:
+        f->rax = p ? (uint64_t)p->caps : 0;
         break;
 
     default:
@@ -1788,6 +1953,213 @@ int process_fd_selftest(void) {
     vfs_remove(tmp_path);
 
     printk("fdtest: handle isolation %s\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+/* ============================================================
+ * Ring3 地基自测（Track 01）
+ * ------------------------------------------------------------
+ * 不进入用户态，直接对内核数据结构做四项检查，覆盖服务化之前
+ * 必须成立的所有前提：
+ *
+ *   1. 能力位：没有 CAP_FS 的进程被拒绝在路径解析之前（EPERM），
+ *      有能力的进程不会被误拒；
+ *   2. 能力位不被进程自报：caps 只能来自创建者授予，SYS_CAP_GET
+ *      返回的就是内核里的值；
+ *   3. 邮箱收发：内容/发送者 pid/长度逐字节一致，空队列返回 0；
+ *   4. 队列上限与生命周期：写满返回 ENOSPC、未开端口 ENOENT、
+ *      进程销毁后旧 pid 立刻不可达。
+ * ============================================================ */
+int process_ring3_selftest(void) {
+    static const char hello[] = "hello-from-a";
+    static const char tmp_path[] = "ring3test.tmp";
+
+    if (!g_ready) {
+        printk("ring3test: process subsystem not initialized\n");
+        return 0;
+    }
+
+    struct Process *a = process_create_caps("r3-a", 0,
+                                            SAYLTER_CAP_FS | SAYLTER_CAP_NET);
+    struct Process *b = process_create_caps("r3-b", 0, 0);
+    struct Process *c = process_create_caps("r3-c", 0, 0);
+    if (!a || !b || !c) {
+        printk("ring3test: FAIL (process_create_caps)\n");
+        if (a) process_destroy(a);
+        if (b) process_destroy(b);
+        if (c) process_destroy(c);
+        return 0;
+    }
+
+    int pass = 1;
+
+    /* ---- 1) 能力位 ---- */
+    if ((a->caps & SAYLTER_CAP_FS) == 0 ||
+        (a->caps & SAYLTER_CAP_NET) == 0 ||
+        (a->caps & SAYLTER_CAP_GPU) != 0) {
+        printk("ring3test: cap bits 0x%x (expect FS|NET)\n",
+               (unsigned int)a->caps);
+        pass = 0;
+    }
+    if (b->caps != 0) {
+        printk("ring3test: caps of r3-b = 0x%x (expect 0)\n",
+               (unsigned int)b->caps);
+        pass = 0;
+    }
+
+    /* 无能力进程：连路径都不解析，直接 EPERM。
+     * 有能力进程：只把 EPERM 判为错误；ENOENT 说明当前没有挂载
+     * 文件系统，那是环境限制而不是能力模型的问题。 */
+    int deny_open = proc_file_open(b, tmp_path, (int)SAYLTER_O_WRONLY);
+    if (deny_open != SAYLTER_EPERM) {
+        printk("ring3test: unprivileged open %d (expect EPERM %d)\n",
+               deny_open, SAYLTER_EPERM);
+        pass = 0;
+    }
+    int allow_open = proc_file_open(a, tmp_path, (int)SAYLTER_O_WRONLY);
+    if (allow_open == SAYLTER_EPERM) {
+        printk("ring3test: privileged open denied (expect allowed)\n");
+        pass = 0;
+    }
+    if (allow_open >= 0) {
+        proc_file_close(a, allow_open);
+        vfs_remove(tmp_path);
+    }
+
+    /* 读/写/关闭/定位同样受能力位约束：r3-b 的越权调用必须是 EPERM，
+     * 而不是先撞上句柄表返回 EBADF。 */
+    uint8_t tmpb[4];
+    int deny_read = proc_file_read(b, 0, tmpb, 4);
+    int deny_write2 = proc_file_write(b, 0, tmpb, 4);
+    int deny_close = proc_file_close(b, 0);
+    int deny_seek = proc_file_seek(b, 0, 0);
+    if (deny_read != SAYLTER_EPERM || deny_write2 != SAYLTER_EPERM ||
+        deny_close != SAYLTER_EPERM || deny_seek != SAYLTER_EPERM) {
+        printk("ring3test: unprivileged fd ops %d/%d/%d/%d (expect EPERM)\n",
+               deny_read, deny_write2, deny_close, deny_seek);
+        pass = 0;
+    }
+
+    /* ---- 2) 端口开启 ---- */
+    int pa = proc_port_open(a);
+    int pb = proc_port_open(b);
+    if (pa != a->pid || pb != b->pid || !a->port.open || !b->port.open) {
+        printk("ring3test: port open a=%d b=%d (expect %d/%d)\n",
+               pa, pb, a->pid, b->pid);
+        pass = 0;
+    }
+    if (c->port.open) {
+        printk("ring3test: r3-c port opened without SYS_PORT_OPEN\n");
+        pass = 0;
+    }
+
+    /* ---- 3) 空邮箱 ---- */
+    struct SaylterMsg mail;
+    int empty = proc_port_recv(b, &mail, (uint32_t)sizeof(mail));
+    if (empty != 0) {
+        printk("ring3test: recv on empty port %d (expect 0)\n", empty);
+        pass = 0;
+    }
+
+    /* ---- 4) 单条消息内容校验 ---- */
+    int send_rc = proc_port_send(a, (uint32_t)b->pid,
+                                 (const uint8_t *)hello,
+                                 (uint32_t)sizeof(hello) - 1);
+    int recv_rc = proc_port_recv(b, &mail, (uint32_t)sizeof(mail));
+    if (send_rc != 0 || recv_rc != 1) {
+        printk("ring3test: send/recv %d/%d (expect 0/1)\n", send_rc, recv_rc);
+        pass = 0;
+    } else {
+        if (mail.from != (uint32_t)a->pid) {
+            printk("ring3test: sender pid %u (expect %d)\n",
+                   (unsigned int)mail.from, a->pid);
+            pass = 0;
+        }
+        if (mail.len != (uint32_t)sizeof(hello) - 1) {
+            printk("ring3test: payload len %u (expect %u)\n",
+                   (unsigned int)mail.len, (unsigned int)sizeof(hello) - 1);
+            pass = 0;
+        }
+        for (uint32_t i = 0; i < sizeof(hello) - 1 && i < SAYLTER_MSG_BYTES; i++) {
+            if (mail.data[i] != (uint8_t)hello[i]) {
+                printk("ring3test: payload byte %u mismatch\n", (unsigned int)i);
+                pass = 0;
+                break;
+            }
+        }
+        /* 有效长度之后必须是零：不允许把上一条消息的残留泄漏出去 */
+        for (uint32_t i = (uint32_t)sizeof(hello) - 1; i < SAYLTER_MSG_BYTES; i++) {
+            if (mail.data[i] != 0) {
+                printk("ring3test: payload tail not zeroed at %u\n",
+                       (unsigned int)i);
+                pass = 0;
+                break;
+            }
+        }
+    }
+
+    /* ---- 5) 队列上限 ---- */
+    int filled = 0;
+    for (int i = 0; i < PROC_MSG_DEPTH; i++) {
+        if (proc_port_send(a, (uint32_t)b->pid, (const uint8_t *)"x", 1) == 0) {
+            filled++;
+        }
+    }
+    int overflow = proc_port_send(a, (uint32_t)b->pid, (const uint8_t *)"x", 1);
+    if (filled != PROC_MSG_DEPTH || overflow != SAYLTER_ENOSPC) {
+        printk("ring3test: queue filled=%d overflow=%d (expect %d/%d)\n",
+               filled, overflow, PROC_MSG_DEPTH, SAYLTER_ENOSPC);
+        pass = 0;
+    }
+
+    /* 排空后必须回到"空"状态，不能残留计数 */
+    int drained = 0;
+    while (proc_port_recv(b, &mail, (uint32_t)sizeof(mail)) == 1) drained++;
+    if (drained != PROC_MSG_DEPTH || b->port.count != 0 || b->port.head != b->port.tail) {
+        printk("ring3test: drained=%d count=%u (expect %d/0)\n",
+               drained, (unsigned int)b->port.count, PROC_MSG_DEPTH);
+        pass = 0;
+    }
+
+    /* ---- 6) 未开邮箱 / 非法参数 ---- */
+    int no_port = proc_port_send(a, (uint32_t)c->pid, (const uint8_t *)"x", 1);
+    if (no_port != SAYLTER_ENOENT) {
+        printk("ring3test: send to closed port %d (expect ENOENT %d)\n",
+               no_port, SAYLTER_ENOENT);
+        pass = 0;
+    }
+    int no_recv = proc_port_recv(c, &mail, (uint32_t)sizeof(mail));
+    if (no_recv != SAYLTER_EPERM) {
+        printk("ring3test: recv on closed port %d (expect EPERM %d)\n",
+               no_recv, SAYLTER_EPERM);
+        pass = 0;
+    }
+    int too_big = proc_port_send(a, (uint32_t)b->pid, (const uint8_t *)hello,
+                                 (uint32_t)PROC_MSG_BYTES + 1u);
+    int zero_len = proc_port_send(a, (uint32_t)b->pid, (const uint8_t *)hello, 0);
+    int short_cap = proc_port_recv(b, &mail, 8);
+    if (too_big != SAYLTER_EINVAL || zero_len != SAYLTER_EINVAL ||
+        short_cap != SAYLTER_EINVAL) {
+        printk("ring3test: arg checks %d/%d/%d (expect EINVAL)\n",
+               too_big, zero_len, short_cap);
+        pass = 0;
+    }
+
+    /* ---- 7) 生命周期：销毁后旧 pid 不可达 ---- */
+    int dead_pid = b->pid;
+    process_destroy(b);
+    b = 0;
+    int after_death = proc_port_send(a, (uint32_t)dead_pid, (const uint8_t *)"x", 1);
+    if (after_death != SAYLTER_ENOENT) {
+        printk("ring3test: send to destroyed pid %d (expect ENOENT)\n",
+               after_death);
+        pass = 0;
+    }
+
+    process_destroy(a);
+    process_destroy(c);
+
+    printk("ring3test: ring3 foundation %s\n", pass ? "PASS" : "FAIL");
     return pass;
 }
 

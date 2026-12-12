@@ -39,8 +39,26 @@ enum {
     SYS_CLOSE      = 16,  /* rdi = fd；返回 0 或负错误码 */
     SYS_FSTAT      = 17,  /* rdi = fd, rsi = struct SaylterFileStat *；返回 0 或负错误码 */
     SYS_READDIR    = 18,  /* rdi = path, rsi = 数组, rdx = 容量；返回条数或负错误码 */
-    SYS_SEEK       = 19   /* rdi = fd, rsi = offset；返回新位置或负错误码 */
+    SYS_SEEK       = 19,  /* rdi = fd, rsi = offset；返回新位置或负错误码 */
+
+    /* ---- 进程间通信（Track 01：Ring3 服务化的地基） ----
+     * 每个进程有一个固定深度的小邮箱，消息定长、拷贝传递，
+     * 不共享指针。服务化之后，文件系统/网络服务就是靠它收请求。 */
+    SYS_PORT_OPEN  = 20,  /* 启用当前进程的邮箱；返回端口号（等于 pid）或负错误码 */
+    SYS_PORT_SEND  = 21,  /* rdi = 目标 pid, rsi = buf, rdx = len；0 = 成功 */
+    SYS_PORT_RECV  = 22,  /* rdi = struct SaylterMsg *, rsi = 结构容量；1 = 收到，0 = 空 */
+    SYS_CAP_GET    = 23   /* 返回当前进程的能力位图 */
 };
+
+/* 能力位：服务启动时声明，越权调用直接 EPERM。
+ * 内核不信任进程自报的身份，能力只由创建者授予。 */
+#define SAYLTER_CAP_FS     (1u << 0)   /* 文件读写 */
+#define SAYLTER_CAP_NET    (1u << 1)   /* 网络 */
+#define SAYLTER_CAP_GPU    (1u << 2)   /* 图形/帧缓冲 */
+#define SAYLTER_CAP_ADMIN  (1u << 3)   /* 用户/权限/卷管理 */
+#define SAYLTER_CAP_ALL    0xFFFFFFFFu
+
+#define SAYLTER_MSG_BYTES  96
 
 /* ============================================================
  * 错误码
@@ -56,6 +74,7 @@ enum {
 #define SAYLTER_ENOSPC   (-5)   /* 句柄表、磁盘或配额耗尽 */
 #define SAYLTER_EIO      (-6)   /* 底层 I/O 失败 */
 #define SAYLTER_ENOTDIR  (-7)   /* 目标不是目录 */
+#define SAYLTER_EPERM    (-8)   /* 进程缺少对应能力 */
 
 /* 打开模式 */
 #define SAYLTER_O_RDONLY 0u
@@ -83,6 +102,13 @@ struct SaylterDirEntry {
     uint32_t uid;
     uint32_t gid;
     char     name[96];
+};
+
+/* SYS_PORT_RECV 的收件结构：发送者 pid + 实际长度 + 定长负载。 */
+struct SaylterMsg {
+    uint32_t from;
+    uint32_t len;
+    uint8_t  data[SAYLTER_MSG_BYTES];
 };
 
 /* SYS_CPU_FEATURES 返回位。用户程序据此选择 SSE4.2 / SSE3 / 标量实现。 */

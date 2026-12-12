@@ -790,6 +790,8 @@ static const char *help_text[] = {
     "  proc                            List processes and their address spaces",
     "  procselftest                    Verify per-process address isolation",
     "  usertest                        Run the ring3 demo (print + fault, no BSOD)",
+    "  fdtest                          File handle isolation + ring3 file syscalls",
+    "  ring3test                       Capability bits, process mailbox, IPC limits",
     "  schedtest                       Preemptive multiprocess test (spin/talk/crash)",
     "  smpusertest                     Run user processes on all CPU cores (Phase 10)",
     "  guibench [n]                    Measure VBE present latency (full frame + rect)",
@@ -1373,7 +1375,7 @@ static const char *builtin_cmds[] = {
     "mkdir","rmdir","rm","del","df","nano","edit","vizcormin","app","cat","run","bg","kill","gui","ime","version","uname","systeminfo","whoami","date","mem","linktest",
     "reboot","poweroff","shutdown","halt","acpi","powercfg","bootmode","mouse","ps","smp","cpu",
     "useradd","passwd","su","logout","chmod","chown",
-    "proc","procselftest","usertest","fdtest","vfs","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","serial","runexe","sfc",
+    "proc","procselftest","usertest","fdtest","ring3test","vfs","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","serial","runexe","sfc",
     "ip","ifconfig","curl","ping","nslookup", 0
 };
 
@@ -3821,6 +3823,14 @@ static void cmd_fdtest(const char *args) {
     process_run_fdtest();
 }
 
+/* ring3test：能力位与进程邮箱的内核侧自测。
+ * 覆盖"服务搬到 ring3"之前必须成立的前提：越权 EPERM、消息内容、
+ * 队列上限、销毁后不可达。 */
+static void cmd_ring3test(const char *args) {
+    (void)args;
+    process_ring3_selftest();
+}
+
 /* vfs：查看 VFS 后端与页缓存状态。
  * 命中率是判断缓存是否真正生效的唯一依据，所以单独列出来。
  * `vfs test` 会跑一次缓存自测。 */
@@ -4784,6 +4794,7 @@ static int exec_cmd(const char *cmd, char *args) {
     else if (cmd_strcmp(cmd, "procselftest") == 0) cmd_procselftest(args);
     else if (cmd_strcmp(cmd, "usertest") == 0) cmd_usertest(args);
     else if (cmd_strcmp(cmd, "fdtest") == 0) cmd_fdtest(args);
+    else if (cmd_strcmp(cmd, "ring3test") == 0) cmd_ring3test(args);
     else if (cmd_strcmp(cmd, "vfs") == 0) cmd_vfs(args);
     else if (cmd_strcmp(cmd, "schedtest") == 0) cmd_schedtest(args);
     else if (cmd_strcmp(cmd, "smpusertest") == 0) cmd_smpusertest(args);
