@@ -4907,15 +4907,26 @@ void shell_main(void) {
         /* 内置没有 → 再尝试作为 .slyz 可执行文件执行 */
         if (try_run_slyz_by_name(cmd)) continue;
 
-        /* 未找到 → 试试纠错 */
+        /* 未找到：报告错误并给出最相似命令。
+         * 不弹交互式确认——命令写错时直接告诉用户哪里错、
+         * 最接近的命令是什么，然后回到提示符，由用户自己决定。 */
         const char *guess = find_closest(cmd);
+        int looks_like_path = 0;
+        for (const char *p = cmd; *p; p++) {
+            if (*p == '\\' || *p == '/') looks_like_path = 1;
+        }
+
+        printk("saylter: '%s' 不是可识别的命令。\n", cmd);
         if (guess) {
-            printk("saylter: '%s' is not a command. Did you mean '%s'? [y/N] ", cmd, guess);
-            if (read_yes_no()) {
-                exec_cmd(guess, args);
-            }
+            printk("\n  最相似的命令是:\n    > %s\n\n", guess);
+        }
+        if (looks_like_path) {
+            printk("请确认该文件存在；用 dir 查看当前目录内容。\n");
+        } else if (guess) {
+            printk("请检查拼写，或输入 help 查看全部内置命令。\n");
         } else {
-            printk("saylter: command not found: %s\n", cmd);
+            printk("请检查拼写，或输入 help 查看全部内置命令；\n"
+                   "程序也可以放在 \\system\\apps 下用文件名直接运行。\n");
         }
     }
 }
