@@ -48,6 +48,11 @@ typedef struct GuiExternalHost {
     void (*mouse)(int x, int y, int button);
     void (*close)(void);
     void (*resize)(int w, int h);
+    /* 逐帧鼠标位置（x/y 为内容区局部坐标，in_window=0 表示已移出）。
+     * 用于应用自绘 hover 与光标形状；为空表示不需要。 */
+    void (*move)(int x, int y, int in_window, int down);
+    /* 右键按下（内容区局部坐标）。 */
+    void (*rclick)(int x, int y);
 } GuiExternalHost;
 
 /* 打开/关闭唯一的原生应用窗口。w/h 是建议的内容区尺寸。 */
@@ -75,5 +80,18 @@ void     gui_ext_request_close(void);
 /* 图形会话是否在运行。shell 用它决定 runexe 加载带 user32 导入的
  * 程序时走"窗口托管"，还是直接拒绝（TTY 会话没有窗口系统）。 */
 int      gui_session_active(void);
+
+/* ---- 光标形状（SetCursor 的内核后端） ----
+ * 应用只能选形状，不能自己画光标：桌面负责像素与热区，
+ * 指针移出窗口时由宿主恢复箭头。 */
+#define GUI_CURSOR_ARROW 0
+#define GUI_CURSOR_IBEAM 1
+#define GUI_CURSOR_HAND  2
+#define GUI_CURSOR_WAIT  3
+#define GUI_CURSOR_CROSS 4
+#define GUI_CURSOR_SHAPES 5
+
+void gui_cursor_set_shape(int shape);
+int  gui_cursor_shape(void);
 
 #endif /* GUI_H */

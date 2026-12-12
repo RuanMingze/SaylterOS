@@ -2081,6 +2081,10 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
         f->rax = (uint64_t)gui_pe_sys_close(p);
         break;
 
+    case SYS_GUI_CURSOR:
+        f->rax = (uint64_t)gui_pe_sys_cursor(p, f->rdi);
+        break;
+
     default:
         f->rax = (uint64_t)-1;
         break;

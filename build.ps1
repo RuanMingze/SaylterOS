@@ -493,7 +493,7 @@ Write-Host ("  OK peregtest.exe ({0} bytes)" -f (Get-Item $peReg).Length)
 # 图形应用样本：导入 USER32.dll，由桌面窗口宿主托管运行。
 # GDI 原语来自 gdi32，注册窗口/消息循环来自 user32，两者都要显式链接。
 $peWin = "$bld\pewindow.exe"
-$peWinLog = & $gcc '-O2' '-o' $peWin 'samples\pe\window.c' '-lgdi32' '-luser32' 2>&1
+$peWinLog = & $gcc '-O2' '-o' $peWin 'samples\pe\window.c' '-lgdi32' '-luser32' '-lcomdlg32' 2>&1
 if (!(Test-Path $peWin)) {
     Write-Host '  PE WINDOW SAMPLE BUILD FAILED' -ForegroundColor Red
     $peWinLog | Select-Object -Last 20 | ForEach-Object { Write-Host "    $_" }

@@ -6077,6 +6077,19 @@ static void gui_desktop_rclick(int x, int y) {
         return;
     }
 
+    /* 原生应用窗口（含 PE 图形程序）：右键先交给应用，
+     * 应用可以弹自己的 TrackPopupMenu 菜单。 */
+    if (g_wins[WIN_EXTERNAL].open && !g_wins[WIN_EXTERNAL].minimized &&
+        g_ext_host && g_ext_host->rclick &&
+        win_topmost_at(x, y) == WIN_EXTERNAL) {
+        ui_rect ec = win_content_rect(&g_wins[WIN_EXTERNAL].r);
+        if (g_point_in(&ec, x, y)) {
+            g_ext_host->rclick(x - ec.x, y - ec.y);
+            dirty_window(WIN_EXTERNAL);
+            return;
+        }
+    }
+
     /* 任务栏图标右键：打开"打开/取消固定"或"关闭/结束任务/固定"菜单 */
     if (gui_in_taskbar(x, y)) {
         gui_taskbar_rclick(x, y);
@@ -7347,6 +7360,17 @@ static int gui_desktop_run(void) {
             int is_top = (win_topmost_at(g_mx, g_my) == mw);
             int down = (is_top && g_point_in(&mc, g_mx, g_my) && g_mdown) ? 1 : 0;
             gui_app_mouse(mw, lx, ly, down);
+        }
+
+        /* 原生应用窗口（含 PE 图形程序）同样逐帧转发鼠标位置：
+         * 应用据此更新 hover，并用 SetCursor 切换光标形状。 */
+        if (g_wins[WIN_EXTERNAL].open && !g_wins[WIN_EXTERNAL].minimized &&
+            g_ext_host && g_ext_host->move) {
+            ui_rect ec = win_content_rect(&g_wins[WIN_EXTERNAL].r);
+            int inside = g_point_in(&ec, g_mx, g_my) &&
+                         win_topmost_at(g_mx, g_my) == WIN_EXTERNAL;
+            g_ext_host->move(g_mx - ec.x, g_my - ec.y, inside,
+                             (inside && g_mdown) ? 1 : 0);
         }
 
         /* 任务栏固定图标拖动排序 */

@@ -102,7 +102,11 @@ enum {
     SYS_GUI_DRAW      = 34,
     SYS_GUI_EVENT     = 35,
     SYS_GUI_STATE     = 36,
-    SYS_GUI_WIN_CLOSE = 37
+    SYS_GUI_WIN_CLOSE = 37,
+
+    /* 光标形状：rdi = SAYLTER_CURSOR_*。应用只能选形状，
+     * 像素与热区由桌面统一负责（越界值退回箭头）。 */
+    SYS_GUI_CURSOR    = 38
 };
 
 #define SAYLTER_FB_RECT_MAX 64
@@ -293,6 +297,15 @@ struct SaylterDraw {
 #define SAYLTER_GUI_EV_KEY     5   /* a = ASCII 字符（<0x20 为控制键） */
 #define SAYLTER_GUI_EV_WHEEL   6   /* a = 滚轮增量（正 = 向上） */
 #define SAYLTER_GUI_EV_RESIZE  7   /* a = 新内容区宽, b = 高 */
+#define SAYLTER_GUI_EV_RBUTTON 8   /* a = 1 按下 / 0 抬起, b = x, c = y */
+#define SAYLTER_GUI_EV_MOVE    9   /* a = x, b = y, c = 是否按住 */
+
+/* 光标形状编号（与内核 GUI_CURSOR_* 一一对应） */
+#define SAYLTER_CURSOR_ARROW 0
+#define SAYLTER_CURSOR_IBEAM 1
+#define SAYLTER_CURSOR_HAND  2
+#define SAYLTER_CURSOR_WAIT  3
+#define SAYLTER_CURSOR_CROSS 4
 
 struct SaylterGuiEvent {
     uint32_t type;

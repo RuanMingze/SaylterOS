@@ -40,5 +40,6 @@ int64_t gui_pe_sys_draw(struct Process *p, uint64_t draw_va);
 int64_t gui_pe_sys_event(struct Process *p, uint64_t event_va);
 int64_t gui_pe_sys_state(struct Process *p, uint64_t state_va);
 int64_t gui_pe_sys_close(struct Process *p);
+int64_t gui_pe_sys_cursor(struct Process *p, uint64_t shape);
 
 #endif /* GUI_PE_H */

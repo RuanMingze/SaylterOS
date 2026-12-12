@@ -334,7 +334,9 @@ void gui_delay_ms(uint32_t ms) {
  * 鼠标光标
  * ============================================================ */
 
-static const char *gui_cursor_img[GUI_CURSOR_H] = {
+/* 每种光标形状一张 16x24 的字符图：X = 黑色描边，W = 白色填充，
+ * 其余为透明。鼠标热区固定在左上角 (0,0)，与 Windows 的箭头一致。 */
+static const char *const g_cursor_arrow[GUI_CURSOR_H] = {
     "X...............",
     "XX..............",
     "XWX.............",
@@ -361,6 +363,144 @@ static const char *gui_cursor_img[GUI_CURSOR_H] = {
     "................"
 };
 
+static const char *const g_cursor_ibeam[GUI_CURSOR_H] = {
+    "................",
+    "................",
+    "................",
+    "......XXXX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XXXX......",
+    "................",
+    "................"
+};
+
+static const char *const g_cursor_hand[GUI_CURSOR_H] = {
+    "................",
+    "................",
+    "................",
+    "................",
+    "......XX........",
+    ".....XWWX.......",
+    ".....XWWX.......",
+    ".....XWWXXX.....",
+    ".....XWWXWWXX...",
+    ".XX..XWWXWWXWX..",
+    "XWWX.XWWXWWXWX..",
+    "XWWXXWWWWWWWWX..",
+    ".XWWWWWWWWWWWX..",
+    "..XWWWWWWWWWWX..",
+    "...XWWWWWWWWWX..",
+    "....XWWWWWWWX...",
+    ".....XXXXXXX....",
+    "................",
+    "................",
+    "................",
+    "................",
+    "................",
+    "................",
+    "................"
+};
+
+static const char *const g_cursor_wait[GUI_CURSOR_H] = {
+    "................",
+    "................",
+    "................",
+    "..XXXXXXXXXXXX..",
+    "..XWWWWWWWWWWX..",
+    "..XWXWWWWWWXWX..",
+    "...XWXWWWWXWX...",
+    "....XWWWWWWX....",
+    ".....XWWWWX.....",
+    "......XWWX......",
+    "......XWWX......",
+    ".....XWWWWX.....",
+    "....XWWWWWWX....",
+    "...XWXWWWWXWX...",
+    "..XWXWWWWWWXWX..",
+    "..XWWWWWWWWWWX..",
+    "..XXXXXXXXXXXX..",
+    "................",
+    "................",
+    "................",
+    "................",
+    "................",
+    "................",
+    "................"
+};
+
+static const char *const g_cursor_cross[GUI_CURSOR_H] = {
+    "................",
+    "................",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "..XXXXXWWXXXXX..",
+    "..XWWWWWWWWWWX..",
+    "..XXXXXWWXXXXX..",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "......XWWX......",
+    "................",
+    "................",
+    "................"
+};
+
+static const char *const *const g_cursor_shapes[GUI_CURSOR_SHAPES] = {
+    g_cursor_arrow,
+    g_cursor_ibeam,
+    g_cursor_hand,
+    g_cursor_wait,
+    g_cursor_cross
+};
+
+static int g_cursor_shape = GUI_CURSOR_ARROW;
+
+void gui_cursor_set_shape(int shape) {
+    if (shape < 0 || shape >= GUI_CURSOR_SHAPES) shape = GUI_CURSOR_ARROW;
+    if (shape == g_cursor_shape) return;
+    g_cursor_shape = shape;
+
+    /* 已经画在屏幕上的光标要原地换形：先擦除旧图，再在新位置用新形状
+     * 画回来。只擦不画会让光标消失到下一次鼠标移动为止（桌面主循环
+     * 只在有脏矩形或有位移时才重画光标）。 */
+    if (g_cursor_x >= 0 && g_cursor_y >= 0) {
+        int x = g_cursor_x;
+        int y = g_cursor_y;
+        gui_cursor_erase();
+        gui_cursor_draw(x, y);
+    }
+}
+
+int gui_cursor_shape(void) {
+    return g_cursor_shape;
+}
+
 static uint32_t g_cursor_save[GUI_CURSOR_W * GUI_CURSOR_H];
 int g_cursor_x = -1;
 int g_cursor_y = -1;
@@ -373,8 +513,9 @@ void gui_cursor_draw(int x, int y) {
 
     vbe_save_rect((uint16_t)x, (uint16_t)y, GUI_CURSOR_W, GUI_CURSOR_H, g_cursor_save);
 
+    const char *const *img = g_cursor_shapes[g_cursor_shape];
     for (int row = 0; row < GUI_CURSOR_H; row++) {
-        const char *line = gui_cursor_img[row];
+        const char *line = img[row];
         for (int col = 0; col < GUI_CURSOR_W; col++) {
             char c = line[col];
             if (c == 'X') {

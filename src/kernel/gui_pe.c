@@ -118,6 +118,8 @@ static struct GuiPeApp *pe_host_app(void) {
 static void pe_release(struct GuiPeApp *a) {
     int idx = (int)(a - g_apps);
     if (g_host_owner == idx) g_host_owner = -1;
+    /* 应用退出后指针形状必须回到箭头，否则桌面上会残留 I 形/等待光标。 */
+    gui_cursor_set_shape(GUI_CURSOR_ARROW);
     a->used = 0;
     a->window_open = 0;
     a->closing = 0;
@@ -257,12 +259,28 @@ static void pe_host_resize(int w, int h) {
     pe_evt_push(a, SAYLTER_GUI_EV_RESIZE, w, h, 0);
 }
 
+static void pe_host_move(int x, int y, int in_window, int down) {
+    struct GuiPeApp *a = pe_host_app();
+    if (!a || !a->window_open) return;
+    pe_evt_push(a, SAYLTER_GUI_EV_MOVE, in_window ? x : -1,
+                in_window ? y : -1, down ? 1 : 0);
+}
+
+static void pe_host_rclick(int x, int y) {
+    struct GuiPeApp *a = pe_host_app();
+    if (!a || !a->window_open) return;
+    pe_evt_push(a, SAYLTER_GUI_EV_RBUTTON, 1, x, y);
+    pe_evt_push(a, SAYLTER_GUI_EV_RBUTTON, 0, x, y);
+}
+
 static const GuiExternalHost g_pe_host = {
     pe_host_render,
     pe_host_key,
     pe_host_mouse,
     pe_host_close,
-    pe_host_resize
+    pe_host_resize,
+    pe_host_move,
+    pe_host_rclick
 };
 
 /* ============================================================
@@ -349,7 +367,9 @@ int gui_pe_launch(const char *path) {
     }
 
     const char *base = pe_basename(path);
-    struct Process *p = process_create_caps(base, GUI_PE_QUOTA, 0);
+    /* 图形程序同样要读文件：打开/保存对话框要列目录、读写用户选中的文件。
+     * CAP_FS 是普通用户进程的默认能力，不是特权。 */
+    struct Process *p = process_create_caps(base, GUI_PE_QUOTA, SAYLTER_CAP_FS);
     if (!p) {
         kfree(buf);
         printk("runexe: process_create failed\n");
@@ -569,5 +589,14 @@ int64_t gui_pe_sys_close(struct Process *p) {
     a->evt_head = 0;
     a->evt_count = 0;
     gui_external_close();
+    return 0;
+}
+
+int64_t gui_pe_sys_cursor(struct Process *p, uint64_t shape) {
+    struct GuiPeApp *a = pe_find(p);
+    if (!a || !a->window_open) return SAYLTER_EINVAL;
+    int s = (int)shape;
+    if (s < 0 || s >= GUI_CURSOR_SHAPES) s = GUI_CURSOR_ARROW;
+    gui_cursor_set_shape(s);
     return 0;
 }

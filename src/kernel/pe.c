@@ -258,7 +258,7 @@ static int pe_read_str(struct Process *p, uint64_t va, char *out, uint32_t cap) 
  * 运行时 shim 导出表
  * ============================================================ */
 
-#define PE_SYM_MAX 192
+#define PE_SYM_MAX 512
 
 struct PeSym {
     char     name[56];
@@ -464,7 +464,16 @@ static int pe_resolve_imports(struct Process *p, const struct PeInfo *pi,
             uint64_t addr = pe_resolve(name);
             if (!addr) {
                 st.missing++;
-                if (st.missing <= PE_IMPORT_REPORT_MAX) pe_report_missing(dll, name);
+                if (st.missing <= PE_IMPORT_REPORT_MAX) {
+                    pe_report_missing(dll, name);
+                    kserial_puts("[PE]   desc dll_rva=0x");
+                    kserial_hex32(dll_rva);
+                    kserial_puts(" oft=0x");
+                    kserial_hex32(oft);
+                    kserial_puts(" ft=0x");
+                    kserial_hex32(ft);
+                    kserial_puts("\r\n");
+                }
                 continue;
             }
             st.resolved++;
@@ -480,7 +489,11 @@ static int pe_resolve_imports(struct Process *p, const struct PeInfo *pi,
     kserial_dec32(st.resolved);
     kserial_puts(", missing ");
     kserial_dec32(st.missing);
-    kserial_puts("\r\n");
+    kserial_puts(" (dir rva=0x");
+    kserial_hex32(pi->import_rva);
+    kserial_puts(" size=0x");
+    kserial_hex32(pi->import_size);
+    kserial_puts(")\r\n");
     if (st.missing > PE_IMPORT_REPORT_MAX) {
         kserial_puts("[PE] ");
         kserial_dec32(st.missing - PE_IMPORT_REPORT_MAX);

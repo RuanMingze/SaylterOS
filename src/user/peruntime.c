@@ -22,6 +22,30 @@
 
 /* ---------------- 系统调用 ---------------- */
 
+/* Windows x64 在栈帧超过 4KB 时会插入 ___chkstk_ms 做逐页探测，
+ * 而 shim 是 -nostdlib 构建的，没有 CRT 提供这个符号。
+ * 这里按 MS 的约定实现：rax = 需要探测的字节数，向栈页逐个写一次。 */
+__asm__(
+    ".globl ___chkstk_ms\n"
+    ".text\n"
+    "___chkstk_ms:\n"
+    "    pushq %rcx\n"
+    "    pushq %rax\n"
+    "    cmpq $4096, %rax\n"
+    "    leaq 24(%rsp), %rcx\n"
+    "    jb 1f\n"
+    "2:  subq $4096, %rcx\n"
+    "    orq $0, (%rcx)\n"
+    "    subq $4096, %rax\n"
+    "    cmpq $4096, %rax\n"
+    "    jae 2b\n"
+    "1:  subq %rax, %rcx\n"
+    "    orq $0, (%rcx)\n"
+    "    popq %rax\n"
+    "    popq %rcx\n"
+    "    ret\n"
+);
+
 static long long sly(long long nr, long long a1, long long a2, long long a3) {
     long long ret;
     __asm__ volatile ("int $0x80"
@@ -789,9 +813,7 @@ typedef HKEY *PHKEY;
 #define ERROR_ACCESS_DENIED    5L
 #define ERROR_INVALID_HANDLE   6L
 #define ERROR_NOT_ENOUGH_MEMORY 8L
-#define ERROR_INVALID_PARAMETER 87L
 #define ERROR_MORE_DATA        234L
-#define ERROR_NO_MORE_ITEMS    259L
 #define ERROR_NOT_SUPPORTED    50L
 
 #define REG_SZ        1u
@@ -1296,6 +1318,9 @@ LSTATUS RegCloseKeyW(HKEY h) { return RegCloseKey(h); }
 #define WM_MOUSEMOVE    0x0200u
 #define WM_LBUTTONDOWN  0x0201u
 #define WM_LBUTTONUP    0x0202u
+#define WM_RBUTTONDOWN  0x0204u
+#define WM_RBUTTONUP    0x0205u
+#define WM_MOUSELEAVE   0x02A3u
 #define WM_MOUSEWHEEL   0x020Au
 
 /* ---- 虚拟键码 ---- */
@@ -1529,6 +1554,18 @@ static int pr_poll_message(unsigned char *m) {
 
         case SAYLTER_GUI_EV_MOUSE:
             return pr_deliver(m, WM_MOUSEMOVE, ev.c ? 1ull : 0ull, pos);
+
+        case SAYLTER_GUI_EV_RBUTTON:
+            return pr_deliver(m, ev.a ? WM_RBUTTONDOWN : WM_RBUTTONUP,
+                              ev.a ? 2ull : 0ull, pos);
+
+        case SAYLTER_GUI_EV_MOVE:
+            /* in_window = 0 时坐标为 -1：应用据此清 hover、光标回箭头 */
+            if (ev.a < 0 || ev.b < 0) {
+                return pr_deliver(m, WM_MOUSELEAVE, 0, 0);
+            }
+            return pr_deliver(m, WM_MOUSEMOVE, ev.c ? 1ull : 0ull,
+                              ((long long)(ev.b & 0xFFFF) << 16) | (ev.a & 0xFFFF));
 
         case SAYLTER_GUI_EV_WHEEL:
             return pr_deliver(m, WM_MOUSEWHEEL,
@@ -1776,9 +1813,62 @@ int DrawTextA(void *hdc, const char *s, int len, void *rect, unsigned flags) {
 }
 
 /* 自绘消息框：不用浏览器/系统原生弹窗，绘制与等待都在窗口内容区里。 */
+/* 消息框返回码（与 Win32 的 ID* 常量一致） */
+#define PR_IDOK     1
+#define PR_IDCANCEL 2
+#define PR_IDYES    6
+#define PR_IDNO     7
+
+/* 消息框重绘：模态期间桌面会重画窗口内容区，收到 WM_PAINT 必须整块重画。 */
+static void pr_msgbox_paint(const char *caption, const char *text,
+                            const char *const *labels, int nbtn,
+                            const int *btn_x, const int *btn_w,
+                            int bx, int by, int bw, int bh, int btn_y) {
+    pr_draw(SAYLTER_DRAW_FILL, bx, by, bw, bh, 0x00202429u, 0, 0);
+    pr_draw(SAYLTER_DRAW_FRAME, bx, by, bw, bh, 0x00E0A030u, 0, 0);
+    if (caption && caption[0]) {
+        pr_draw(SAYLTER_DRAW_TEXT, bx + 16, by + 14, 0, 0, 0x00E0A030u,
+                caption, (unsigned)strlen(caption));
+    }
+    if (text && text[0]) {
+        pr_draw(SAYLTER_DRAW_TEXT, bx + 16, by + 58, 0, 0, 0x00FFFFFFu,
+                text, (unsigned)strlen(text));
+    }
+    for (int i = 0; i < nbtn; i++) {
+        pr_draw(SAYLTER_DRAW_FILL, btn_x[i], btn_y, btn_w[i], 30,
+                0x00303640u, 0, 0);
+        pr_draw(SAYLTER_DRAW_FRAME, btn_x[i], btn_y, btn_w[i], 30,
+                0x00E0A030u, 0, 0);
+        pr_draw(SAYLTER_DRAW_TEXT, btn_x[i] + 8, btn_y + 2, 0, 0, 0x00FFFFFFu,
+                labels[i], (unsigned)strlen(labels[i]));
+    }
+}
+
+/* 自绘消息框：按钮按 MB_* 的低 4 位决定，返回值与真实 MessageBox 对齐。
+ * 键盘：Enter = 默认按钮，Esc = 取消（无取消按钮时等同默认）；
+ * 鼠标：点中按钮矩形即生效。绘制与等待都发生在窗口内容区里。 */
 int MessageBoxA(void *hwnd, const char *text, const char *caption,
                 unsigned type) {
-    (void)hwnd; (void)type;
+    (void)hwnd;
+
+    const char *labels[3];
+    int values[3];
+    int nbtn;
+    unsigned buttons = type & 0x0Fu;
+
+    if (buttons == 1u) {                 /* MB_OKCANCEL */
+        labels[0] = "[ OK ]";     values[0] = PR_IDOK;
+        labels[1] = "[ CANCEL ]"; values[1] = PR_IDCANCEL;
+        nbtn = 2;
+    } else if (buttons == 4u) {          /* MB_YESNO */
+        labels[0] = "[ YES ]"; values[0] = PR_IDYES;
+        labels[1] = "[ NO ]";  values[1] = PR_IDNO;
+        nbtn = 2;
+    } else {                             /* MB_OK 及未知组合 */
+        labels[0] = "[ OK ]"; values[0] = PR_IDOK;
+        labels[1] = 0;        values[1] = 0;
+        nbtn = 1;
+    }
 
     struct SaylterWinState st;
     uint8_t *raw = (uint8_t *)&st;
@@ -1787,8 +1877,9 @@ int MessageBoxA(void *hwnd, const char *text, const char *caption,
 
     int w = st.width > 0 ? (int)st.width : 640;
     int h = st.height > 0 ? (int)st.height : 400;
-    int bw = 420;
-    int bh = 140;
+    int bw = 460;
+    int bh = 160;
+    if (bw > w - 16) bw = w - 16;
     int bx = (w - bw) / 2;
     int by = (h - bh) / 2;
     if (bx < 8) bx = 8;
@@ -1804,9 +1895,29 @@ int MessageBoxA(void *hwnd, const char *text, const char *caption,
         pr_draw(SAYLTER_DRAW_TEXT, bx + 16, by + 58, 0, 0, 0x00FFFFFFu,
                 text, (unsigned)strlen(text));
     }
-    pr_draw(SAYLTER_DRAW_TEXT, bx + bw - 72, by + bh - 44, 0, 0, 0x00FFFFFFu,
-            "[ OK ]", 6);
 
+    /* 按钮从右下往左排：先算好矩形，绘制与命中测试共用 */
+    int btn_w[3];
+    int btn_x[3];
+    int total = 0;
+    for (int i = nbtn - 1; i >= 0; i--) {
+        int tw = (int)strlen(labels[i]) * 16 + 16;
+        btn_w[i] = tw;
+        total += tw + (i == nbtn - 1 ? 0 : 12);
+    }
+    int cx = bx + bw - 16 - total;
+    for (int i = 0; i < nbtn; i++) {
+        btn_x[i] = cx;
+        cx += btn_w[i] + 12;
+    }
+    int btn_y = by + bh - 44;
+
+    const char *const_labels[3];
+    for (int i = 0; i < nbtn; i++) const_labels[i] = labels[i];
+    pr_msgbox_paint(caption, text, const_labels, nbtn, btn_x, btn_w,
+                    bx, by, bw, bh, btn_y);
+
+    int result = values[0];
     for (;;) {
         struct SaylterGuiEvent ev;
         long got = sly(SYS_GUI_EVENT, (long long)(uintptr_t)&ev, 0, 0);
@@ -1822,12 +1933,37 @@ int MessageBoxA(void *hwnd, const char *text, const char *caption,
             g_pr_quit = 1;
             break;
         }
-        if (ev.type == SAYLTER_GUI_EV_KEY) break;
-        if (ev.type == SAYLTER_GUI_EV_BUTTON && ev.a == 0) break;
-        /* PAINT 在模态期间丢弃：覆盖层占着内容区，退出后应用会收到
-         * 下一次 WM_PAINT 把界面重画干净。 */
+        if (ev.type == SAYLTER_GUI_EV_PAINT) {
+            pr_msgbox_paint(caption, text, const_labels, nbtn, btn_x, btn_w,
+                            bx, by, bw, bh, btn_y);
+            continue;
+        }
+        if (ev.type == SAYLTER_GUI_EV_KEY) {
+            unsigned k = (unsigned)ev.a & 0xFFu;
+            if (k == 0x1B) {                 /* Esc */
+                result = (nbtn > 1) ? values[1] : values[0];
+                break;
+            }
+            if (k == '\r' || k == '\n' || k == ' ') {
+                result = values[0];
+                break;
+            }
+            continue;
+        }
+        if (ev.type == SAYLTER_GUI_EV_BUTTON && ev.a == 0) {
+            for (int i = 0; i < nbtn; i++) {
+                if (ev.b >= btn_x[i] && ev.b < btn_x[i] + btn_w[i] &&
+                    ev.c >= btn_y && ev.c < btn_y + 30) {
+                    result = values[i];
+                    goto done;
+                }
+            }
+            continue;
+        }
+        /* MOVE 在模态期间只用于按钮高亮；PAINT 会触发整块重绘。 */
     }
-    return 1;   /* IDOK */
+done:
+    return result;
 }
 
 int MessageBoxW(void *hwnd, const unsigned short *text,
@@ -1853,10 +1989,73 @@ int MessageBoxW(void *hwnd, const unsigned short *text,
     return MessageBoxA(hwnd, t, c, type);
 }
 
-void *LoadCursorA(void *inst, const char *name) { (void)inst; (void)name; return 0; }
-void *LoadCursorW(void *inst, const unsigned short *name) {
-    (void)inst; (void)name; return 0;
+/* ---- 光标 ----
+ * LoadCursor 的 name 是 MAKEINTRESOURCE（整数强转指针），不是字符串。
+ * 这里把常用的 IDC_* 映射到内核形状编号，句柄值 = 0x1000 + 形状，
+ * SetCursor 再解回形状交给 SYS_GUI_CURSOR。 */
+#define IDC_ARROW       32512u
+#define IDC_IBEAM       32513u
+#define IDC_WAIT        32514u
+#define IDC_CROSS       32515u
+#define IDC_UPARROW     32516u
+#define IDC_SIZEALL     32646u
+#define IDC_HAND        32649u
+#define IDC_APPSTARTING 32650u
+#define IDC_HELP        32651u
+
+static unsigned long g_pr_cursor = 0x1000u;   /* 当前光标句柄 */
+
+static unsigned long pr_cursor_from_id(unsigned long id) {
+    switch (id) {
+    case IDC_IBEAM: return SAYLTER_CURSOR_IBEAM;
+    case IDC_WAIT:
+    case IDC_APPSTARTING: return SAYLTER_CURSOR_WAIT;
+    case IDC_CROSS: return SAYLTER_CURSOR_CROSS;
+    case IDC_HAND:
+    case IDC_HELP:
+    case IDC_SIZEALL: return SAYLTER_CURSOR_HAND;
+    default: return SAYLTER_CURSOR_ARROW;
+    }
 }
+
+void *LoadCursorA(void *inst, const char *name) {
+    (void)inst;
+    return (void *)(uintptr_t)(0x1000u + pr_cursor_from_id((unsigned long)(uintptr_t)name));
+}
+
+void *LoadCursorW(void *inst, const unsigned short *name) {
+    (void)inst;
+    return (void *)(uintptr_t)(0x1000u + pr_cursor_from_id((unsigned long)(uintptr_t)name));
+}
+
+void *SetCursor(void *cursor) {
+    unsigned long old = g_pr_cursor;
+    uintptr_t v = (uintptr_t)cursor;
+    unsigned long shape = SAYLTER_CURSOR_ARROW;
+    if (v >= 0x1000u && v <= 0x1000u + 32u) shape = (unsigned long)(v - 0x1000u);
+    if (shape >= 5u) shape = SAYLTER_CURSOR_ARROW;
+    g_pr_cursor = 0x1000u + shape;
+    (void)sly(SYS_GUI_CURSOR, (long long)shape, 0, 0);
+    return (void *)(uintptr_t)old;
+}
+
+int ShowCursor(int show) { (void)show; return 1; }
+
+/* POINT 按值传递（x64 下 8 字节走一个整数寄存器），这里用 int x/y
+ * 保证与 windows.h 的 POINT 同尺寸，不能写成 long（会变成 16 字节）。 */
+struct PrPoint {
+    int x;
+    int y;
+};
+
+int PtInRect(const void *rect, struct PrPoint pt) {
+    if (!rect) return 0;
+    const int *r = (const int *)rect;
+    if (pt.x < r[0] || pt.x >= r[2]) return 0;
+    if (pt.y < r[1] || pt.y >= r[3]) return 0;
+    return 1;
+}
+
 void *LoadIconA(void *inst, const char *name) { (void)inst; (void)name; return 0; }
 void *LoadIconW(void *inst, const unsigned short *name) {
     (void)inst; (void)name; return 0;
@@ -1877,6 +2076,688 @@ int GetSystemMetrics(int index) {
     if (index == 1) return st.height > 0 ? (int)st.height : 520; /* SM_CYSCREEN */
     return 0;
 }
+
+/* ============================================================
+ * 弹出菜单（右键菜单，Track 03）
+ * ------------------------------------------------------------
+ * 菜单完全在窗口内容区里自绘：内核只负责把鼠标位置、左/右键与键盘
+ * 事件投递上来，菜单的层级、hover、命中测试都由这里做。
+ * 返回给调用方的是菜单项 ID，与 Win32 的 TrackPopupMenu(TPM_RETURNCMD)
+ * 语义一致；找不到项或按 Esc 返回 0。
+ * ============================================================ */
+
+#define PR_MENU_MAX        8
+#define PR_MENU_ITEMS      12
+#define PR_MENU_TEXT_MAX   40
+#define PR_MENU_ITEM_H     34
+#define PR_MENU_SEP_H      12
+
+#define MF_STRING    0x0000u
+#define MF_SEPARATOR 0x0800u
+#define MF_GRAYED    0x0001u
+#define MF_DISABLED  0x0002u
+#define MF_CHECKED   0x0008u
+#define TPM_RETURNCMD 0x0100u
+
+struct PrMenuItem {
+    unsigned id;
+    unsigned flags;
+    char     text[PR_MENU_TEXT_MAX];
+};
+
+struct PrMenu {
+    int used;
+    int count;
+    struct PrMenuItem items[PR_MENU_ITEMS];
+};
+
+static struct PrMenu g_pr_menus[PR_MENU_MAX];
+
+static struct PrMenu *pr_menu_find(void *handle) {
+    uintptr_t v = (uintptr_t)handle;
+    if (v < 1u || v > (uintptr_t)PR_MENU_MAX) return 0;
+    struct PrMenu *m = &g_pr_menus[v - 1u];
+    return m->used ? m : 0;
+}
+
+void *CreatePopupMenu(void) {
+    for (int i = 0; i < PR_MENU_MAX; i++) {
+        if (g_pr_menus[i].used) continue;
+        g_pr_menus[i].used = 1;
+        g_pr_menus[i].count = 0;
+        return (void *)(uintptr_t)(i + 1);
+    }
+    return 0;
+}
+
+static int pr_menu_append(void *handle, unsigned flags, unsigned id,
+                          const char *text) {
+    struct PrMenu *m = pr_menu_find(handle);
+    if (!m || m->count >= PR_MENU_ITEMS) return 0;
+    struct PrMenuItem *it = &m->items[m->count];
+    it->id = id;
+    it->flags = flags;
+    unsigned i = 0;
+    if (text) {
+        while (text[i] && i + 1u < PR_MENU_TEXT_MAX) {
+            it->text[i] = text[i];
+            i++;
+        }
+    }
+    it->text[i] = '\0';
+    m->count++;
+    return 1;
+}
+
+int AppendMenuA(void *handle, unsigned flags, unsigned long long id,
+                const char *text) {
+    return pr_menu_append(handle, flags, (unsigned)id, text);
+}
+
+int AppendMenuW(void *handle, unsigned flags, unsigned long long id,
+                const unsigned short *text) {
+    char ascii[PR_MENU_TEXT_MAX];
+    unsigned i = 0;
+    if (text) {
+        while (text[i] && i + 1u < PR_MENU_TEXT_MAX) {
+            ascii[i] = (char)(text[i] & 0xFF);
+            i++;
+        }
+    }
+    ascii[i] = '\0';
+    return pr_menu_append(handle, flags, (unsigned)id, ascii);
+}
+
+int DestroyMenu(void *handle) {
+    struct PrMenu *m = pr_menu_find(handle);
+    if (!m) return 0;
+    m->used = 0;
+    m->count = 0;
+    return 1;
+}
+
+/* 菜单面板重绘。模态期间桌面仍会重绘窗口内容区，所以每次收到
+ * WM_PAINT 都必须把菜单整块重画一遍，否则会被窗口底色盖掉。 */
+static void pr_menu_paint(const struct PrMenu *m, int x, int y,
+                          int box_w, int box_h, int hover) {
+    pr_draw(SAYLTER_DRAW_FILL, x, y, box_w, box_h, 0x001C2026u, 0, 0);
+    pr_draw(SAYLTER_DRAW_FRAME, x, y, box_w, box_h, 0x00E0A030u, 0, 0);
+    int iy = y + 4;
+    for (int i = 0; i < m->count; i++) {
+        const struct PrMenuItem *it = &m->items[i];
+        if (it->flags & MF_SEPARATOR) {
+            pr_draw(SAYLTER_DRAW_LINE, x + 10, iy + 5, x + box_w - 10, iy + 5,
+                    0x00424A55u, 0, 0);
+            iy += PR_MENU_SEP_H;
+            continue;
+        }
+        if (i == hover) {
+            pr_draw(SAYLTER_DRAW_FILL, x + 4, iy, box_w - 8, PR_MENU_ITEM_H,
+                    0x00303640u, 0, 0);
+        }
+        uint32_t color = (it->flags & (MF_GRAYED | MF_DISABLED))
+                             ? 0x00808A95u : 0x00FFFFFFu;
+        pr_draw(SAYLTER_DRAW_TEXT, x + 18, iy + 1, 0, 0, color,
+                it->text, (unsigned)strlen(it->text));
+        iy += PR_MENU_ITEM_H;
+    }
+}
+
+/* 在 (x,y) 处弹出菜单，阻塞到用户选中或取消。 */
+int TrackPopupMenu(void *handle, unsigned flags, int x, int y,
+                   unsigned reserved, void *hwnd, const void *rect) {
+    (void)flags; (void)reserved; (void)hwnd; (void)rect;
+
+    struct PrMenu *m = pr_menu_find(handle);
+    if (!m || m->count == 0) return 0;
+
+    struct SaylterWinState st;
+    uint8_t *raw = (uint8_t *)&st;
+    for (unsigned i = 0; i < sizeof(st); i++) raw[i] = 0;
+    (void)sly(SYS_GUI_STATE, (long long)(uintptr_t)&st, 0, 0);
+    int cw = st.width > 0 ? (int)st.width : 640;
+    int ch = st.height > 0 ? (int)st.height : 400;
+
+    int box_w = 240;
+    int box_h = 8;
+    for (int i = 0; i < m->count; i++) {
+        struct PrMenuItem *it = &m->items[i];
+        if (it->flags & MF_SEPARATOR) {
+            box_h += PR_MENU_SEP_H;
+            continue;
+        }
+        int tw = (int)strlen(it->text) * 16 + 56;
+        if (tw > box_w) box_w = tw;
+        box_h += PR_MENU_ITEM_H;
+    }
+    box_h += 8;
+    if (box_w > cw - 8) box_w = cw - 8;
+    if (x + box_w > cw - 4) x = cw - box_w - 4;
+    if (y + box_h > ch - 4) y = ch - box_h - 4;
+    if (x < 4) x = 4;
+    if (y < 4) y = 4;
+
+    int hover = 0;
+    for (int i = 0; i < m->count; i++) {
+        if (!(m->items[i].flags & MF_SEPARATOR)) { hover = i; break; }
+    }
+
+    /* 绘制：面板 + 每项文字；选中项整行高亮 */
+    pr_menu_paint(m, x, y, box_w, box_h, hover);
+
+    int result = 0;
+    for (;;) {
+        struct SaylterGuiEvent ev;
+        long got = sly(SYS_GUI_EVENT, (long long)(uintptr_t)&ev, 0, 0);
+        if (got < 0) {
+            g_pr_quit = 1;
+            break;
+        }
+        if (got == 0) {
+            sly(SYS_YIELD, 0, 0, 0);
+            continue;
+        }
+        if (ev.type == SAYLTER_GUI_EV_CLOSE) {
+            g_pr_quit = 1;
+            break;
+        }
+        if (ev.type == SAYLTER_GUI_EV_PAINT) {
+            pr_menu_paint(m, x, y, box_w, box_h, hover);
+            continue;
+        }
+        if (ev.type == SAYLTER_GUI_EV_KEY) {
+            unsigned k = (unsigned)ev.a & 0xFFu;
+            if (k == 0x1B) break;                       /* Esc 取消 */
+            if (k == 0xF6 || k == 0xF7) {               /* 上下移动 */
+                int step = (k == 0xF6) ? -1 : 1;
+                for (int n = 0; n < m->count; n++) {
+                    hover += step;
+                    if (hover < 0) hover = m->count - 1;
+                    if (hover >= m->count) hover = 0;
+                    if (!(m->items[hover].flags & MF_SEPARATOR) &&
+                        !(m->items[hover].flags & (MF_GRAYED | MF_DISABLED))) {
+                        break;
+                    }
+                }
+                pr_menu_paint(m, x, y, box_w, box_h, hover);
+                continue;
+            }
+            if (k == '\r' || k == '\n') {
+                if (hover >= 0 && hover < m->count &&
+                    !(m->items[hover].flags & (MF_SEPARATOR | MF_GRAYED | MF_DISABLED))) {
+                    result = (int)m->items[hover].id;
+                }
+                break;
+            }
+            continue;
+        }
+        if (ev.type == SAYLTER_GUI_EV_MOVE) {
+            int mx = ev.a;
+            int my = ev.b;
+            int ry = y + 4;
+            for (int i = 0; i < m->count; i++) {
+                struct PrMenuItem *it = &m->items[i];
+                if (it->flags & MF_SEPARATOR) {
+                    ry += PR_MENU_SEP_H;
+                    continue;
+                }
+                if (mx >= x && mx < x + box_w && my >= ry &&
+                    my < ry + PR_MENU_ITEM_H) {
+                    if (hover != i) {
+                        hover = i;
+                        pr_menu_paint(m, x, y, box_w, box_h, hover);
+                    }
+                    break;
+                }
+                ry += PR_MENU_ITEM_H;
+            }
+            continue;
+        }
+        if (ev.type == SAYLTER_GUI_EV_BUTTON && ev.a == 0) {
+            int mx = ev.b;
+            int my = ev.c;
+            int ry = y + 4;
+            for (int i = 0; i < m->count; i++) {
+                struct PrMenuItem *it = &m->items[i];
+                if (it->flags & MF_SEPARATOR) {
+                    ry += PR_MENU_SEP_H;
+                    continue;
+                }
+                if (mx >= x && mx < x + box_w && my >= ry &&
+                    my < ry + PR_MENU_ITEM_H) {
+                    if (!(it->flags & (MF_GRAYED | MF_DISABLED))) {
+                        result = (int)it->id;
+                    }
+                    goto tracked;
+                }
+                ry += PR_MENU_ITEM_H;
+            }
+            /* 点在菜单外 = 取消 */
+            break;
+        }
+    }
+tracked:
+    return result;
+}
+
+/* ============================================================
+ * 文件打开 / 保存对话框（comdlg32 子集）
+ * ------------------------------------------------------------
+ * 数据面直接走 SYS_READDIR（内核 VFS → fsd 服务），所以对话框看到的
+ * 是真实目录内容。键盘操作：上下选择、回车进入/确认、退格回上级、
+ * Esc 取消；保存模式下可输入文件名。
+ *
+ * OPENFILENAMEA 是应用编译期按 windows.h 布局给出的结构，这里用
+ * 固定偏移读写，避免依赖 peruntime 自己再定义一遍结构体：
+ *   +0  lStructSize      +8  hwndOwner        +16 hInstance
+ *   +24 lpstrFilter      +48 lpstrFile        +56 nMaxFile
+ *   +64 lpstrFileTitle   +80 lpstrInitialDir  +88 lpstrTitle
+ *   +96 Flags            +100 nFileOffset     +102 nFileExtension
+ * ============================================================ */
+
+#define PR_PATH_MAX      260
+#define PR_FDLG_ROWS     7
+#define PR_FDLG_ENTRIES  32
+#define PR_FDLG_ROW_H    34
+
+struct PrFileDialog {
+    char dir[PR_PATH_MAX];
+    char name[PR_PATH_MAX];
+    char title[64];
+    char error[64];
+    struct SaylterDirEntry entries[PR_FDLG_ENTRIES];
+    int  count;
+    int  sel;
+    int  save_mode;
+};
+
+static char *pr_ofn_ptr(void *ofn, int off) {
+    return *(char **)((uint8_t *)ofn + off);
+}
+
+static unsigned pr_ofn_u32(void *ofn, int off) {
+    return *(unsigned *)((uint8_t *)ofn + off);
+}
+
+static void pr_ofn_set_u32(void *ofn, int off, unsigned v) {
+    *(unsigned *)((uint8_t *)ofn + off) = v;
+}
+
+static void pr_ofn_set_u16(void *ofn, int off, unsigned short v) {
+    *(unsigned short *)((uint8_t *)ofn + off) = v;
+}
+
+static void pr_path_copy(char *dst, const char *src, unsigned cap) {
+    unsigned i = 0;
+    if (!dst || cap == 0) return;
+    if (src) {
+        while (src[i] && i + 1u < cap) {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = '\0';
+}
+
+static int pr_path_len(const char *s) {
+    int n = 0;
+    while (s && s[n]) n++;
+    return n;
+}
+
+static void pr_path_join(char *out, const char *dir, const char *name,
+                         unsigned cap) {
+    unsigned o = 0;
+    int dlen = pr_path_len(dir);
+    for (int i = 0; i < dlen && o + 1u < cap; i++) out[o++] = dir[i];
+    if (o > 0 && out[o - 1u] != '\\' && out[o - 1u] != '/' && o + 1u < cap) {
+        out[o++] = '\\';
+    }
+    for (int i = 0; name && name[i] && o + 1u < cap; i++) out[o++] = name[i];
+    out[o] = '\0';
+}
+
+/* dir 去掉最后一级；已经是根目录时不变。 */
+static void pr_path_parent(char *dir) {
+    int len = pr_path_len(dir);
+    while (len > 0 && (dir[len - 1] == '\\' || dir[len - 1] == '/')) len--;
+    while (len > 0 && dir[len - 1] != '\\' && dir[len - 1] != '/') len--;
+    while (len > 1 && (dir[len - 1] == '\\' || dir[len - 1] == '/')) len--;
+    if (len <= 0) {
+        dir[0] = 'C';
+        dir[1] = ':';
+        dir[2] = '\\';
+        dir[3] = '\0';
+        return;
+    }
+    dir[len] = '\0';
+}
+
+static int pr_isdir(const struct SaylterDirEntry *e) {
+    return (e->type & 0x0Fu) == SAYLTER_TYPE_DIR;
+}
+
+/* 目录项排序：目录在前，同类按名字升序（简单选择排序，最多 32 项）。 */
+static void pr_sort_entries(struct PrFileDialog *d) {
+    for (int i = 0; i < d->count; i++) {
+        int best = i;
+        for (int j = i + 1; j < d->count; j++) {
+            int bd = pr_isdir(&d->entries[best]);
+            int jd = pr_isdir(&d->entries[j]);
+            if (jd > bd) {
+                best = j;
+                continue;
+            }
+            if (jd == bd) {
+                const char *a = d->entries[best].name;
+                const char *b = d->entries[j].name;
+                int k = 0;
+                while (a[k] && b[k] && a[k] == b[k]) k++;
+                if ((unsigned char)b[k] < (unsigned char)a[k]) best = j;
+            }
+        }
+        if (best != i) {
+            struct SaylterDirEntry tmp = d->entries[i];
+            d->entries[i] = d->entries[best];
+            d->entries[best] = tmp;
+        }
+    }
+}
+
+static void pr_fdlg_load(struct PrFileDialog *d) {
+    int n = (int)sly(SYS_READDIR, (long long)(uintptr_t)d->dir,
+                     (long long)(uintptr_t)d->entries, PR_FDLG_ENTRIES);
+    if (n < 0) {
+        d->count = 0;
+        pr_path_copy(d->error, "cannot read this directory", sizeof(d->error));
+        return;
+    }
+    if (n > PR_FDLG_ENTRIES) n = PR_FDLG_ENTRIES;
+    d->count = n;
+    d->error[0] = '\0';
+    pr_sort_entries(d);
+    if (d->sel >= d->count) d->sel = d->count > 0 ? d->count - 1 : 0;
+}
+
+static void pr_fdlg_draw(const struct PrFileDialog *d, int bx, int by,
+                         int bw, int bh, int hover_row, int hover_ok,
+                         int ok_x, int ok_y, int ok_w) {
+    pr_draw(SAYLTER_DRAW_FILL, bx, by, bw, bh, 0x001C2026u, 0, 0);
+    pr_draw(SAYLTER_DRAW_FRAME, bx, by, bw, bh, 0x00E0A030u, 0, 0);
+    pr_draw(SAYLTER_DRAW_TEXT, bx + 16, by + 12, 0, 0, 0x00E0A030u,
+            d->title[0] ? d->title : "File", (unsigned)strlen(d->title));
+    pr_draw(SAYLTER_DRAW_TEXT, bx + 16, by + 50, 0, 0, 0x0080C8FFu,
+            d->dir, (unsigned)strlen(d->dir));
+    if (d->error[0]) {
+        pr_draw(SAYLTER_DRAW_TEXT, bx + 16, by + 50, 0, 0, 0x00E06060u,
+                d->error, (unsigned)strlen(d->error));
+    }
+
+    int list_y = by + 92;
+    pr_draw(SAYLTER_DRAW_FRAME, bx + 16, list_y - 6, bw - 32,
+            PR_FDLG_ROWS * PR_FDLG_ROW_H + 12, 0x00424A55u, 0, 0);
+
+    int first = 0;
+    if (d->sel >= PR_FDLG_ROWS) first = d->sel - PR_FDLG_ROWS + 1;
+    for (int r = 0; r < PR_FDLG_ROWS; r++) {
+        int idx = first + r;
+        if (idx >= d->count) break;
+        int ry = list_y + r * PR_FDLG_ROW_H;
+        if (hover_row == idx) {
+            pr_draw(SAYLTER_DRAW_FILL, bx + 20, ry - 4, bw - 40,
+                    PR_FDLG_ROW_H - 2, 0x00303640u, 0, 0);
+        }
+        const struct SaylterDirEntry *e = &d->entries[idx];
+        char label[PR_PATH_MAX];
+        pr_path_copy(label, e->name, sizeof(label));
+        if (pr_isdir(e)) {
+            int len = pr_path_len(label);
+            if (len + 1 < (int)sizeof(label)) {
+                label[len] = '\\';
+                label[len + 1] = '\0';
+            }
+        }
+        uint32_t color = pr_isdir(e) ? 0x00FFD080u : 0x00FFFFFFu;
+        pr_draw(SAYLTER_DRAW_TEXT, bx + 28, ry, 0, 0, color,
+                label, (unsigned)strlen(label));
+    }
+
+    if (d->save_mode) {
+        pr_draw(SAYLTER_DRAW_TEXT, bx + 16, by + bh - 92, 0, 0, 0x0080C8FFu,
+                "name:", 5);
+        pr_draw(SAYLTER_DRAW_TEXT, bx + 96, by + bh - 92, 0, 0, 0x00FFFFFFu,
+                d->name, (unsigned)strlen(d->name));
+    }
+
+    pr_draw(SAYLTER_DRAW_FILL, ok_x, ok_y, ok_w, 34,
+            hover_ok ? 0x00404A56u : 0x00303640u, 0, 0);
+    pr_draw(SAYLTER_DRAW_FRAME, ok_x, ok_y, ok_w, 34, 0x00E0A030u, 0, 0);
+    pr_draw(SAYLTER_DRAW_TEXT, ok_x + 12, ok_y + 1, 0, 0, 0x00FFFFFFu,
+            "[ ENTER ]", 9);
+}
+
+static int pr_fdlg_run(struct PrFileDialog *d) {
+    struct SaylterWinState st;
+    uint8_t *raw = (uint8_t *)&st;
+    for (unsigned i = 0; i < sizeof(st); i++) raw[i] = 0;
+    (void)sly(SYS_GUI_STATE, (long long)(uintptr_t)&st, 0, 0);
+
+    int cw = st.width > 0 ? (int)st.width : 640;
+    int ch = st.height > 0 ? (int)st.height : 400;
+    int bw = 660;
+    int bh = PR_FDLG_ROWS * PR_FDLG_ROW_H + 230;
+    if (bw > cw - 16) bw = cw - 16;
+    if (bh > ch - 16) bh = ch - 16;
+    int bx = (cw - bw) / 2;
+    int by = (ch - bh) / 2;
+    if (bx < 8) bx = 8;
+    if (by < 8) by = 8;
+
+    int ok_w = 150;
+    int ok_x = bx + bw - ok_w - 16;
+    int ok_y = by + bh - 50;
+    int hover_ok = 0;
+
+    pr_fdlg_draw(d, bx, by, bw, bh, d->sel, hover_ok, ok_x, ok_y, ok_w);
+
+    for (;;) {
+        struct SaylterGuiEvent ev;
+        long got = sly(SYS_GUI_EVENT, (long long)(uintptr_t)&ev, 0, 0);
+        if (got < 0) {
+            g_pr_quit = 1;
+            return 0;
+        }
+        if (got == 0) {
+            sly(SYS_YIELD, 0, 0, 0);
+            continue;
+        }
+        if (ev.type == SAYLTER_GUI_EV_CLOSE) {
+            g_pr_quit = 1;
+            return 0;
+        }
+
+        int redraw = 0;
+        int action = 0;   /* 0 无 / 1 确认 / 2 取消 */
+
+        if (ev.type == SAYLTER_GUI_EV_PAINT) {
+            pr_fdlg_draw(d, bx, by, bw, bh, d->sel, hover_ok, ok_x, ok_y, ok_w);
+            continue;
+        }
+        if (ev.type == SAYLTER_GUI_EV_KEY) {
+            unsigned k = (unsigned)ev.a & 0xFFu;
+            if (k == 0x1B) {
+                action = 2;
+            } else if (k == 0xF6) {
+                if (d->count > 0) d->sel = (d->sel + d->count - 1) % d->count;
+                redraw = 1;
+            } else if (k == 0xF7) {
+                if (d->count > 0) d->sel = (d->sel + 1) % d->count;
+                redraw = 1;
+            } else if (k == 0x08) {
+                if (d->save_mode && d->name[0]) {
+                    int len = pr_path_len(d->name);
+                    d->name[len - 1] = '\0';
+                    redraw = 1;
+                } else {
+                    pr_path_parent(d->dir);
+                    d->sel = 0;
+                    pr_fdlg_load(d);
+                    redraw = 1;
+                }
+            } else if (k == '\r' || k == '\n') {
+                if (d->save_mode && d->name[0]) {
+                    action = 1;
+                } else if (d->count > 0 && pr_isdir(&d->entries[d->sel])) {
+                    char next[PR_PATH_MAX];
+                    pr_path_join(next, d->dir, d->entries[d->sel].name,
+                                 sizeof(next));
+                    pr_path_copy(d->dir, next, sizeof(d->dir));
+                    d->sel = 0;
+                    pr_fdlg_load(d);
+                    redraw = 1;
+                } else if (d->count > 0) {
+                    action = 1;
+                }
+            } else if (k >= 0x20 && k < 0x7Fu) {
+                if (d->save_mode) {
+                    int len = pr_path_len(d->name);
+                    if (len + 1 < (int)sizeof(d->name)) {
+                        d->name[len] = (char)k;
+                        d->name[len + 1] = '\0';
+                        redraw = 1;
+                    }
+                }
+            }
+        } else if (ev.type == SAYLTER_GUI_EV_MOVE) {
+            int mx = ev.a;
+            int my = ev.b;
+            int hover_ok_now = (mx >= ok_x && mx < ok_x + ok_w &&
+                                my >= ok_y && my < ok_y + 34) ? 1 : 0;
+            if (hover_ok_now != hover_ok) {
+                hover_ok = hover_ok_now;
+                redraw = 1;
+            }
+            int list_y = by + 92;
+            int row = (my - list_y + 4) / PR_FDLG_ROW_H;
+            int first = 0;
+            if (d->sel >= PR_FDLG_ROWS) first = d->sel - PR_FDLG_ROWS + 1;
+            int idx = first + row;
+            if (mx >= bx + 16 && mx < bx + bw - 16 && my >= list_y - 6 &&
+                row >= 0 && row < PR_FDLG_ROWS && idx >= 0 && idx < d->count) {
+                if (d->sel != idx) {
+                    d->sel = idx;
+                    redraw = 1;
+                }
+            }
+        } else if (ev.type == SAYLTER_GUI_EV_BUTTON && ev.a == 0) {
+            int mx = ev.b;
+            int my = ev.c;
+            if (mx >= ok_x && mx < ok_x + ok_w && my >= ok_y && my < ok_y + 34) {
+                action = 1;
+            } else {
+                int list_y = by + 92;
+                int row = (my - list_y + 4) / PR_FDLG_ROW_H;
+                int first = 0;
+                if (d->sel >= PR_FDLG_ROWS) first = d->sel - PR_FDLG_ROWS + 1;
+                int idx = first + row;
+                if (mx >= bx + 16 && mx < bx + bw - 16 && my >= list_y - 6 &&
+                    row >= 0 && row < PR_FDLG_ROWS && idx >= 0 && idx < d->count) {
+                    d->sel = idx;
+                    if (pr_isdir(&d->entries[idx])) {
+                        char next[PR_PATH_MAX];
+                        pr_path_join(next, d->dir, d->entries[idx].name,
+                                     sizeof(next));
+                        pr_path_copy(d->dir, next, sizeof(d->dir));
+                        d->sel = 0;
+                        pr_fdlg_load(d);
+                        redraw = 1;
+                    }
+                }
+            }
+        }
+
+        /* 覆盖层直接重绘：模态期间应用不会收到 WM_PAINT。 */
+        if (redraw) {
+            pr_fdlg_draw(d, bx, by, bw, bh, d->sel, hover_ok, ok_x, ok_y, ok_w);
+        }
+        if (action == 2) return 0;
+        if (action == 1) {
+            if (d->count > 0 && pr_isdir(&d->entries[d->sel]) && !d->save_mode) {
+                char next[PR_PATH_MAX];
+                pr_path_join(next, d->dir, d->entries[d->sel].name, sizeof(next));
+                pr_path_copy(d->dir, next, sizeof(d->dir));
+                d->sel = 0;
+                pr_fdlg_load(d);
+                pr_fdlg_draw(d, bx, by, bw, bh, d->sel, hover_ok, ok_x, ok_y, ok_w);
+                continue;
+            }
+            return 1;
+        }
+    }
+}
+
+static int pr_file_dialog(void *ofn, int save_mode) {
+    if (!ofn) return 0;
+
+    struct PrFileDialog d;
+    for (unsigned i = 0; i < sizeof(d); i++) ((uint8_t *)&d)[i] = 0;
+    d.save_mode = save_mode;
+    d.sel = 0;
+
+    const char *initial = pr_ofn_ptr(ofn, 80);
+    const char *title = pr_ofn_ptr(ofn, 88);
+    if (title && title[0]) pr_path_copy(d.title, title, sizeof(d.title));
+    else pr_path_copy(d.title, save_mode ? "Save As" : "Open", sizeof(d.title));
+
+    if (initial && initial[0]) pr_path_copy(d.dir, initial, sizeof(d.dir));
+    else pr_path_copy(d.dir, "C:\\", sizeof(d.dir));
+    pr_fdlg_load(&d);
+
+    int ok = pr_fdlg_run(&d);
+    if (!ok) return 0;
+
+    char path[PR_PATH_MAX];
+    if (save_mode) {
+        if (!d.name[0]) return 0;
+        pr_path_join(path, d.dir, d.name, sizeof(path));
+    } else {
+        if (d.count <= 0) return 0;
+        pr_path_join(path, d.dir, d.entries[d.sel].name, sizeof(path));
+    }
+
+    char *out = pr_ofn_ptr(ofn, 48);
+    unsigned cap = pr_ofn_u32(ofn, 56);
+    if (!out || cap == 0) return 0;
+
+    unsigned n = 0;
+    while (path[n] && n + 1u < cap) {
+        out[n] = path[n];
+        n++;
+    }
+    out[n] = '\0';
+
+    /* nFileOffset = 文件名在路径里的起始下标；nFileExtension = '.' 的下标。
+     * 真实 comdlg32 也填这两个字段，应用常用它们做显示与后缀判断。 */
+    int basename_at = 0;
+    for (int i = 0; path[i]; i++) {
+        if (path[i] == '\\' || path[i] == '/') basename_at = i + 1;
+    }
+    int ext_at = 0;
+    for (int i = basename_at; path[i]; i++) {
+        if (path[i] == '.') ext_at = i;
+    }
+    pr_ofn_set_u16(ofn, 100, (unsigned short)basename_at);
+    pr_ofn_set_u16(ofn, 102, (unsigned short)ext_at);
+    return 1;
+}
+
+int GetOpenFileNameA(void *ofn) { return pr_file_dialog(ofn, 0); }
+int GetSaveFileNameA(void *ofn) { return pr_file_dialog(ofn, 1); }
+
+int GetOpenFileNameW(void *ofn) { return pr_file_dialog(ofn, 0); }
+int GetSaveFileNameW(void *ofn) { return pr_file_dialog(ofn, 1); }
+
+unsigned CommDlgExtendedError(void) { return 0; }
 
 /* DLL 入口：加载器不会执行它，只是让链接器满意。 */
 void pe_shim_start(void) {
