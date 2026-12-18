@@ -3289,6 +3289,138 @@ int slyz3_analyze_source(const char *path, const char *src, int len,
     return n;
 }
 
+/* ============================================================
+ * 符号索引（供 LSP 使用）
+ * ------------------------------------------------------------
+ * 符号全部来自编译器的 AST，不另建索引结构：这样补全、悬停、跳转看到的
+ * 名字与签名，与命令行编译时使用的完全一致。
+ * ============================================================ */
+
+static Slyz3Symbol *g_sym_out = 0;
+static int g_sym_max = 0;
+static int g_sym_count = 0;
+
+static void sym_add(const char *name, int kind, int line, int col,
+                    const char *detail, int owner) {
+    if (!name || !name[0]) return;
+    if (g_sym_count >= g_sym_max) return;
+    Slyz3Symbol *s = &g_sym_out[g_sym_count++];
+    snprintf(s->name, sizeof(s->name), "%s", name);
+    snprintf(s->detail, sizeof(s->detail), "%s", detail ? detail : "");
+    s->kind = kind;
+    s->line = line;
+    s->col = col;
+    s->owner = owner;
+}
+
+static void collect_stmt_symbols(Stmt *s, int owner) {
+    if (!s) return;
+    switch (s->kind) {
+    case S_LET: {
+        char detail[SLYZ3_SYM_DETAIL_MAX];
+        snprintf(detail, sizeof(detail), "let %s", s->name ? s->name : "?");
+        sym_add(s->name, SLYZ3_SYM_LOCAL, s->line, s->col, detail, owner);
+        break;
+    }
+    case S_BLOCK:
+        for (int i = 0; i < s->count; i++) {
+            collect_stmt_symbols(s->body[i], owner);
+        }
+        break;
+    case S_IF:
+        collect_stmt_symbols(s->then_s, owner);
+        collect_stmt_symbols(s->else_s, owner);
+        break;
+    case S_WHILE:
+        collect_stmt_symbols(s->then_s, owner);
+        break;
+    default:
+        break;
+    }
+}
+
+int slyz3_collect_symbols(Slyz3Symbol *out, int max) {
+    if (!out || max <= 0) return 0;
+    g_sym_out = out;
+    g_sym_max = max;
+    g_sym_count = 0;
+
+    for (int i = 0; i < g_cc.global_count; i++) {
+        GlobalDef *g = &g_cc.globals[i];
+        char detail[SLYZ3_SYM_DETAIL_MAX];
+        snprintf(detail, sizeof(detail), "state %s", g->name ? g->name : "?");
+        sym_add(g->name, SLYZ3_SYM_GLOBAL, g->line, g->col, detail, -1);
+    }
+
+    for (int i = 0; i < g_cc.func_count; i++) {
+        FnDef *f = &g_cc.funcs[i];
+        /* 编译器自己合成的函数（如 __main）不该出现在符号列表里：
+         * 用户既没写过它们，也无法跳转到声明处。 */
+        if (f->name && strncmp(f->name, "__", 2) == 0) continue;
+        char detail[SLYZ3_SYM_DETAIL_MAX];
+        int used = snprintf(detail, sizeof(detail), "fn %s(", f->name ? f->name : "?");
+        if (used < 0) used = 0;
+        for (int p = 0; p < f->argc && used < (int)sizeof(detail) - 2; p++) {
+            int n = snprintf(detail + used, sizeof(detail) - (size_t)used, "%s%s",
+                             p ? ", " : "", f->params[p] ? f->params[p] : "?");
+            if (n < 0) break;
+            used += n;
+        }
+        if (used < (int)sizeof(detail) - 1) {
+            snprintf(detail + used, sizeof(detail) - (size_t)used, ")");
+        }
+        sym_add(f->name, SLYZ3_SYM_FUNCTION, f->line, f->col, detail, i);
+
+        for (int p = 0; p < f->argc; p++) {
+            char pdetail[SLYZ3_SYM_DETAIL_MAX];
+            snprintf(pdetail, sizeof(pdetail), "参数 of %s", f->name ? f->name : "?");
+            sym_add(f->params[p], SLYZ3_SYM_PARAM, f->line, f->col, pdetail, i);
+        }
+
+        collect_stmt_symbols(f->body, i);
+    }
+
+    static const char *handler_names[] = { "on start", "on click", "on key", "on tick" };
+    for (int i = 0; i < g_cc.handler_count; i++) {
+        HandlerDef *h = &g_cc.handlers[i];
+        const char *hn = (h->kind >= 0 && h->kind < 4) ? handler_names[h->kind] : "on ?";
+        sym_add(hn, SLYZ3_SYM_HANDLER, h->line, h->col, hn, -1);
+        if (h->param) {
+            char pdetail[SLYZ3_SYM_DETAIL_MAX];
+            snprintf(pdetail, sizeof(pdetail), "参数 of %s", hn);
+            sym_add(h->param, SLYZ3_SYM_PARAM, h->line, h->col, pdetail, -1);
+        }
+        collect_stmt_symbols(h->body, -1);
+    }
+
+    return g_sym_count;
+}
+
+int slyz3_builtin_count(void) {
+    return (int)(sizeof(g_calls) / sizeof(g_calls[0]));
+}
+
+int slyz3_builtin_at(int index, char *name, int name_size, int *argc) {
+    int n = slyz3_builtin_count();
+    if (index < 0 || index >= n) return 0;
+    if (name && name_size > 0) snprintf(name, (size_t)name_size, "%s", g_calls[index].name);
+    if (argc) *argc = g_calls[index].argc;
+    return 1;
+}
+
+int slyz3_keyword_count(void) {
+    int n = 0;
+    while (g_keywords[n]) n++;
+    return n;
+}
+
+int slyz3_keyword_at(int index, char *out, int out_size) {
+    int n = slyz3_keyword_count();
+    if (index < 0 || index >= n) return 0;
+    if (out && out_size > 0) snprintf(out, (size_t)out_size, "%s", g_keywords[index]);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "lsp") == 0) {
         return slyz3_lsp_run();

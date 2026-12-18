@@ -790,6 +790,309 @@ static void send_error(Jv *id, int code, const char *message) {
     buf_free(&b);
 }
 
+/* ============================================================
+ * 文本级定位：只判断标识符边界，不做任何语法判断
+ * ============================================================ */
+
+static int is_ident_char(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '.';
+}
+
+/* LSP (行, UTF-16 列) -> 字节偏移 */
+static int offset_at(const char *text, int len, int line0, int char0) {
+    int line = 0;
+    int i = 0;
+    while (i < len && line < line0) {
+        if (text[i] == '\n') line++;
+        i++;
+    }
+    int units = 0;
+    while (i < len && units < char0) {
+        int step = utf8_seq_len((unsigned char)text[i]);
+        if (i + step > len) break;
+        int u = (step == 4) ? 2 : 1;
+        if (units + u > char0) break;
+        units += u;
+        i += step;
+    }
+    return i;
+}
+
+/* 取光标处的标识符（允许 fs.write 这种点号形式），返回 1 表示命中 */
+static int ident_span(const char *text, int len, int line0, int char0,
+                      int *out_start, int *out_end) {
+    int pos = offset_at(text, len, line0, char0);
+    int s = pos;
+    int e = pos;
+    while (s > 0 && is_ident_char((unsigned char)text[s - 1])) s--;
+    while (e < len && is_ident_char((unsigned char)text[e])) e++;
+    while (s < e && text[s] == '.') s++;
+    while (e > s && text[e - 1] == '.') e--;
+    if (e <= s) return 0;
+    *out_start = s;
+    *out_end = e;
+    return 1;
+}
+
+static void cursor_position(Jv *params, int *line0, int *char0) {
+    Jv *pos = jv_get(params, "position");
+    *line0 = jv_get_int(pos, "line", 0);
+    *char0 = jv_get_int(pos, "character", 0);
+}
+
+static int lookup_symbol(const Slyz3Symbol *syms, int n, const char *name, Slyz3Symbol *found) {
+    for (int i = 0; i < n; i++) {
+        if (strcmp(syms[i].name, name) == 0) {
+            *found = syms[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int lookup_builtin(const char *name, int *argc) {
+    char tmp[SLYZ3_SYM_NAME_MAX];
+    int n = slyz3_builtin_count();
+    for (int i = 0; i < n; i++) {
+        int a = 0;
+        if (!slyz3_builtin_at(i, tmp, (int)sizeof(tmp), &a)) continue;
+        if (strcmp(tmp, name) == 0) {
+            *argc = a;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void write_id(Buf *b, Jv *id) {
+    buf_puts(b, "{\"jsonrpc\":\"2.0\",\"id\":");
+    if (id && id->kind == JV_NUM) buf_printf(b, "%d", (int)id->nval);
+    else if (id && id->kind == JV_STR) buf_json_string(b, id->sval);
+    else buf_puts(b, "null");
+    buf_puts(b, ",\"result\":");
+}
+
+/* 声明位置 -> LSP range 片段 */
+static void write_symbol_range(Buf *b, const char *text, int len,
+                               int line1, int col1) {
+    int sl = 0, sc = 0;
+    lsp_position(text, len, line1, col1, &sl, &sc);
+    int ec = lsp_line_end_char(text, len, sl);
+    if (ec < sc) ec = sc;
+    buf_printf(b, "{\"start\":{\"line\":%d,\"character\":%d},"
+                  "\"end\":{\"line\":%d,\"character\":%d}}", sl, sc, sl, ec);
+}
+
+static int symbol_kind_lsp(int kind) {
+    switch (kind) {
+    case SLYZ3_SYM_FUNCTION: return 12;   /* Function */
+    case SLYZ3_SYM_HANDLER:  return 24;   /* Event */
+    case SLYZ3_SYM_BUILTIN:  return 12;   /* Function */
+    default:                 return 13;   /* Variable */
+    }
+}
+
+static LspDoc *doc_from_params(Jv *params) {
+    Jv *td = jv_get(params, "textDocument");
+    if (!td) return 0;
+    const char *uri = jv_get_string(td, "uri");
+    if (!uri) return 0;
+    return doc_find(uri);
+}
+
+/* ============================================================
+ * 特性：文档符号 / 补全 / 悬停 / 跳转定义
+ * ============================================================ */
+
+#define LSP_SYM_MAX 512
+
+static void handle_document_symbol(Jv *id, Jv *params) {
+    LspDoc *d = doc_from_params(params);
+    if (!d || !d->text) {
+        send_response_ok(id);
+        return;
+    }
+
+    static Slyz3Symbol syms[LSP_SYM_MAX];
+    int n = slyz3_collect_symbols(syms, LSP_SYM_MAX);
+
+    Buf b;
+    buf_init(&b);
+    write_id(&b, id);
+    buf_putc(&b, '[');
+    for (int i = 0; i < n; i++) {
+        if (i) buf_putc(&b, ',');
+        buf_puts(&b, "{\"name\":");
+        buf_json_string(&b, syms[i].name);
+        buf_puts(&b, ",\"detail\":");
+        buf_json_string(&b, syms[i].detail);
+        buf_printf(&b, ",\"kind\":%d,\"range\":", symbol_kind_lsp(syms[i].kind));
+        write_symbol_range(&b, d->text, d->len, syms[i].line, syms[i].col);
+        buf_puts(&b, ",\"selectionRange\":");
+        write_symbol_range(&b, d->text, d->len, syms[i].line, syms[i].col);
+        buf_putc(&b, '}');
+    }
+    buf_putc(&b, ']');
+    buf_putc(&b, '}');
+    write_frame(b.data, b.len);
+    buf_free(&b);
+}
+
+static void handle_completion(Jv *id, Jv *params) {
+    LspDoc *d = doc_from_params(params);
+    if (!d || !d->text) {
+        send_response_ok(id);
+        return;
+    }
+
+    static Slyz3Symbol syms[LSP_SYM_MAX];
+    int n = slyz3_collect_symbols(syms, LSP_SYM_MAX);
+
+    Buf b;
+    buf_init(&b);
+    write_id(&b, id);
+    buf_putc(&b, '[');
+    int first = 1;
+
+    int nkw = slyz3_keyword_count();
+    for (int i = 0; i < nkw; i++) {
+        char kw[64];
+        if (!slyz3_keyword_at(i, kw, (int)sizeof(kw))) continue;
+        if (!first) buf_putc(&b, ',');
+        first = 0;
+        buf_puts(&b, "{\"label\":");
+        buf_json_string(&b, kw);
+        buf_puts(&b, ",\"kind\":14,\"detail\":\"关键字\"}");
+    }
+
+    for (int i = 0; i < n; i++) {
+        if (!first) buf_putc(&b, ',');
+        first = 0;
+        buf_puts(&b, "{\"label\":");
+        buf_json_string(&b, syms[i].name);
+        buf_printf(&b, ",\"kind\":%d,\"detail\":", symbol_kind_lsp(syms[i].kind));
+        buf_json_string(&b, syms[i].detail);
+        buf_putc(&b, '}');
+    }
+
+    int nb = slyz3_builtin_count();
+    for (int i = 0; i < nb; i++) {
+        char name[SLYZ3_SYM_NAME_MAX];
+        int argc = 0;
+        if (!slyz3_builtin_at(i, name, (int)sizeof(name), &argc)) continue;
+        char detail[SLYZ3_SYM_DETAIL_MAX];
+        snprintf(detail, sizeof(detail), "内建 %s/%d", name, argc);
+        if (!first) buf_putc(&b, ',');
+        first = 0;
+        buf_puts(&b, "{\"label\":");
+        buf_json_string(&b, name);
+        buf_puts(&b, ",\"kind\":3,\"detail\":");
+        buf_json_string(&b, detail);
+        buf_putc(&b, '}');
+    }
+
+    buf_putc(&b, ']');
+    buf_putc(&b, '}');
+    write_frame(b.data, b.len);
+    buf_free(&b);
+}
+
+static void handle_hover(Jv *id, Jv *params) {
+    LspDoc *d = doc_from_params(params);
+    if (!d || !d->text) {
+        send_response_ok(id);
+        return;
+    }
+    int line0 = 0, char0 = 0;
+    cursor_position(params, &line0, &char0);
+    int s = 0, e = 0;
+    if (!ident_span(d->text, d->len, line0, char0, &s, &e)) {
+        send_response_ok(id);
+        return;
+    }
+
+    char name[SLYZ3_SYM_NAME_MAX];
+    int name_len = e - s;
+    if (name_len >= (int)sizeof(name)) name_len = (int)sizeof(name) - 1;
+    memcpy(name, d->text + s, (size_t)name_len);
+    name[name_len] = '\0';
+
+    static Slyz3Symbol syms[LSP_SYM_MAX];
+    int n = slyz3_collect_symbols(syms, LSP_SYM_MAX);
+
+    char detail[SLYZ3_SYM_DETAIL_MAX];
+    detail[0] = '\0';
+    Slyz3Symbol found;
+    if (lookup_symbol(syms, n, name, &found)) {
+        snprintf(detail, sizeof(detail), "%s", found.detail);
+    } else {
+        int argc = 0;
+        if (lookup_builtin(name, &argc)) {
+            snprintf(detail, sizeof(detail), "%s/%d  （编译器内建）", name, argc);
+        }
+    }
+
+    if (!detail[0]) {
+        send_response_ok(id);
+        return;
+    }
+
+    Buf b;
+    buf_init(&b);
+    write_id(&b, id);
+    buf_puts(&b, "{\"contents\":{\"kind\":\"markdown\",\"value\":");
+    char md[SLYZ3_SYM_DETAIL_MAX + 32];
+    snprintf(md, sizeof(md), "```slyz\n%s\n```", detail);
+    buf_json_string(&b, md);
+    buf_puts(&b, "}}");
+    buf_putc(&b, '}');
+    write_frame(b.data, b.len);
+    buf_free(&b);
+}
+
+static void handle_definition(Jv *id, Jv *params) {
+    LspDoc *d = doc_from_params(params);
+    if (!d || !d->text) {
+        send_response_ok(id);
+        return;
+    }
+    int line0 = 0, char0 = 0;
+    cursor_position(params, &line0, &char0);
+    int s = 0, e = 0;
+    if (!ident_span(d->text, d->len, line0, char0, &s, &e)) {
+        send_response_ok(id);
+        return;
+    }
+
+    char name[SLYZ3_SYM_NAME_MAX];
+    int name_len = e - s;
+    if (name_len >= (int)sizeof(name)) name_len = (int)sizeof(name) - 1;
+    memcpy(name, d->text + s, (size_t)name_len);
+    name[name_len] = '\0';
+
+    static Slyz3Symbol syms[LSP_SYM_MAX];
+    int n = slyz3_collect_symbols(syms, LSP_SYM_MAX);
+    Slyz3Symbol found;
+    if (!lookup_symbol(syms, n, name, &found)) {
+        send_response_ok(id);
+        return;
+    }
+
+    Buf b;
+    buf_init(&b);
+    write_id(&b, id);
+    buf_putc(&b, '[');
+    buf_puts(&b, "{\"uri\":");
+    buf_json_string(&b, d->uri);
+    buf_puts(&b, ",\"range\":");
+    write_symbol_range(&b, d->text, d->len, found.line, found.col);
+    buf_puts(&b, "}]");
+    buf_putc(&b, '}');
+    write_frame(b.data, b.len);
+    buf_free(&b);
+}
+
 static void handle_initialize(Jv *id) {
     Buf b;
     buf_init(&b);
@@ -803,6 +1106,11 @@ static void handle_initialize(Jv *id) {
     buf_puts(&b, "\"textDocumentSync\":{\"openClose\":true,\"change\":1,"
                  "\"save\":{\"includeText\":true}}");
     buf_puts(&b, ",\"positionEncoding\":\"utf-16\"");
+    buf_puts(&b, ",\"completionProvider\":{\"resolveProvider\":false,"
+                 "\"triggerCharacters\":[\".\"]}");
+    buf_puts(&b, ",\"hoverProvider\":true");
+    buf_puts(&b, ",\"definitionProvider\":true");
+    buf_puts(&b, ",\"documentSymbolProvider\":true");
     buf_puts(&b, "},\"serverInfo\":{\"name\":\"slyz3c\",\"version\":\"3.0\"}}}");
     write_frame(b.data, b.len);
     buf_free(&b);
@@ -922,6 +1230,14 @@ int slyz3_lsp_run(void) {
             handle_did_close(params);
         } else if (strcmp(method, "textDocument/didSave") == 0) {
             handle_did_save(params);
+        } else if (strcmp(method, "textDocument/documentSymbol") == 0) {
+            if (is_request) handle_document_symbol(id, params);
+        } else if (strcmp(method, "textDocument/completion") == 0) {
+            if (is_request) handle_completion(id, params);
+        } else if (strcmp(method, "textDocument/hover") == 0) {
+            if (is_request) handle_hover(id, params);
+        } else if (strcmp(method, "textDocument/definition") == 0) {
+            if (is_request) handle_definition(id, params);
         } else if (strcmp(method, "$/cancelRequest") == 0) {
             /* 通知，无响应；分析是同步的，没有可取消的任务。 */
         } else {

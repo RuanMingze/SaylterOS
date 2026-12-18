@@ -14,6 +14,8 @@ extern "C" {
  * ============================================================ */
 
 #define SLYZ3_LSP_MSG_MAX 512
+#define SLYZ3_SYM_NAME_MAX 96
+#define SLYZ3_SYM_DETAIL_MAX 160
 
 typedef struct {
     int  line;        /* 1-based，与编译器内部一致 */
@@ -21,6 +23,24 @@ typedef struct {
     int  severity;    /* 0 = error，1 = warning */
     char message[SLYZ3_LSP_MSG_MAX];
 } Slyz3LspDiag;
+
+typedef enum {
+    SLYZ3_SYM_GLOBAL = 0,   /* state xxx */
+    SLYZ3_SYM_FUNCTION,     /* fn xxx(...) */
+    SLYZ3_SYM_PARAM,        /* 函数参数 */
+    SLYZ3_SYM_LOCAL,        /* 函数体里的 let */
+    SLYZ3_SYM_HANDLER,      /* on start / click / key / tick */
+    SLYZ3_SYM_BUILTIN       /* 编译器内建函数，如 fs.write */
+} Slyz3SymbolKind;
+
+typedef struct {
+    char name[SLYZ3_SYM_NAME_MAX];
+    char detail[SLYZ3_SYM_DETAIL_MAX];
+    int  kind;              /* Slyz3SymbolKind */
+    int  line;              /* 声明位置，1-based */
+    int  col;
+    int  owner;             /* 所属函数下标；-1 表示不属于任何函数 */
+} Slyz3Symbol;
 
 /**
  * 分析一份内存中的源码。
@@ -37,6 +57,38 @@ typedef struct {
  */
 int slyz3_analyze_source(const char *path, const char *src, int len,
                          Slyz3LspDiag *out, int max);
+
+/**
+ * 收集最近一次分析产生的符号。
+ *
+ * @param out 输出缓冲区
+ * @param max 容量（条）
+ * @return 实际写入条数
+ *
+ * 符号来自编译器自己的 AST，因此与命令行看到的名字、签名完全一致。
+ * 内置函数不包含在内，用 slyz3_builtin_* 单独查询。
+ */
+int slyz3_collect_symbols(Slyz3Symbol *out, int max);
+
+/** 编译器内建函数数量。 */
+int slyz3_builtin_count(void);
+
+/**
+ * 取第 index 个内建函数的签名。
+ *
+ * @param index    0 ~ slyz3_builtin_count()-1
+ * @param name     输出：函数名，如 "fs.write"
+ * @param name_size name 缓冲大小
+ * @param argc     输出：参数个数
+ * @return 1 表示成功，0 表示下标越界
+ */
+int slyz3_builtin_at(int index, char *name, int name_size, int *argc);
+
+/** 语言关键字数量（以 0 结尾的静态表，这里返回有效条目数）。 */
+int slyz3_keyword_count(void);
+
+/** 取第 index 个关键字，返回 1 表示成功。 */
+int slyz3_keyword_at(int index, char *out, int out_size);
 
 /**
  * LSP 服务主循环：从 stdin 读 Content-Length 帧，向 stdout 写响应，

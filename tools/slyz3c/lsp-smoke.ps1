@@ -4,11 +4,11 @@
     SLYZ v3 语言服务器的协议冒烟测试。
 
 .DESCRIPTION
-    不依赖任何编辑器，直接按 LSP 的 Content-Length 帧与 slyz3c lsp 对话：
-    initialize -> didOpen（故意写错的源码）-> 读 publishDiagnostics -> shutdown -> exit。
+    不依赖任何编辑器，直接按 LSP 的 Content-Length 帧与 slyz3c lsp 对话，
+    覆盖 initialize、文档同步、诊断、文档符号、补全、悬停、跳转定义与退出。
 
-    这一步的价值在于验证"帧格式、JSON 编解码、位置换算"三件事同时正确；
-    任何一件出错，编辑器里都会表现为"没有任何反应"，很难定位。
+    这一步的价值在于验证"帧格式、JSON 编解码、位置换算、符号索引"同时正确；
+    任何一件出错，编辑器里都表现为"没有反应"，很难定位。
 
 .EXAMPLE
     pwsh -File tools/slyz3c/lsp-smoke.ps1
@@ -83,9 +83,19 @@ function Read-Lsp {
     return [System.Text.Encoding]::UTF8.GetString($body) | ConvertFrom-Json
 }
 
+function Request-Lsp([int]$Id, [string]$Method, [hashtable]$Params) {
+    Send-Lsp @{
+        jsonrpc = '2.0'
+        id      = $Id
+        method  = $Method
+        params  = $Params
+    }
+    return Read-Lsp
+}
+
 try {
     $uri = 'file:///d%3A/tmp/slyz3-lsp-smoke.slyz3'
-    $broken = @'
+    $source = @'
 state counter = 0;
 
 fn bump(step) {
@@ -95,17 +105,22 @@ fn bump(step) {
 }
 '@
 
-    Send-Lsp @{
-        jsonrpc = '2.0'
-        id      = 1
-        method  = 'initialize'
-        params  = @{ processId = $null; rootUri = $null; capabilities = @{} }
+    # 1) initialize
+    $init = Request-Lsp 1 'initialize' @{
+        processId    = $null
+        rootUri      = $null
+        capabilities = @{}
     }
-    $init = Read-Lsp
     if ($null -eq $init) { throw 'initialize 没有响应' }
-    if (-not $init.result.capabilities.textDocumentSync) { throw 'initialize 未声明 textDocumentSync' }
-    Write-Host "[1/4] initialize 通过，serverInfo=$($init.result.serverInfo.name)" -ForegroundColor Green
+    $caps = $init.result.capabilities
+    if (-not $caps.textDocumentSync) { throw 'initialize 未声明 textDocumentSync' }
+    if (-not $caps.documentSymbolProvider) { throw 'initialize 未声明 documentSymbolProvider' }
+    if (-not $caps.completionProvider) { throw 'initialize 未声明 completionProvider' }
+    if (-not $caps.hoverProvider) { throw 'initialize 未声明 hoverProvider' }
+    if (-not $caps.definitionProvider) { throw 'initialize 未声明 definitionProvider' }
+    Write-Host '[1/8] initialize 通过（sync + 4 项特性已声明）' -ForegroundColor Green
 
+    # 2) didOpen -> publishDiagnostics
     Send-Lsp @{
         jsonrpc = '2.0'
         method  = 'textDocument/didOpen'
@@ -114,14 +129,13 @@ fn bump(step) {
                 uri        = $uri
                 languageId = 'slyz'
                 version    = 1
-                text       = $broken
+                text       = $source
             }
         }
     }
     $diag = Read-Lsp
-    if ($null -eq $diag) { throw 'didOpen 之后没有收到 publishDiagnostics' }
-    if ($diag.method -ne 'textDocument/publishDiagnostics') {
-        throw "期望 publishDiagnostics，实际收到 $($diag.method)"
+    if ($null -eq $diag -or $diag.method -ne 'textDocument/publishDiagnostics') {
+        throw 'didOpen 之后没有收到 publishDiagnostics'
     }
     $items = @($diag.params.diagnostics)
     if ($items.Count -lt 1) { throw '错误源码没有产生任何诊断' }
@@ -129,10 +143,63 @@ fn bump(step) {
     if ($first.range.start.line -ne 3) {
         throw "诊断行号不对：期望 0-based 第 3 行（源码第 4 行 let next = ;），实际 $($first.range.start.line)"
     }
-    Write-Host ("[2/4] publishDiagnostics 通过，共 {0} 条，首条：{1}:{2} {3}" -f `
+    Write-Host ("[2/8] publishDiagnostics 通过，共 {0} 条，首条：{1}:{2} {3}" -f `
         $items.Count, ($first.range.start.line + 1), ($first.range.start.character + 1), $first.message) `
         -ForegroundColor Green
 
+    # 3) documentSymbol
+    $symbols = Request-Lsp 2 'textDocument/documentSymbol' @{ textDocument = @{ uri = $uri } }
+    if ($null -eq $symbols) { throw 'documentSymbol 没有响应' }
+    $names = @($symbols.result | ForEach-Object { $_.name })
+    foreach ($expected in @('counter', 'bump', 'step')) {
+        if ($names -notcontains $expected) {
+            throw "documentSymbol 缺少符号 $expected，实际：$($names -join ', ')"
+        }
+    }
+    if ($names -contains '__main') {
+        throw 'documentSymbol 不应包含编译器合成的 __main'
+    }
+    Write-Host ("[3/8] documentSymbol 通过，符号：{0}" -f ($names -join ', ')) -ForegroundColor Green
+
+    # 4) completion
+    $completion = Request-Lsp 3 'textDocument/completion' @{
+        textDocument = @{ uri = $uri }
+        position     = @{ line = 4; character = 12 }
+    }
+    if ($null -eq $completion) { throw 'completion 没有响应' }
+    $labels = @($completion.result | ForEach-Object { $_.label })
+    foreach ($expected in @('state', 'fn', 'counter', 'fs.write')) {
+        if ($labels -notcontains $expected) {
+            throw "completion 缺少候选 $expected"
+        }
+    }
+    Write-Host ("[4/8] completion 通过，共 {0} 项（含关键字/符号/内建）" -f $labels.Count) -ForegroundColor Green
+
+    # 5) hover：光标放在第 5 行第 5 列的 counter 上
+    $hover = Request-Lsp 4 'textDocument/hover' @{
+        textDocument = @{ uri = $uri }
+        position     = @{ line = 4; character = 5 }
+    }
+    if ($null -eq $hover) { throw 'hover 没有响应' }
+    $hoverText = $hover.result.contents.value
+    if ($hoverText -notlike '*state counter*') {
+        throw "hover 内容不对：$hoverText"
+    }
+    Write-Host ("[5/8] hover 通过：{0}" -f ($hoverText -replace "`n", ' ')) -ForegroundColor Green
+
+    # 6) definition
+    $def = Request-Lsp 5 'textDocument/definition' @{
+        textDocument = @{ uri = $uri }
+        position     = @{ line = 4; character = 5 }
+    }
+    if ($null -eq $def) { throw 'definition 没有响应' }
+    $loc = @($def.result)[0]
+    if ($null -eq $loc -or $loc.range.start.line -ne 0) {
+        throw "definition 位置不对：期望第 1 行（0-based 0），实际 $($loc.range.start.line)"
+    }
+    Write-Host '[6/8] definition 通过：跳回 state counter 声明处' -ForegroundColor Green
+
+    # 7) didChange 修复后诊断清空
     Send-Lsp @{
         jsonrpc = '2.0'
         method  = 'textDocument/didChange'
@@ -144,18 +211,18 @@ fn bump(step) {
     $after = Read-Lsp
     if ($null -eq $after) { throw 'didChange 之后没有收到 publishDiagnostics' }
     if (@($after.params.diagnostics).Count -ne 0) { throw '修好之后诊断没有清空' }
-    Write-Host '[3/4] didChange 后诊断已清空' -ForegroundColor Green
+    Write-Host '[7/8] didChange 后诊断已清空' -ForegroundColor Green
 
-    Send-Lsp @{ jsonrpc = '2.0'; id = 2; method = 'shutdown'; params = $null }
-    $shutdown = Read-Lsp
-    if ($null -eq $shutdown -or $null -eq $shutdown.id) { throw 'shutdown 没有响应' }
+    # 8) shutdown / exit
+    $shutdown = Request-Lsp 6 'shutdown' @{}
+    if ($null -eq $shutdown) { throw 'shutdown 没有响应' }
     Send-Lsp @{ jsonrpc = '2.0'; method = 'exit' }
-    Write-Host '[4/4] shutdown/exit 通过' -ForegroundColor Green
-
     if (-not $proc.WaitForExit(5000)) {
         throw 'exit 之后进程没有在 5 秒内退出'
     }
-    Write-Host "LSP 冒烟测试全部通过（exit code $($proc.ExitCode)）" -ForegroundColor Green
+    Write-Host "[8/8] shutdown/exit 通过（exit code $($proc.ExitCode)）" -ForegroundColor Green
+
+    Write-Host 'LSP 冒烟测试全部通过' -ForegroundColor Green
 } finally {
     if (-not $proc.HasExited) {
         $proc.Kill()
