@@ -424,24 +424,30 @@ slyzcormin/
 
 ## 6. 里程碑
 
-**排布原则（2026-12-18 修订）**：每个阶段结束都必须产出"下载即能跑"的包，
-不能把打包留到最后。原计划把打包放在 M5，等于前四个里程碑都只能看截图、
-无法真机验证，这个顺序是错的，已调整。
+**排布原则（2026-12-18 二次修订）**：每个阶段结束都必须产出可安装的插件包，
+不能把打包留到最后。**不做 IDE 发行版组装**：插件装进任意 IntelliJ IDEA
+2025.3（build 253）即可，用户自己的 IDE 就是运行环境，组装 4 GB 的绿色版
+既费 CI 时间也没有额外价值。
 
 | 阶段 | 目标 | 交付物（每阶段结束都能拿到） |
 | --- | --- | --- |
-| M0 | 插件骨架与格式解析 | 插件 zip；带插件的 IDE 包（CI 每次 push 产出） |
-| M1 | 编译器集成：check / 编译 / 反汇编 | 同一个 IDE 包，问题面板显示 `slyzc`/`slyz3c` 报错，可一键编译 |
-| M2 | 反汇编视图与源码↔指令双向定位 | 同一个 IDE 包，双击 `.slyz` 看到指令列表 |
-| M3 | SlyzFS 镜像读写 | 同一个 IDE 包，能打开 `saylter-gui.img` 并浏览 `etc/` |
-| M4 | 调试器 | 同一个 IDE 包，断点 / 单步 / 寄存器 / 调用栈 |
-| M5 | 本机运行器 | 同一个 IDE 包，不启 QEMU 跑 V3 应用 |
-| M6 | 发布加固 | 签名、更新通道、安装包 |
+| M0 | 插件骨架与格式解析 | 插件 zip（CI 每次 push 产出，装进 2025.3 即用） |
+| M1 | 编译器集成：check / 编译 / 反汇编 | 同一插件包，问题面板显示 `slyzc`/`slyz3c` 报错，可一键编译 |
+| M2 | 反汇编视图与源码↔指令双向定位 | 同一插件包，双击 `.slyz` 看到指令列表 |
+| M3 | SlyzFS 镜像读写 | 同一插件包，能打开 `saylter-gui.img` 并浏览 `etc/` |
+| M4 | 调试器 | 同一插件包，断点 / 单步 / 寄存器 / 调用栈 |
+| M5 | 本机运行器 | 同一插件包，不启 QEMU 跑 V3 应用 |
+| M6 | 发布加固 | 签名、更新通道 |
 
-打包不再是一个独立里程碑，而是**每次提交都产出的基础设施**：
-`.github/workflows/build-ide.yml` 组装"官方 2025.3 发行版 + 插件"，
-产物是两个 artifact（插件 zip、内置插件的 IDE 目录），下载解压即可运行。
-这样 M1 提交当天就能在真机 IDE 里看到问题面板，不必等到 M6。
+打包不再是独立里程碑，而是**每次提交都产出的基础设施**：
+`.github/workflows/build-plugin.yml` 跑单元测试 + `buildPlugin`，产出一个
+几十 KB 的插件 zip。这样 M1 提交当天就能在真机 IDE 里看到问题面板。
+
+另外记一条 2025.3 的平台约束：把插件目录直接塞进 IDE 安装目录的 `plugins/`
+**不会被加载**——那里属于 bundled 插件，只认 `product-info.json` 与
+`modules/module-descriptors.dat`，且运行时实际读 `.dat`，改 JSON 无效。
+如果确实需要绿色版，应把插件放进 custom 插件目录并固定 `idea.plugins.path`；
+当前方案不做这一步，走标准安装。
 
 ---
 
@@ -458,9 +464,10 @@ slyzcormin/
    `SlyzLanguage`、`SlyzFileEditorProvider`。原计划把三种扩展名塞进一个 FileType，
    实际按魔数家族拆成三个：V1/V2 与 V3 的加载器判定标准不同，合在一起会让"IDE 认成 V2、
    运行时按 V3 执行"成为可能。
-4. **M0-3 [已完成 2026-12-18]** 打包管道：`tools/package-ide.ps1` 把官方 2025.3 发行版与插件
-   组装成 `bin/idea64.exe` 可直接运行的目录，`.github/workflows/build-ide.yml` 每次 push 产出
-   两个 artifact。**这是把"能测"提前的关键，先于任何功能开发落地。**
+4. **M0-3 [已完成 2026-12-18]** 打包管道：`.github/workflows/build-plugin.yml` 跑单元测试 +
+   `buildPlugin`，每次 push 产出一个几十 KB 的插件 zip。**这是把"能测"提前的关键，
+   先于任何功能开发落地。** 早期曾组装过"IDE + 插件"的绿色版（`tools/package-ide.ps1`），
+   后来确认没必要：插件装进用户已有的 IDEA 2025.3 即可，组装版已移除。
 5. **M0-4 [已完成 2026-12-18]** 格式解析层已提前实现（原计划放在 M1-1）：
    `os.saylter.slyzcormin.format` 覆盖 V1/V2/V3 三套头部、FNV-1a 重算、ICON 段、
    截断与越界判定，12 例单元测试全绿；编辑器侧已有可用的头部查看器。
@@ -614,3 +621,70 @@ SlyzFS 的写路径复用内核同款 C++ 实现，当前只支持"整卷挂载/
 - 语言参考：[slyz-reference.md](./slyz-reference.md)
 - 浏览器引擎交接：[browser-engine-handoff.md](./browser-engine-handoff.md)
 - 另一主机侧项目（可借鉴其模块拆分）：[vizcormin-architecture.md](./vizcormin-architecture.md)
+
+---
+
+## 12. VS Code 扩展（SlyzCormin-vscode）
+
+IntelliJ 插件保留但冻结，日常开发改走 VS Code：仓库
+<https://github.com/RuanMingze/SlyzCormin-vscode>，本地 `E:\work\SlyzCormin-vscode`，
+pnpm + TypeScript + esbuild。
+
+### 12.1 为什么是"薄壳 + 外部工具"
+
+为了解决【编辑器与编译器各认一套语法、各存一份磁盘格式理解，最后行为漂移】，
+我们采用【扩展只做编排：语言服务交给 `slyz3c lsp`，卷操作交给 `slyzhost fs`，
+本机运行交给 `slyzhost run`，扩展自身不解析任何源码或磁盘结构】。
+
+当前实现可以完成【`.slyz3` 的完整语言服务（诊断 / 补全 / 悬停 / 跳转定义 /
+文档符号 / 折叠 / 文档内高亮 / 选择范围 / 语义高亮 / 引用 / 重命名 / 工作区
+符号）、SlyzFS v2 三个卷的浏览与读写、`.slyz` 的本机运行】。这个方案适合
+【当前项目规模：一个编译器 + 一个文件系统模块 + 十几款示例应用】。
+
+它的边界是【面板不画图形界面：带 `screen` 块的应用在无头宿主上跑到界面循环
+就停止（退出码 125），界面效果仍要进 SaylterOS 桌面验证】。后续想要【在面板
+里直接预览 screen 布局】时，可以按【宿主侧增加一个 `ui` 子命令，把
+`slyzui.c` 的布局结果导出成 HTML 片段交给 Webview】增量扩展，不用推翻现有
+代码。
+
+### 12.2 SlyzFS 的真源
+
+v2 文件系统本体是 `src/fs/slyzfs2.slyz3`：`slyz3c compile --baremetal` 出
+NASM，nasm 汇编成扁平镜像，`mkslys` 打上 64 字节头成 `.slys`。
+`tools/slyzhost` 在自己的进程里把它加载到 `0x04000000`（镜像 + 48MB BSS 一次
+连续申请），用 `slysfs.h` 的 `SlysFsApi` 提供扇区读写，之后所有文件操作都是
+`SFS_OP_*` 转发。
+
+`src/fs/slyzfs.cpp` 是 v0.1（FAT 风格、簇 2048B、目录项 71B），**已废弃**，
+不再参与任何构建。早期版本的宿主工具误链了它，症状是"能读、但读出来的卷与
+裸机看到的不是同一回事"。
+
+### 12.3 跨 ABI
+
+`.slys` 是 System V AMD64 ABI（rdi / rsi / rdx / rcx / r8），宿主默认是
+Microsoft x64。MinGW 的 `__attribute__((sysv_abi))` 负责转换，必须在三处都
+打标记：塞进 `SlysFsApi` 的回调、模块入口、入口返回的 `SlysFsCall`。少任何
+一处都不会编译失败，只会"加载成功、一调用就跑飞"。
+
+### 12.4 两个只在中文环境暴露的坑
+
+- MinGW 的 `main(argc, argv)` 用 ANSI 代码页（GBK）转换命令行参数，扩展寄来
+  的 UTF-8 中文会被压短（"你好" 6 字节 → 4 字节），写进卷里就是乱码。改用
+  `GetCommandLineW` + `CommandLineToArgvW` 取 UTF-16 再转 UTF-8。
+- `fs read` 的 stdout 不切二进制时，CRLF 转换会改写二进制内容。启动即
+  `_setmode(_fileno(stdout), _O_BINARY)`。
+
+### 12.5 验证
+
+- `node scripts/smoke.mjs --repo <SaylterOS 路径>`：25 项契约测试，覆盖格式化、
+  卷列表、目录与文件的增删改查、错误路径、编译与运行，当前全绿。
+- `tools/slyz3c/lsp-smoke.ps1`：LSP 协议 16 步冒烟，覆盖诊断、补全、跳转、
+  符号、语义高亮、引用、重命名。
+- `.vsix` 由 `pnpm run package` 产出（当前 113 KB / 16 个文件），CI 在每次
+  push 时跑类型检查 + 打包并上传 artifact。
+
+### 12.6 与 IntelliJ 插件的分工
+
+IntelliJ 插件（`RuanMingze/SlyzCormin`）保留、冻结，不再开发。它验证过的
+格式判定、文件类型注册与动态加载结论仍然有效，记录在 7.1 节。两边共用同一
+份 `slyz3c lsp`，不存在两条语法流水线。
