@@ -3,11 +3,78 @@
     [switch]$Crazy,
     [int]$ImageSizeGB = 0,
     [string]$ImagePath = '',
-    [switch]$LegacyInstaller
+    [switch]$LegacyInstaller,
+    [switch]$GuiBoot,
+    [string[]]$Only = @()
 )
 
 $bld = 'build'
 if (!(Test-Path $bld)) { New-Item -ItemType Directory -Path $bld | Out-Null }
+
+# ============================================================
+# 定点构建（-Only）
+# ------------------------------------------------------------
+# 头文件依赖没有被跟踪：改 gui_internal.h 时增量构建不会重编相关 .c，
+# 于是出现"改了头文件但产物没变"的漏构建。这里提供显式指定：
+#   .\build.ps1 -Only gui            GUI 组（八个文件）强制重编
+#   .\build.ps1 -Only gui,gui_core   只重编点名文件
+#   .\build.ps1 -Only fs             图片/图标/快捷方式组
+# 点名文件强制重编（忽略时间戳），其余内核文件直接复用旧 .o；
+# 旧 .o 不存在时仍会编译，避免链接阶段缺目标。不写 -Only 行为不变。
+# ============================================================
+$OnlyGroups = @{
+    'gui' = @('gui','gui_core','gui_dwm','gui_taskbar','gui_dialog','gui_icon','gui_slyz','gui_pe')
+    'fs'  = @('image','png_dec','jpeg_dec','svg_dec','inflate','slyo','ico','icon','shortcut')
+}
+
+# -Only 的分隔符归一化
+# ------------------------------------------------------------
+# 用 `powershell -File build.ps1 -Only net,js_dom` 调用时，-File 模式
+# 不会在逗号处拆参数：[string[]]$Only 收到的是**一个**元素
+# "net,js_dom"。旧的比较逻辑拿整串去核对文件名，自然匹配不到任何目标，
+# 于是所有 .o 都被当作"未点名"直接复用，表现为"改了代码但镜像没变"。
+# 这里统一按逗号拆一次，让引号/不引号、数组/单串两种写法都等价。
+$script:OnlyExpanded = @()
+foreach ($item in $Only) {
+    foreach ($piece in ($item -split ',')) {
+        $t = $piece.Trim()
+        if ($t -ne '') { $script:OnlyExpanded += $t }
+    }
+}
+
+$script:onlySet = @{}
+foreach ($item in $script:OnlyExpanded) {
+    $key = $item.ToLower()
+    if ($OnlyGroups.ContainsKey($key)) {
+        foreach ($name in $OnlyGroups[$key]) { $script:onlySet[$name] = $true }
+    } else {
+        $script:onlySet[$key] = $true
+    }
+}
+$script:onlyMode = ($script:OnlyExpanded.Count -gt 0)
+if ($script:onlyMode) {
+    Write-Host '===== ONLY MODE =====' -ForegroundColor Cyan
+    Write-Host ("  targets: {0}" -f (($script:onlySet.Keys | Sort-Object) -join ', ')) -ForegroundColor Cyan
+
+    # 拆分后仍然匹配不到任何源文件的名字：直接报错退出，不再静默复用。
+    # 这类拼写错误（例如 -Only gui_taskbars）以前会让整个构建"成功但
+    # 什么都没编"，代价是排障半小时。
+    $known = @{}
+    foreach ($f in @(Get-ChildItem 'src\kernel' -File -Filter *.c)) {
+        $known[$f.BaseName.ToLower()] = $true
+    }
+    foreach ($f in @(Get-ChildItem 'src\fs' -File -Filter *.c)) {
+        $known[$f.BaseName.ToLower()] = $true
+    }
+    foreach ($k in $script:onlySet.Keys) {
+        if ($OnlyGroups.ContainsKey($k)) { continue }
+        if (!$known.ContainsKey($k)) {
+            Write-Host ("  ERROR: -Only 目标 '{0}' 找不到同名源文件（src\kernel 与 src\fs）。" -f $k) -ForegroundColor Red
+            Write-Host '         可用组: gui / fs，或直接写文件名，如 -Only net,js_dom,gui' -ForegroundColor Red
+            exit 1
+        }
+    }
+}
 
 # ============================================================
 # 编译参数（x86_64 / 长模式 / 无运行时）
@@ -73,6 +140,12 @@ $cfFpArgs = $cfFp.Split(' ')
 # CPU 至少 SSE3，SSE2 指令永远可用；只影响这一个文件。
 $cfVbeFastSse = $cfVbe + ' -O2 -msse2 -mfpmath=sse -fno-tree-loop-distribute-patterns'
 $cfVbeFastSseArgs = $cfVbeFastSse.Split(' ')
+
+# gpu.c 的基准测试需要和 vbe.c 走同一条 SSE2 全屏拷贝，才能公平
+# 比较 GPU / CPU 两条路径；其余 GPU 逻辑不含浮点，-msse2 只影响
+# 这一个文件。
+$cfFastSse = $cf + ' -O2 -msse2 -mfpmath=sse -fno-tree-loop-distribute-patterns'
+$cfFastSseArgs = $cfFastSse.Split(' ')
 $cfFastFp = $cfFast + ' -msse2 -mfpmath=sse -fno-tree-vectorize'
 $cfFastFpArgs = $cfFastFp.Split(' ')
 
@@ -164,7 +237,18 @@ $BSS_END_MAX   = 0x01800000   # BSS 从 18MB 起，驱动固定在 32MB，留 8M
 $PM_MAX_BYTES  = 0x1600       # 0x9C00 - 0x8600，VBE 实模式缓冲区起点
 
 function Write-Sector($src, $dstImg, $lba) {
-    & $dd "if=$src" "of=$dstImg" "bs=512" "seek=$lba" "conv=notrunc,sparse,fsync" 2>$null
+    & $dd "if=$src" "of=$dstImg" "bs=512" "seek=$lba" "conv=notrunc,fsync" 2>$null
+}
+
+# 区间清零。
+# New-SparseImage 在镜像大小不变时会复用旧文件，而 Write-Sector 若带
+# conv=sparse 就会跳过全零块、不覆盖目标位置，于是"新内容为零、旧内容
+# 非零"的区域会保留上一代镜像的字节。字体点阵表里有大片零，曾因此把
+# 空格字模读成上一版留下的字形，表现为界面空格随机变成 ^ 或 /。
+# 因此内核区在写入前必须显式清零，且写扇区不再使用 sparse。
+function Clear-Sectors($dstImg, $lba, $count) {
+    if ($count -le 0) { return }
+    & $dd "if=/dev/zero" "of=$dstImg" "bs=512" "seek=$lba" "count=$count" "conv=notrunc,fsync" 2>$null
 }
 
 # ============================================================
@@ -247,6 +331,7 @@ function Build-IdeImg($outPath, $pmBin, $kernelBin) {
     Write-Sector "$bld\boot.bin"   $outPath $SECTOR_BOOT
     Write-Sector "$bld\stage2.bin" $outPath $SECTOR_STAGE2
     Write-Sector $pmBin             $outPath $SECTOR_PM
+    Clear-Sectors $outPath $SECTOR_KERNEL ($SECTOR_MODULE - $SECTOR_KERNEL)
     Write-Sector $kernelBin         $outPath $SECTOR_KERNEL
     if (Test-Path "$bld\slyzfs2.slys") {
         Write-Sector "$bld\slyzfs2.slys" $outPath $SECTOR_MODULE
@@ -370,6 +455,41 @@ if (!(Test-Path $fsdObj)) {
     exit 1
 }
 Write-Host ("  embedded fsd.bin ({0} bytes)" -f (Get-Item $fsdBin).Length)
+
+# ---- ring3 原生 GUI 应用：计算器（Track 03） ----
+# 这是第一个跑在独立进程里的图形应用：镜像链接到 USER_BASE，
+# 只通过 int 0x80 申请窗口、取离屏表面、提交脏区。
+# 产物直接放进镜像 C:\system\apps\calc.exe，由 runexe 托管启动。
+Write-Host '===== native GUI calc (ring3) ====='
+$calcBin = "$bld\calc.exe"
+$calcElf = "$bld\calc.elf"
+$calcObj = "$bld\calc_native.o"
+$calcCf = @('-m64','-ffreestanding','-nostdlib','-nostartfiles',
+            '-fno-builtin','-O2','-fno-tree-loop-distribute-patterns',
+            '-Isrc\include','-Isrc\include\freestanding',
+            '-fno-exceptions','-fno-asynchronous-unwind-tables','-fno-unwind-tables',
+            '-fno-stack-protector','-mno-red-zone','-mno-sse','-mno-sse2',
+            '-mno-mmx','-mno-3dnow','-mcmodel=large','-fno-pic','-fno-pie',
+            '-fcf-protection=none','-Wall','-Wextra')
+$calcLf = @('-m64','-nostdlib','-nostartfiles','-static','-no-pie',
+            '-Wl,--build-id=none','-Wl,-z,max-page-size=0x1000',
+            '-T','src\services\fsd.ld','-o',$calcElf,$calcObj)
+& $x64gcc @calcCf -c -o $calcObj 'samples\native\calc.c' 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Host '  CALC COMPILE FAILED' -ForegroundColor Red
+    exit 1
+}
+& $x64gcc @calcLf 2>&1
+if ($LASTEXITCODE -ne 0 -or !(Test-Path $calcElf)) {
+    Write-Host '  CALC LINK FAILED' -ForegroundColor Red
+    exit 1
+}
+& $x64objcopy -O binary $calcElf $calcBin 2>&1
+if (!(Test-Path $calcBin)) {
+    Write-Host '  CALC OBJCOPY FAILED' -ForegroundColor Red
+    exit 1
+}
+Write-Host ("  OK calc.exe ({0} bytes, ring3 GUI)" -f (Get-Item $calcBin).Length) -ForegroundColor Green
 
 # ---- ring3 网络服务（netd，Track 01） ----
 # 与 fsd 共用编译参数与链接模型：镜像链接到 USER_BASE，代码模型
@@ -569,7 +689,22 @@ function Need-Compile([string]$obj, [string]$src) {
 }
 
 function Build-CFile([string]$obj, [string]$src, [string[]]$flags, [string]$label) {
-    if (!(Need-Compile $obj $src)) { return }
+    $force = $false
+
+    if ($script:onlyMode) {
+        $key = $label.ToLower()
+        if ($script:onlySet.ContainsKey($key)) {
+            # 点名文件：强制重编，忽略时间戳。
+            $force = $true
+        } elseif (Test-Path -LiteralPath $obj) {
+            # 未点名：直接复用旧目标文件。
+            return
+        }
+        # 未点名但 .o 不存在：继续走编译，否则链接一定失败。
+    }
+
+    if (!$force -and !(Need-Compile $obj $src)) { return }
+
     $out = & $x64gcc @flags -c -o $obj $src 2>&1
     if ($LASTEXITCODE -ne 0) {
         Write-Host ("  COMPILE FAILED: {0}" -f $label) -ForegroundColor Red
@@ -591,10 +726,10 @@ function Need-BuildFile([string]$out, [string[]]$srcs) {
     return $false
 }
 
-foreach ($f in @('keyboard','mouse','font16x32','reboot','acpi','sha256','auth','slyzvm','mem','task','bsod','system_cfg','lang','apic','smp','vm','cpu','process','unicode','ime','ime_pinyin','ime_words','font_cjk','slys','nvme','pe','sysreg','img_src','slyzfs_ro','sfc')) {
+foreach ($f in @('keyboard','mouse','font16x32','reboot','acpi','sha256','auth','slyzvm','mem','clock','task','sched','bsod','system_cfg','lang','apic','smp','vm','cpu','process','unicode','ime','ime_pinyin','ime_words','font_cjk','slys','nvme','pe','sysreg','img_src','slyzfs_ro','sfc')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfArgs $f
 }
-foreach ($f in @('tty','editor','ui','html','image','inflate','png_dec','jpeg_dec','audio','crypto','x509','tls','net','netcmds','slyzvm3','slyz3_tty','slyzui','gpu','usb_msc','ehci_msc','ahci','blk','slyertype','vfs','debug','install_marker','install_core','install_text','install_region')) {
+foreach ($f in @('tty','editor','ui','html','html_layout','image','inflate','png_dec','jpeg_dec','audio','crypto','x509','tls','net','netcmds','slyzvm3','slyz3_tty','slyzui','virtio_gpu','usb_msc','ehci_msc','ahci','blk','slyertype','vfs','debug','install_marker','install_core','install_text','install_region','slyo','ico','icon','shortcut','fwcfg')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfFastArgs $f
 }
 # 含浮点的文件：SSE2 允许 XMM 传参/返回值（见 $cfFastFp 注释）
@@ -602,13 +737,16 @@ foreach ($f in @('svg_dec','mp3','js_value','js_lex','js_parse','js_exec','js_bu
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfFastFpArgs $f
 }
 Build-CFile "$bld\faultlab.o" "src\kernel\faultlab.c" $cfFpArgs 'faultlab'
+Build-CFile "$bld\a11y.o" "src\kernel\a11y.c" $cfFpArgs 'a11y'
 foreach ($f in @('kernel','shell')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfVbeArgs $f
 }
 Build-CFile "$bld\vbe.o" "src\kernel\vbe.c" $cfVbeFastSseArgs 'vbe'
+# gpu.c 的基准测试要和 vbe.c 用同一条 SSE2 全屏拷贝，单独启用 SSE2
+Build-CFile "$bld\gpu.o" "src\kernel\gpu.c" $cfFastSseArgs 'gpu'
 # gui.c 是整套图形会话（启动页/登录/桌面/文件管理器/编辑器），
 # 绘制循环在 -O2 下才不至于让打字与窗口拖动明显掉帧。
-foreach ($f in @('gui_core','gui_dwm','gui_taskbar','gui_dialog','gui','gui_install','srv_present')) {
+foreach ($f in @('gui_core','gui_dwm','gui_taskbar','gui_dialog','gui_icon','gui','gui_install','srv_present')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfVbeFastArgs $f
 }
 
@@ -676,7 +814,7 @@ if ($acpicaFailed) {
 }
 Write-Host ("  ACPICA objects: {0}" -f $acpicaObjs.Count)
 
-foreach ($o in @('entry64','tty','keyboard','mouse','vbe','shell','font16x32','kernel','reboot','editor','ui','html','image','audio','crypto','x509','tls','slys','acpi','sha256','auth','slyzvm','slyzvm3','slyzui','mem','task','bsod','net','netcmds','system_cfg','lang','apic','smp','vm','cpu','process','usermode','gui','gui_slyz','unicode','ime','ime_pinyin','ime_words','font_cjk','faultlab','slyzfs2_bridge','gpu','usb_msc','ehci_msc','ahci','nvme','blk','slyertype','debug','install_marker','install_core','install_text','install_region','gui_install','srv_present')) {
+foreach ($o in @('entry64','tty','keyboard','mouse','vbe','shell','font16x32','kernel','reboot','editor','ui','html','image','audio','crypto','x509','tls','slys','acpi','sha256','auth','slyzvm','slyzvm3','slyzui','mem','clock','task','sched','bsod','net','netcmds','system_cfg','lang','apic','smp','vm','cpu','process','usermode','gui','gui_slyz','unicode','ime','ime_pinyin','ime_words','font_cjk','faultlab','slyzfs2_bridge','gpu','virtio_gpu','usb_msc','ehci_msc','ahci','nvme','blk','slyertype','debug','install_marker','install_core','install_text','install_region','gui_install','srv_present')) {
     if (!(Test-Path "$bld\$o.o")) {
         Write-Host "  COMPILE FAILED: build\$o.o was not produced" -ForegroundColor Red
         exit 1
@@ -690,13 +828,13 @@ $elfLinkArgs = @('-m64', '-nostdlib', '-nostartfiles', '-static', '-no-pie',
                  '-Wl,--build-id=none', '-Wl,-z,max-page-size=0x1000')
 & $x64gcc @elfLinkArgs -o "$bld\kernel.elf" `
     "$bld\entry64.o" "$bld\tty.o" "$bld\keyboard.o" "$bld\mouse.o" `
-    "$bld\vbe.o" "$bld\shell.o" "$bld\font16x32.o" "$bld\kernel.o" "$bld\reboot.o" "$bld\editor.o" "$bld\ui.o" "$bld\html.o" "$bld\image.o" "$bld\inflate.o" "$bld\png_dec.o" "$bld\jpeg_dec.o" "$bld\svg_dec.o" "$bld\audio.o" "$bld\crypto.o" "$bld\x509.o" "$bld\tls.o" "$bld\slys.o" "$bld\slyz3_tty.o" "$bld\gui_core.o" "$bld\gui_dwm.o" "$bld\gui_taskbar.o" "$bld\gui_dialog.o" "$bld\gui.o" "$bld\gui_slyz.o" "$bld\acpi.o" `
+    "$bld\vbe.o" "$bld\shell.o" "$bld\font16x32.o" "$bld\kernel.o" "$bld\reboot.o" "$bld\editor.o" "$bld\ui.o" "$bld\html.o" "$bld\html_layout.o" "$bld\image.o" "$bld\inflate.o" "$bld\png_dec.o" "$bld\jpeg_dec.o" "$bld\svg_dec.o" "$bld\audio.o" "$bld\crypto.o" "$bld\x509.o" "$bld\tls.o" "$bld\slys.o" "$bld\slyz3_tty.o" "$bld\gui_core.o" "$bld\gui_dwm.o" "$bld\gui_taskbar.o" "$bld\gui_dialog.o" "$bld\gui_icon.o" "$bld\gui.o" "$bld\gui_slyz.o" "$bld\slyo.o" "$bld\ico.o" "$bld\icon.o" "$bld\shortcut.o" "$bld\fwcfg.o" "$bld\acpi.o" `
     "$bld\apic.o" "$bld\smp.o" "$bld\ap_tramp.o" `
-    "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\task.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\fdtest_blob.o" "$bld\fsd_blob.o" "$bld\netd_blob.o" "$bld\cmpd_blob.o" "$bld\srv_present.o" "$bld\pe.o" "$bld\gui_pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" `
+    "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\clock.o" "$bld\task.o" "$bld\sched.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\fdtest_blob.o" "$bld\fsd_blob.o" "$bld\netd_blob.o" "$bld\cmpd_blob.o" "$bld\srv_present.o" "$bld\pe.o" "$bld\gui_pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" "$bld\a11y.o" `
     "$bld\unicode.o" "$bld\ime.o" "$bld\ime_pinyin.o" "$bld\ime_words.o" "$bld\font_cjk.o" "$bld\slyertype.o" "$bld\vfs.o" "$bld\debug.o" `    "$bld\net.o" "$bld\netcmds.o" "$bld\system_cfg.o" "$bld\lang.o" `
     "$bld\slyzfs2_bridge.o" `
     "$bld\js_value.o" "$bld\js_lex.o" "$bld\js_parse.o" "$bld\js_exec.o" "$bld\js_builtin.o" "$bld\js_builtin2.o" "$bld\js_regex.o" "$bld\js_dom.o" `
-    "$bld\acpica_osl.o" "$bld\acpica_glue.o" "$bld\i2c_tp.o" $acpicaObjs "$bld\gpu.o" "$bld\usb_msc.o" "$bld\ehci_msc.o" "$bld\ahci.o" "$bld\nvme.o" "$bld\blk.o" "$bld\install_marker.o" "$bld\install_core.o" "$bld\install_text.o" "$bld\install_region.o" "$bld\gui_install.o" "$bld\img_src.o" "$bld\slyzfs_ro.o" "$bld\sfc.o" $fontEmbedObj `
+    "$bld\acpica_osl.o" "$bld\acpica_glue.o" "$bld\i2c_tp.o" $acpicaObjs "$bld\gpu.o" "$bld\virtio_gpu.o" "$bld\usb_msc.o" "$bld\ehci_msc.o" "$bld\ahci.o" "$bld\nvme.o" "$bld\blk.o" "$bld\install_marker.o" "$bld\install_core.o" "$bld\install_text.o" "$bld\install_region.o" "$bld\gui_install.o" "$bld\img_src.o" "$bld\slyzfs_ro.o" "$bld\sfc.o" $fontEmbedObj `
     -T linker.ld 2>&1 | ForEach-Object { Write-Host $_ }
 if (!(Test-Path "$bld\kernel.elf")) {
     Write-Host '  LINK FAILED: build\kernel.elf was not produced' -ForegroundColor Red
@@ -755,10 +893,14 @@ if ($loadEnd -gt ($fsLba * 512)) {
     exit 1
 }
 
-# ---- 调试裸日志预留区：LBA 7168..7423 ----
-# pm.asm 的 VBE 阶段槽 0..5 在 LBA7168 起，C 层 dbg 裸写日志在 LBA7296 起。
-# 它必须位于内核载荷/模块之后、SlyzFS 之前，否则会覆盖内核或文件系统。
-$DBG_RAW_LBA = 7168
+# ---- 调试裸日志预留区：LBA 7280..7423 ----
+# pm.asm 的 VBE 阶段槽 0..15 在 LBA7280 起，C 层 dbg 裸写日志在 LBA7296 起，
+# crazy 采样区在 LBA7424 起、到 8160 结束。三处必须同步，否则会互相覆盖。
+# 起点从 7248 后移到 7280：快捷方式模块曾把内核顶到 2,665,408B。
+# 外置 CJK 点阵字库后内核回落到 2,146,912B（loadEnd 0x30C400 = LBA4003），
+# 余量已重新变宽裕；再往后若继续增长，仍按这里的三处同步规则处理。
+$DBG_RAW_LBA = 7280
+$DBG_RAW_SECTORS = 144
 $DBG_RAW_SECTORS = 256
 if ($loadEnd -gt ($DBG_RAW_LBA * 512)) {
     Write-Host ("  RAW LOG OVERLAP: kernel loadEnd=0x{0:X} > raw log LBA{1}" -f $loadEnd, $DBG_RAW_LBA) -ForegroundColor Red
@@ -847,15 +989,55 @@ if (Need-BuildFile "$bld\slyzc.exe" $slyzSources) {
 }
 
 # ---------- SLYZ v3 编译器（寄存器字节码 + screen/CSS） ----------
-if (Need-BuildFile "$bld\slyz3c.exe" @('tools\slyz3c\slyz3c.c')) {
+if (Need-BuildFile "$bld\slyz3c.exe" @('tools\slyz3c\slyz3c.c', 'tools\slyz3c\slyz3_lsp.c', 'tools\slyz3c\slyz3_lsp.h')) {
     & $gcc -std=c11 -O2 -Wall -Wextra -DSLYZ_HOST '-Isrc\include' '-Isrc\kernel' `
-        -o "$bld\slyz3c.exe" 'tools\slyz3c\slyz3c.c'
+        -o "$bld\slyz3c.exe" 'tools\slyz3c\slyz3c.c' 'tools\slyz3c\slyz3_lsp.c'
     if ($LASTEXITCODE -ne 0) {
         Write-Host '  SLYZ3C BUILD FAILED' -ForegroundColor Red
         exit 1
     }
     Write-Host ("  OK slyz3c.exe ({0} bytes)" -f (Get-Item "$bld\slyz3c.exe").Length) -ForegroundColor Green
 }
+
+# ---------- 应用图标（SLYO 容器） ----------
+# 内置应用的图标不再由 GUI 代码临时画：源是 assets\icons\*.svg，构建期
+# 打包成 .slyo 并写进系统盘 system\icons。GUI 侧查找顺序是
+# 「内嵌 ICON 段 → 同名 .slyo/.png → system\icons → 内置矢量回退」。
+#
+# 打包优先用仓库内的 slyo2svg（node）；没有 node 的构建机回退到仓库里
+# 已生成的 .slyo，保证镜像仍能产出。两条路都不通才报错。
+$iconsSrcDir = 'assets\icons'
+$iconsOutDir = "$bld\icons"
+New-Item -ItemType Directory -Force -Path $iconsOutDir | Out-Null
+$iconSvgs = @(Get-ChildItem $iconsSrcDir -Filter *.svg -ErrorAction SilentlyContinue)
+if ($iconSvgs.Count -eq 0) {
+    Write-Host '  ICON SOURCE MISSING: assets\icons\*.svg' -ForegroundColor Red
+    exit 1
+}
+$slyo2svgCli = 'tools\slyo2svg\dist\cjs\src\cli.js'
+$nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+foreach ($iconSvg in $iconSvgs) {
+    $iconSlug = [IO.Path]::GetFileNameWithoutExtension($iconSvg.Name)
+    $slyoPath = Join-Path $iconsSrcDir "$iconSlug.slyo"
+    $needsPack = $true
+    if (Test-Path $slyoPath) {
+        $needsPack = (Get-Item $iconSvg.FullName).LastWriteTime -gt (Get-Item $slyoPath).LastWriteTime
+    }
+    if ($needsPack) {
+        if ($nodeCmd -and (Test-Path $slyo2svgCli)) {
+            & node $slyo2svgCli pack $iconSvg.FullName --sizes '16,20,24,32,48,64,128,256' --name $iconSlug --primary 32 -o $slyoPath | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host ("  ICON PACK FAILED: {0}" -f $iconSlug) -ForegroundColor Red
+                exit 1
+            }
+        } elseif (!(Test-Path $slyoPath)) {
+            Write-Host ("  ICON MISSING (no node): {0}.slyo" -f $iconSlug) -ForegroundColor Red
+            exit 1
+        }
+    }
+    Copy-Item -Force $slyoPath (Join-Path $iconsOutDir "$iconSlug.slyo")
+}
+Write-Host ("  OK icons ({0})" -f $iconSvgs.Count) -ForegroundColor Green
 
 # ---------- 编译示例程序 ----------
 # 源码 .slyzcode -> 产物 .slyz（SLYZBIN v2 字节码），产物放入系统盘
@@ -887,7 +1069,8 @@ $v3apps = @(
     @('settings3','settings'),
     @('taskmgr3','taskmgr'),
     @('files3','files'),
-    @('media3','media')
+    @('media3','media'),
+    @('slyzver3','slyzver')
 )
 foreach ($pair in $v3apps) {
     $srcApp = "samples\$($pair[0]).slyz3"
@@ -901,8 +1084,9 @@ foreach ($pair in $v3apps) {
 }
 
 # SylFault 图形版使用 v3：寄存器字节码 + screen/CSS 声明式界面。
-if (Need-BuildFile "$bld\apps\sylfault.slyz" @('samples\sylfault3.slyz3', "$bld\slyz3c.exe")) {
-    & "$bld\slyz3c.exe" compile "samples\sylfault3.slyz3" -o "$bld\apps\sylfault.slyz"
+# 同时把图标编译进 ICON 段，验证"内嵌图标优先于 system\icons"这条链路。
+if (Need-BuildFile "$bld\apps\sylfault.slyz" @('samples\sylfault3.slyz3', "$bld\slyz3c.exe", 'assets\icons\sylfault.slyo')) {
+    & "$bld\slyz3c.exe" compile "samples\sylfault3.slyz3" -o "$bld\apps\sylfault.slyz" --icon 'assets\icons\sylfault.slyo'
     if ($LASTEXITCODE -ne 0) {
         Write-Host '  SLYZ3C FAILED: sylfault3' -ForegroundColor Red
         exit 1
@@ -1318,6 +1502,17 @@ Write-Host ("  OK version block at LBA{0}: {1} ({2})" -f $SECTOR_VERSION, $OsVer
 # 把编译好的程序与资源写进 v2 分区（C: / R: / D:）。
 # mkfs2 加载同一个 .slys 模块来格式化与写入，保证构建期与运行期
 # 使用完全相同的文件系统实现。
+
+# 外置 CJK 点阵字库：界面中文、繁体、日文全部依赖它。
+# 缺失时镜像里没有任何 CJK 字形，登录页就会满屏方框，因此直接
+# 让构建失败，而不是产出一个"看起来成功"的残废镜像。
+# 生成命令：python tools\gen_han_font.py
+if (!(Test-Path -LiteralPath 'assets\fonts\saylter-han.sfont')) {
+    Write-Host '  MISSING FONT: assets\fonts\saylter-han.sfont' -ForegroundColor Red
+    Write-Host '  Run: python tools\gen_han_font.py' -ForegroundColor Red
+    exit 1
+}
+
 $preload = @(
     "$bld\apps\hello.slyz=C:\system\apps\hello.slyz",
     "$bld\apps\textstats.slyz=C:\system\apps\textstats.slyz",
@@ -1329,12 +1524,14 @@ $preload = @(
     "$bld\apps\media.slyz=C:\system\apps\media.slyz",
     "$bld\apps\sylfault.slyz=C:\system\apps\sylfault.slyz",
     "$bld\apps\slyzfs.slyz=C:\system\apps\slyzfs.slyz",
+    "$bld\apps\slyzver.slyz=C:\system\apps\slyzver.slyz",
     "$bld\apps\sylfault_tty.slyz=C:\system\apps\sylfault-tty.slyz",
     "$bld\pehello.exe=C:\system\apps\hello.exe",
     "$bld\peclock.exe=C:\system\apps\clock.exe",
     "$bld\pecrash.exe=C:\system\apps\crash.exe",
     "$bld\peregtest.exe=C:\system\apps\regtest.exe",
     "$bld\pewindow.exe=C:\system\apps\window.exe",
+    "$bld\calc.exe=C:\system\apps\calc.exe",
     "$bld\audio.slys=C:\system\drivers\audio.slys",
     "$bld\vizcormin.slys=C:\Programs\VizCormin\vizcormin.slys",
     "$bld\libmath.slyzd=C:\system\modules\libmath.slyzd",
@@ -1342,6 +1539,7 @@ $preload = @(
     "fonts\ubuntu-mono\UbuntuMono-Regular.ttf=C:\system\fonts\ubuntu-mono.ttf",
     "fonts\ubuntu-mono\UbuntuMono-Regular.ttf=R:\system\fonts\ubuntu-mono.ttf",
     "fonts\noto-sans-sc\NotoSansSC-VF.ttf=C:\system\fonts\noto-sans-sc.ttf",
+    "assets\fonts\saylter-han.sfont=C:\system\fonts\saylter-han.sfont",
     "assets\certs\ca.pem=C:\system\certs\ca.pem",
     # 不预置任何受版权保护的商业音乐；桌面与媒体播放器仍支持用户
     # 自行放入 home\root 的 .mp3，发行镜像里不带第三方音源。
@@ -1357,6 +1555,11 @@ $preload = @(
     "$bld\assets\avatars\slate.bmp=C:\system\avatars\slate.bmp",
     "$bld\assets\logo.png=C:\system\logo.png"
 )
+# 应用图标：构建期生成的 SLYO 写进系统图标库。
+foreach ($iconSvg in $iconSvgs) {
+    $iconSlug = [IO.Path]::GetFileNameWithoutExtension($iconSvg.Name)
+    $preload += "$bld\icons\$iconSlug.slyo=C:\system\icons\$iconSlug.slyo"
+}
 # musl 应用依赖交叉工具链，工具链缺席时不进镜像。
 if (Test-Path "$bld\hello.slys") {
     $preload += "$bld\hello.slys=C:\Programs\hello.slys"
@@ -1365,6 +1568,30 @@ if (Test-Path "$bld\hello.slys") {
 $etcVersionFile = "$bld\etc-version.txt"
 Set-Content -LiteralPath $etcVersionFile -Value $OsVersion -NoNewline -Encoding Ascii
 $preload += "$etcVersionFile=C:\etc\version"
+# -GuiBoot：只用于自动化验证的镜像变体。预置 etc\system.cfg 让系统
+# 开机直接进入图形登录与桌面，省掉 TTY 登录、bootmode gui、reboot
+# 三步人工操作。默认不生成，正式镜像仍然从 TTY 起。
+if ($GuiBoot) {
+    $etcSystemCfg = "$bld\etc-system-gui.cfg"
+    Set-Content -LiteralPath $etcSystemCfg -Encoding Ascii -Value @(
+        '# SaylterOS system configuration',
+        'boot.mode=gui',
+        'timezone=8'
+    )
+    $preload += "$etcSystemCfg=C:\etc\system.cfg"
+
+    # 任务栏位置验证：把桌面配置固定成右侧，开机即可确认右侧布局。
+    $etcDesktopCfg = "$bld\etc-desktop-gui.cfg"
+    Set-Content -LiteralPath $etcDesktopCfg -Encoding Ascii -Value @(
+        'taskbar=right',
+        'pin=Files,Terminal,Settings,Browser'
+    )
+    $preload += "$etcDesktopCfg=C:\etc\desktop.cfg"
+}
+# 许可证全文（GPL-3.0-Only）：镜像内纯只读 0444。
+# winver / slyzver 的"软件许可条款"链接指向它，用户只能查看不能改写；
+# mkfs2 的目标路径支持 "<dst>|<八进制 mode>" 后缀来固化权限。
+$preload += "LICENSE=C:\system\docs\license.txt|0444"
 & $gpp -std=c++17 -O2 '-Isrc\include' -o "$bld\mkfs2.exe" 'tools\mkfs2\mkfs2.cpp'
 if ($LASTEXITCODE -ne 0) {
     Write-Host '  MKFS2 BUILD FAILED' -ForegroundColor Red

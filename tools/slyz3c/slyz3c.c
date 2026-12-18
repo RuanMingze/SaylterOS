@@ -25,6 +25,7 @@
 
 #include "slyz.h"
 #include "slyz3.h"
+#include "slyz3_lsp.h"
 
 /* ============================================================
  * 词法
@@ -3224,12 +3225,80 @@ static char *read_file(const char *path, int *out_len) {
     return buf;
 }
 
+/* ============================================================
+ * 语言服务器入口（实现在 slyz3_lsp.c）
+ * ============================================================ */
+
+/**
+ * 分析一份内存中的源码，供 LSP 服务调用。
+ *
+ * 这里刻意复用与命令行完全相同的解析、语义检查与代码生成路径：
+ * 只要命令行编译通过，IDE 里就不该报错；反过来也一样。区别只有一点：
+ * 调用期间打开恢复模式，让诊断能够累积而不是第一次出错就退出。
+ */
+int slyz3_analyze_source(const char *path, const char *src, int len,
+                         Slyz3LspDiag *out, int max) {
+    if (!src || len <= 0 || !out || max <= 0) return 0;
+
+    memset(&g_cc, 0, sizeof(g_cc));
+    g_path = (path && path[0]) ? path : "?";
+    g_cc.path = g_path;
+    g_cc.src = (char *)src;
+    g_cc.src_len = len;
+
+    g_src = src;
+    g_src_len = len;
+    g_pos = 0;
+    g_line = 1;
+    g_col = 1;
+
+    g_recover = 1;
+    g_recover_armed = 0;
+    diag_reset();
+
+    if (setjmp(g_recover_jmp) == 0) {
+        g_recover_armed = 1;
+        lex_next();
+        parse_program();
+    } else {
+        g_recover_armed = 0;
+    }
+
+    /* 语义阶段的新恢复点：parse_program 栈帧已经返回。 */
+    if (setjmp(g_recover_jmp) == 0) {
+        g_recover_armed = 1;
+        build_functions();
+        for (int i = 0; i < g_cc.func_count; i++) {
+            if (i != g_cc.main_index) compile_function(&g_cc.funcs[i]);
+        }
+        compile_main();
+        g_recover_armed = 0;
+    } else {
+        g_recover_armed = 0;
+    }
+
+    g_recover = 0;
+
+    int n = g_diag_count < max ? g_diag_count : max;
+    for (int i = 0; i < n; i++) {
+        out[i].line = g_diags[i].line;
+        out[i].col = g_diags[i].col;
+        out[i].severity = g_diags[i].severity;
+        snprintf(out[i].message, sizeof(out[i].message), "%s", g_diags[i].message);
+    }
+    return n;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "lsp") == 0) {
+        return slyz3_lsp_run();
+    }
     if (argc < 3) {
         fprintf(stderr,
             "SLYZ v3 compiler\n"
             "usage: slyz3c compile <source.slyz3> -o <output.slyz> [options]\n"
             "       slyz3c check   <source.slyz3> [options]\n"
+            "       slyz3c lsp     (language server on stdio)\n"
             "options:\n"
             "  --baremetal        emit NASM x86-64 assembly instead of SLYZ3BIN\n"
             "  --org <addr>       load address for baremetal output (default 0x03000000)\n"
