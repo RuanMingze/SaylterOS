@@ -729,11 +729,73 @@ int cmd_rename(const Args& args) {
     return 0;
 }
 
+/* SlyzFS v2 的最小可用容量。
+ *
+ * 一个卷要装下：512B 卷头 + 簇位图 + 4MB 环形日志 + MFT（4KB 记录）
+ * 才是能用的数据区元数据，而分区表要把磁盘切成 C/R/D 三份，每份都得
+ * 放得下这套东西。实测 32MB 刚好够，16MB 会格式化失败。
+ *
+ * 这里的下限是刻意保守的整数，不给"刚好卡在边上"的运气留空间：
+ * 与其让人拿到一个勉强能挂载、写到一半没空间的卷，不如一开始就说清楚。 */
+static constexpr uint32_t kMinFormatSectors = 65536u; /* 32MB */
+
+/* 读镜像的实际扇区数。文件不存在时 exists=false。 */
+bool probe_image(const std::string& path, bool* exists, uint32_t* sectors) {
+    if (exists) *exists = false;
+    if (sectors) *sectors = 0;
+
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    if (std::fseek(f, 0, SEEK_END) != 0) {
+        std::fclose(f);
+        return false;
+    }
+    long long size = (long long)std::ftell(f);
+    std::fclose(f);
+    if (size < 0) return false;
+
+    if (exists) *exists = true;
+    if (sectors) *sectors = (uint32_t)((unsigned long long)size / 512ull);
+    return true;
+}
+
 int cmd_format(const Args& args) {
     if (!args.has("yes")) {
         return fail("args",
                     "格式化会重建分区表并清空 C/R/D 三个卷，不可撤销。"
                     "确认无误后加 --yes 再执行。");
+    }
+
+    /* 容量预检放在最前面：镜像一旦被打开并写坏，再报"容量不足"就晚了，
+     * 而且用户会看到一堆看不懂的"模块拒绝了请求"。 */
+    const uint32_t requested = (uint32_t)args.get_int("sectors", (int64_t)kMinFormatSectors);
+    std::string imagePath = args.get("image");
+    if (!imagePath.empty()) {
+        bool exists = false;
+        uint32_t sectors = 0;
+        probe_image(imagePath, &exists, &sectors);
+
+        if (exists && sectors < kMinFormatSectors) {
+            char buf[320];
+            std::snprintf(buf, sizeof(buf),
+                          "镜像只有 %u MB（%u 扇区），SlyzFS v2 至少需要 %u MB。"
+                          "一个卷要放下 4MB 环形日志加 MFT 和三卷元数据，"
+                          "太小会在格式化阶段失败。请换一个更大的镜像，"
+                          "或删掉它后让 slyzhost 用 --sectors 重建。",
+                          (unsigned)((unsigned long long)sectors * 512ull / (1024ull * 1024ull)),
+                          (unsigned)sectors,
+                          (unsigned)(kMinFormatSectors / 2048u));
+            return fail("capacity", buf);
+        }
+        if (!exists && requested < kMinFormatSectors) {
+            char buf[260];
+            std::snprintf(buf, sizeof(buf),
+                          "--sectors %u 太小，SlyzFS v2 至少需要 %u 扇区（%u MB）。",
+                          (unsigned)requested,
+                          (unsigned)kMinFormatSectors,
+                          (unsigned)(kMinFormatSectors / 2048u));
+            return fail("capacity", buf);
+        }
     }
 
     Session session;

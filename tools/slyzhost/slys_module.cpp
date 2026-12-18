@@ -387,7 +387,11 @@ bool SlysFsModule::format_disk(std::string* err) {
 
     int64_t rc = call(SFS_OP_FORMAT_DISK, 0, 0, 0, 0);
     if (rc == 0) {
-        if (err) *err = "整盘格式化失败（模块拒绝了请求）";
+        if (err) {
+            *err = "整盘格式化失败。最常见原因是镜像容量不足："
+                   "SlyzFS v2 的卷头 + 4MB 环形日志 + 三卷 MFT 至少需要约 32MB。"
+                   "其次是镜像已被别的进程占用，或磁盘写入被拒绝。";
+        }
         return false;
     }
 
