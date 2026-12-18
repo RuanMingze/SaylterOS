@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <setjmp.h>
 
 #include "slyz.h"
 #include "slyz3.h"
@@ -56,12 +57,101 @@ static int g_line = 1;
 static int g_col = 1;
 static const char *g_path = "?";
 
+/* ============================================================
+ * 诊断收集与错误恢复
+ * ------------------------------------------------------------
+ * 原实现是"遇到第一个错误就 exit(1)"，这对命令行编译没问题，但对编辑
+ * 器毫无用处：用户必须一次改一个错。这里加一层可选的恢复模式：
+ *
+ *   g_recover = 0  行为完全不变（compile 走这条路，保持原有速度与语义）
+ *   g_recover = 1  出错时记录诊断并 longjmp 回最近的同步点继续解析
+ *
+ * 恢复点只有两处：顶层声明循环与语句块循环。这两处正好是语法上唯一
+ * 能安全重同步的边界；表达式内部不设恢复点，出错直接冒泡到所在语句。
+ * ============================================================ */
+
+#define SLYZ3_DIAG_MAX      256
+#define SLYZ3_DIAG_MSG_MAX  512
+
+typedef struct {
+    int  line;
+    int  col;
+    int  severity;                      /* 0 = error，1 = warning */
+    char message[SLYZ3_DIAG_MSG_MAX];
+} Slyz3Diag;
+
+static Slyz3Diag g_diags[SLYZ3_DIAG_MAX];
+static int g_diag_count = 0;
+static int g_recover = 0;
+static int g_recover_armed = 0;
+static jmp_buf g_recover_jmp;
+
+static void diag_reset(void) {
+    g_diag_count = 0;
+}
+
+static void diag_push(int line, int col, int severity, const char *message) {
+    if (g_diag_count >= SLYZ3_DIAG_MAX) return;
+    Slyz3Diag *d = &g_diags[g_diag_count++];
+    d->line = line;
+    d->col = col;
+    d->severity = severity;
+    snprintf(d->message, sizeof(d->message), "%s", message);
+}
+
+static void json_write_string(FILE *out, const char *s) {
+    fputc('"', out);
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        unsigned c = *p;
+        switch (c) {
+        case '"':  fputs("\\\"", out); break;
+        case '\\': fputs("\\\\", out); break;
+        case '\n': fputs("\\n", out); break;
+        case '\r': fputs("\\r", out); break;
+        case '\t': fputs("\\t", out); break;
+        case '\b': fputs("\\b", out); break;
+        case '\f': fputs("\\f", out); break;
+        default:
+            if (c < 0x20) fprintf(out, "\\u%04X", c);
+            else fputc((int)c, out);
+            break;
+        }
+    }
+    fputc('"', out);
+}
+
+static void diag_write_json(FILE *out) {
+    fputc('[', out);
+    for (int i = 0; i < g_diag_count; i++) {
+        const Slyz3Diag *d = &g_diags[i];
+        if (i) fputc(',', out);
+        fprintf(out, "{\"line\":%d,\"col\":%d,\"severity\":\"%s\",\"message\":",
+                d->line, d->col, d->severity ? "warning" : "error");
+        json_write_string(out, d->message);
+        fputc('}', out);
+    }
+    fputc(']', out);
+}
+
+/* 顶层声明的同步点：跳过当前残片，直到下一个顶层关键字或文件末尾。
+ * 调用者必须先 tok_next() 一次，保证即使错误发生在关键字本身也能前进。 */
+static void sync_top_level(void);
+/* 语句块的同步点：跳到本层的 ';' 或 '}'，不跨越块边界。 */
+static void sync_statement(void);
+
 static Token g_tok;
 
 static void die_at(int line, int col, const char *fmt, ...) {
     va_list ap;
-    fprintf(stderr, "%s:%d:%d: error: ", g_path, line, col);
     va_start(ap, fmt);
+    if (g_recover && g_recover_armed) {
+        char message[SLYZ3_DIAG_MSG_MAX];
+        vsnprintf(message, sizeof(message), fmt, ap);
+        va_end(ap);
+        diag_push(line, col, 0, message);
+        longjmp(g_recover_jmp, 1);
+    }
+    fprintf(stderr, "%s:%d:%d: error: ", g_path, line, col);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fprintf(stderr, "\n");
@@ -836,12 +926,25 @@ static Stmt *parse_block(void) {
         if (g_tok.kind == TK_EOF) {
             die_at(b->line, b->col, "unterminated block");
         }
+        if (g_recover) {
+            if (setjmp(g_recover_jmp) != 0) {
+                if (g_tok.kind == TK_EOF) break;
+                sync_statement();
+                if (g_tok.kind == TK_EOF || tok_is("}")) break;
+                continue;
+            }
+            g_recover_armed = 1;
+        }
         Stmt *s = parse_stmt();
         b->body = (Stmt **)realloc(b->body, sizeof(Stmt *) * (size_t)(b->count + 1));
         if (!b->body) die("out of memory");
         b->body[b->count++] = s;
     }
-    expect("}");
+    /* 这里不能再用 expect("}")：恢复模式下 EOF 会再次触发 die_at 并 longjmp
+     * 回本块的 setjmp，形成无限循环。只在确实看到 '}' 时消费它。 */
+    if (tok_is("}")) {
+        tok_next();
+    }
     return b;
 }
 
@@ -909,9 +1012,52 @@ static char *capture_raw(int *out_len, int start_line, int start_col) {
     return 0;
 }
 
+/* ---------------- 错误恢复的同步点 ---------------- */
+
+/* 顶层声明边界：遇到下一个声明关键字就把控制权还给 parse_program。 */
+static void sync_top_level(void) {
+    while (g_tok.kind != TK_EOF) {
+        if (tok_is_kw("state") || tok_is_kw("fn") || tok_is_kw("screen")
+            || tok_is_kw("style") || tok_is_kw("on")) {
+            return;
+        }
+        tok_next();
+    }
+}
+
+/* 语句边界：跳到本层的 ';'（消费掉）或本层的 '}'（不消费，留给外层块收尾）。
+ * 只按花括号深度判断，不尝试推断表达式，避免在残缺代码上越界。 */
+static void sync_statement(void) {
+    int depth = 0;
+    while (g_tok.kind != TK_EOF) {
+        if (tok_is("{")) {
+            depth++;
+        } else if (tok_is("}")) {
+            if (depth == 0) return;
+            depth--;
+        } else if (tok_is(";") && depth == 0) {
+            tok_next();
+            return;
+        }
+        tok_next();
+    }
+}
+
 static void parse_program(void) {
     for (;;) {
         if (g_tok.kind == TK_EOF) break;
+
+        if (g_recover) {
+            if (setjmp(g_recover_jmp) != 0) {
+                /* 出错处可能就停在下一个声明的关键字上，先前进一个 token，
+                 * 否则 sync_top_level 会原地返回，造成死循环。 */
+                if (g_tok.kind != TK_EOF) tok_next();
+                sync_top_level();
+                if (g_tok.kind == TK_EOF) break;
+                continue;
+            }
+            g_recover_armed = 1;
+        }
 
         if (tok_is_kw("state")) {
             int line = g_tok.line, col = g_tok.col;
@@ -1052,6 +1198,7 @@ static void parse_program(void) {
         die_at(g_tok.line, g_tok.col,
                "top-level expects state, fn, screen, style or on");
     }
+    g_recover_armed = 0;
 }
 
 /* ============================================================
@@ -1223,6 +1370,10 @@ static const CallDef g_calls[] = {
     { "time.sleep", SLE_SYS_SLEEP, 1 },
     { "time.text", SLE_SYS_TIME_TEXT, 0 },
     { "time.date", SLE_SYS_DATE_TEXT, 0 },
+    /* 网络授时：启动在后台任务里跑，脚本用 sync_poll 轮询状态。 */
+    { "time.sync_start", SLE_SYS_TIME_SYNC_START, 1 },
+    { "time.sync_poll", SLE_SYS_TIME_SYNC_POLL, 0 },
+    { "time.local", SLE_SYS_TIME_LOCAL, 0 },
 
     { "os.exec", SLE_SYS_EXEC, 1 },
     { "os.exit", SLE_SYS_EXIT, 1 },
@@ -1280,6 +1431,11 @@ static const CallDef g_calls[] = {
     { "ui.present", SLE_SYS_UI_PRESENT, 0 },
     { "ui.set", SLE_SYS_UI_SET, 2 },
     { "ui.get", SLE_SYS_UI_GET, 1 },
+    { "ui.show", SLE_SYS_UI_SHOW, 2 },
+    { "ui.value", SLE_SYS_UI_VALUE, 2 },
+    { "os.uid", SLE_SYS_UID, 0 },
+    { "ver.info", SLE_SYS_VER_INFO, 1 },
+    { "win.fixed", SLE_SYS_WIN_FIXED, 1 },
     /* 主题调色板：运行时在 gui_slyz.c / slyz3_tty.c 已实现 65 号调用，
      * 编译器内建表此前漏登记，导致使用 ui.theme() 的样例直接编译失败。 */
     { "ui.theme", SLE_SYS_THEME_GET, 1 },
@@ -1647,7 +1803,8 @@ static int gen_call(Expr *e, Expr *callee) {
             free_to(base + 1);
             if (cd->id == SLE_SYS_UI_PRESENT || cd->id == SLE_SYS_UI_MARKUP ||
                 cd->id == SLE_SYS_UI_STYLE || cd->id == SLE_SYS_UI_SET ||
-                cd->id == SLE_SYS_UI_GET) {
+                cd->id == SLE_SYS_UI_GET || cd->id == SLE_SYS_UI_SHOW ||
+                cd->id == SLE_SYS_UI_VALUE) {
                 g_cc.uses_gui = 1;
             }
             return base;
@@ -2021,6 +2178,90 @@ static void put32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFF);
 }
 
+/* ---------------- 图标载荷 ----------------
+ * --icon 指定的文件按原始字节嵌入 ICON 段，编译器只负责判定格式，
+ * 不做任何转码：SLYO 里的 SVG 必须保持原样，PNG/ICO 也不能被重新
+ * 压缩，否则"容器里存的就是设计师给的那份文件"这个承诺就没了。 */
+
+static uint8_t *g_icon_data;
+static int      g_icon_len;
+static int      g_icon_format;
+
+/* 与内核 icon.c 的 icon_detect 保持同一套判定顺序。 */
+static int icon_detect(const uint8_t *d, int n) {
+    if (n >= 48 && d[0] == 'S' && d[1] == 'L' && d[2] == 'Y' && d[3] == 'O') {
+        return SLYZ3_ICON_FMT_SLYO;
+    }
+    if (n >= 8 && d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G' &&
+        d[4] == 0x0D && d[5] == 0x0A && d[6] == 0x1A && d[7] == 0x0A) {
+        return SLYZ3_ICON_FMT_PNG;
+    }
+    if (n >= 22 && d[0] == 0 && d[1] == 0 && (d[2] == 1 || d[2] == 2) && d[3] == 0) {
+        return SLYZ3_ICON_FMT_ICO;
+    }
+    int limit = n < 1024 ? n : 1024;
+    for (int i = 0; i + 3 < limit; i++) {
+        if (d[i] == '<' && d[i + 1] == 's' && d[i + 2] == 'v' && d[i + 3] == 'g') {
+            return SLYZ3_ICON_FMT_SVG;
+        }
+    }
+    return 0;
+}
+
+static void load_icon(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) die("cannot open icon '%s'", path);
+
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        die("cannot seek icon '%s'", path);
+    }
+    long n = ftell(f);
+    if (n <= 0) {
+        fclose(f);
+        die("icon '%s' is empty", path);
+    }
+    if ((unsigned long)n > SLYZ3_ICON_MAX) {
+        fclose(f);
+        die("icon '%s' exceeds %u bytes", path, (unsigned)SLYZ3_ICON_MAX);
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        die("cannot rewind icon '%s'", path);
+    }
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)n);
+    if (!buf) {
+        fclose(f);
+        die("out of memory reading icon '%s'", path);
+    }
+    if (fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        free(buf);
+        fclose(f);
+        die("cannot read icon '%s'", path);
+    }
+    fclose(f);
+
+    int fmt = icon_detect(buf, (int)n);
+    if (fmt == 0) {
+        free(buf);
+        die("icon '%s': unrecognized format (expected SLYO, PNG, ICO or SVG)", path);
+    }
+
+    if (g_icon_data) free(g_icon_data);
+    g_icon_data = buf;
+    g_icon_len = (int)n;
+    g_icon_format = fmt;
+}
+
+static const char *icon_format_name(int fmt) {
+    if (fmt == SLYZ3_ICON_FMT_SLYO) return "SLYO";
+    if (fmt == SLYZ3_ICON_FMT_PNG) return "PNG";
+    if (fmt == SLYZ3_ICON_FMT_ICO) return "ICO";
+    if (fmt == SLYZ3_ICON_FMT_SVG) return "SVG";
+    return "?";
+}
+
 static void write_image(const char *out_path) {
     uint32_t fn = (uint32_t)g_cc.func_count;
     uint32_t *name_off = (uint32_t *)calloc(fn ? fn : 1, sizeof(uint32_t));
@@ -2030,8 +2271,16 @@ static void write_image(const char *out_path) {
         name_off[i] = const_add(g_cc.funcs[i].name, -1);
     }
 
-    uint32_t total = SLYZ3_HEADER_SIZE + fn * SLYZ3_FUNC_ENTRY +
-                     g_cc.const_len + g_cc.code_len;
+    uint32_t base_total = SLYZ3_HEADER_SIZE + fn * SLYZ3_FUNC_ENTRY +
+                          g_cc.const_len + g_cc.code_len;
+    /* ICON 段追加在 code 之后：入口校验和只覆盖 const+code，追加
+     * 在后面不会改变校验结果，旧解释器也能继续加载。 */
+    uint32_t icon_off = g_icon_data ? base_total : 0;
+    uint32_t icon_total = g_icon_data
+                              ? (uint32_t)(SLYZ3_ICON_HEADER + g_icon_len)
+                              : 0u;
+    uint32_t total = base_total + icon_total;
+
     if (g_cc.const_len > SLYZ3_MAX_CONST) die("constant pool exceeds %d bytes", SLYZ3_MAX_CONST);
     if (g_cc.code_len > SLYZ3_MAX_CODE) die("code exceeds %d bytes", SLYZ3_MAX_CODE);
 
@@ -2048,7 +2297,7 @@ static void write_image(const char *out_path) {
     put32(img + SLYZ3_HDR_FUNCS, fn);
     put32(img + SLYZ3_HDR_REGS, SLYZ3_REGS_PER_FRAME);
     put32(img + SLYZ3_HDR_SRCSIZE, (uint32_t)g_cc.src_len);
-    put32(img + SLYZ3_HDR_RESERVED, 0);
+    put32(img + SLYZ3_HDR_RESERVED, icon_off);
 
     uint8_t *fp = img + SLYZ3_HEADER_SIZE;
     for (uint32_t i = 0; i < fn; i++) {
@@ -2067,6 +2316,18 @@ static void write_image(const char *out_path) {
                          g_cc.const_len + g_cc.code_len);
     put32(img + SLYZ3_HDR_CHECKSUM, sum);
 
+    if (g_icon_data) {
+        uint8_t *p = img + icon_off;
+        p[0] = SLYZ3_ICON_MAGIC0;
+        p[1] = SLYZ3_ICON_MAGIC1;
+        p[2] = SLYZ3_ICON_MAGIC2;
+        p[3] = SLYZ3_ICON_MAGIC3;
+        put16(p + 4, SLYZ3_ICON_VERSION);
+        put16(p + 6, (uint16_t)g_icon_format);
+        put32(p + 8, (uint32_t)g_icon_len);
+        memcpy(p + SLYZ3_ICON_HEADER, g_icon_data, (size_t)g_icon_len);
+    }
+
     FILE *f = fopen(out_path, "wb");
     if (!f) die("cannot open output '%s'", out_path);
     if (fwrite(img, 1, total, f) != total) {
@@ -2080,6 +2341,10 @@ static void write_image(const char *out_path) {
     printf("slyz3c: wrote %s (%u bytes, code %u, const %u, globals %d, functions %u)\n",
            out_path, total, g_cc.code_len, g_cc.const_len,
            g_cc.global_count, fn);
+    if (g_icon_data) {
+        printf("slyz3c: icon embedded (%s, %d bytes) at offset %u\n",
+               icon_format_name(g_icon_format), g_icon_len, icon_off);
+    }
 }
 
 /* ============================================================
@@ -2969,7 +3234,9 @@ int main(int argc, char **argv) {
             "  --baremetal        emit NASM x86-64 assembly instead of SLYZ3BIN\n"
             "  --org <addr>       load address for baremetal output (default 0x03000000)\n"
             "  --entry <name>     export <name> as the module entry (returns its address)\n"
-            "  --heap <bytes>     baremetal heap size (default 2 MiB)\n");
+            "  --heap <bytes>     baremetal heap size (default 2 MiB)\n"
+            "  --icon <file>      embed an icon (SLYO/PNG/ICO/SVG) into the .slyz ICON section\n"
+            "  --json             (check) emit diagnostics as one JSON array instead of text\n");
         return 2;
     }
 
@@ -2980,9 +3247,12 @@ int main(int argc, char **argv) {
     }
 
     const char *out_path = 0;
+    int json_out = 0;
     for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             out_path = argv[++i];
+        } else if (strcmp(argv[i], "--json") == 0) {
+            json_out = 1;
         } else if (strcmp(argv[i], "--baremetal") == 0) {
             g_bm = 1;
         } else if (strcmp(argv[i], "--org") == 0 && i + 1 < argc) {
@@ -2991,6 +3261,8 @@ int main(int argc, char **argv) {
             snprintf(g_bm_entry, sizeof(g_bm_entry), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--heap") == 0 && i + 1 < argc) {
             g_bm_heap = (uint32_t)strtoul(argv[++i], 0, 0);
+        } else if (strcmp(argv[i], "--icon") == 0 && i + 1 < argc) {
+            load_icon(argv[++i]);
         } else {
             fprintf(stderr, "slyz3c: unknown option '%s'\n", argv[i]);
             return 2;
@@ -3002,6 +3274,10 @@ int main(int argc, char **argv) {
     }
     if (g_bm && g_bm_heap < 4096u) {
         fprintf(stderr, "slyz3c: --heap must be at least 4096 bytes\n");
+        return 2;
+    }
+    if (g_bm && g_icon_data) {
+        fprintf(stderr, "slyz3c: --icon is not supported with --baremetal\n");
         return 2;
     }
 
@@ -3021,7 +3297,25 @@ int main(int argc, char **argv) {
     g_col = 1;
     lex_next();
 
+    if (check_only && json_out) {
+        g_recover = 1;
+        diag_reset();
+    }
+
     parse_program();
+
+    /* 语义阶段单独设一个恢复点：此时的 parse_program 栈帧已经返回，
+     * 继续复用它的 setjmp 会 longjmp 到失效栈帧（未定义行为）。
+     * 语义错误只报第一条就停止后续生成，避免连锁误报。 */
+    if (g_recover) {
+        if (setjmp(g_recover_jmp) != 0) {
+            g_recover_armed = 0;
+            diag_write_json(stdout);
+            fputc('\n', stdout);
+            return 1;
+        }
+        g_recover_armed = 1;
+    }
 
     if (g_bm) {
         /* 裸机模块没有 GUI 运行时：screen/style/click/tick/key 全部拒绝，
@@ -3042,6 +3336,11 @@ int main(int argc, char **argv) {
         build_functions();
 
         if (check_only) {
+            if (json_out) {
+                diag_write_json(stdout);
+                fputc('\n', stdout);
+                return g_diag_count ? 1 : 0;
+            }
             printf("slyz3c: %s OK (baremetal, %d globals, %d functions)\n",
                    argv[2], g_cc.global_count, g_cc.func_count);
             return 0;
@@ -3061,6 +3360,11 @@ int main(int argc, char **argv) {
     compile_main();
 
     if (check_only) {
+        if (json_out) {
+            diag_write_json(stdout);
+            fputc('\n', stdout);
+            return g_diag_count ? 1 : 0;
+        }
         printf("slyz3c: %s OK (%u bytes code, %u bytes const, %d globals, %d functions)\n",
                argv[2], g_cc.code_len, g_cc.const_len,
                g_cc.global_count, g_cc.func_count);
