@@ -999,6 +999,74 @@ if (Need-BuildFile "$bld\slyz3c.exe" @('tools\slyz3c\slyz3c.c', 'tools\slyz3c\sl
     Write-Host ("  OK slyz3c.exe ({0} bytes)" -f (Get-Item "$bld\slyz3c.exe").Length) -ForegroundColor Green
 }
 
+# ---------- 宿主工具 slyzhost.exe（VS Code 扩展 SlyzCormin 的后端） ----------
+# 这个程序只做两件事：
+#   1. fs  子命令：把 slyzfs2.slys 加载进自己的地址空间，用 SlysFsApi 驱动它
+#      读写 SlyzFS v2 卷。文件系统逻辑一行都不在这里，模块与裸机内核同源。
+#   2. run 子命令：用 src/kernel/slyzvm3.c 解释执行 .slyz 镜像，输出走终端。
+#
+# 之所以分 C / C++ 两趟编译：slyzvm3.c、slyzvm.c 与 run_cmd.c 是 C，
+# 宿主外壳是 C++。g++ 会把 .c 当 C++ 处理，所以 C 侧必须先单独编成 .o 再链接。
+$hostSources = @(
+    'tools\slyzhost\slyzhost.h',
+    'tools\slyzhost\slys_module.h',
+    'tools\slyzhost\main.cpp',
+    'tools\slyzhost\json_util.cpp',
+    'tools\slyzhost\disk_backend.cpp',
+    'tools\slyzhost\file_util.cpp',
+    'tools\slyzhost\fs_cmd.cpp',
+    'tools\slyzhost\slys_module.cpp',
+    'tools\slyzhost\run_cmd.c',
+    'src\kernel\slyzvm3.c',
+    'src\kernel\slyzvm.c',
+    'src\kernel\slyzvm.h',
+    'src\include\slyz3.h',
+    'src\include\slyz.h',
+    'src\include\slysfs.h',
+    'src\include\saylter_version.h'
+)
+if (Need-BuildFile "$bld\slyzhost.exe" $hostSources) {
+    $hostObjDir = "$bld\hostobj"
+    New-Item -ItemType Directory -Force -Path $hostObjDir | Out-Null
+    $hostInc = @('-Isrc\include', '-Isrc\kernel', '-Isrc\fs')
+
+    $hostCUnits = @(
+        @{ Out = 'slyzvm3.o'; Src = 'src\kernel\slyzvm3.c' },
+        @{ Out = 'slyzvm.o';  Src = 'src\kernel\slyzvm.c' },
+        @{ Out = 'run_cmd.o'; Src = 'tools\slyzhost\run_cmd.c' }
+    )
+    foreach ($unit in $hostCUnits) {
+        $carry = @('-std=c11', '-O2', '-Wall', '-Wextra', '-DSLYZ_HOST')
+        $carry += $hostInc
+        & $gcc @carry -c -o "$hostObjDir\$($unit.Out)" $unit.Src
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host ("  SLYZHOST C BUILD FAILED: {0}" -f $unit.Src) -ForegroundColor Red
+            exit 1
+        }
+    }
+
+    $hostCppUnits = @('main', 'json_util', 'disk_backend', 'file_util', 'fs_cmd', 'slys_module')
+    foreach ($unit in $hostCppUnits) {
+        $carry = @('-std=c++17', '-O2', '-Wall', '-Wextra')
+        $carry += $hostInc
+        & $gpp @carry -c -o "$hostObjDir\$unit.o" "tools\slyzhost\$unit.cpp"
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host ("  SLYZHOST C++ BUILD FAILED: {0}.cpp" -f $unit) -ForegroundColor Red
+            exit 1
+        }
+    }
+
+    & $gpp -O2 -o "$bld\slyzhost.exe" `
+        "$hostObjDir\main.o" "$hostObjDir\json_util.o" "$hostObjDir\disk_backend.o" `
+        "$hostObjDir\file_util.o" "$hostObjDir\fs_cmd.o" "$hostObjDir\slys_module.o" `
+        "$hostObjDir\slyzvm3.o" "$hostObjDir\slyzvm.o" "$hostObjDir\run_cmd.o"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host '  SLYZHOST LINK FAILED' -ForegroundColor Red
+        exit 1
+    }
+    Write-Host ("  OK slyzhost.exe ({0} bytes)" -f (Get-Item "$bld\slyzhost.exe").Length) -ForegroundColor Green
+}
+
 # ---------- 应用图标（SLYO 容器） ----------
 # 内置应用的图标不再由 GUI 代码临时画：源是 assets\icons\*.svg，构建期
 # 打包成 .slyo 并写进系统盘 system\icons。GUI 侧查找顺序是
