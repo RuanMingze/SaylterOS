@@ -1093,6 +1093,177 @@ static void handle_definition(Jv *id, Jv *params) {
     buf_free(&b);
 }
 
+/* 字节偏移 -> LSP (0-based 行, UTF-16 列) */
+static void lsp_position_from_offset(const char *text, int len, int offset,
+                                     int *out_line, int *out_char) {
+    if (offset > len) offset = len;
+    int line = 0;
+    int line_start = 0;
+    for (int i = 0; i < offset; i++) {
+        if (text[i] == '\n') {
+            line++;
+            line_start = i + 1;
+        }
+    }
+    int units = 0;
+    int p = line_start;
+    while (p < offset) {
+        int step = utf8_seq_len((unsigned char)text[p]);
+        if (p + step > offset) break;
+        units += (step == 4) ? 2 : 1;
+        p += step;
+    }
+    *out_line = line;
+    *out_char = units;
+}
+
+static void write_offset_range(Buf *b, const char *text, int len, int start, int end) {
+    int sl = 0, sc = 0, el = 0, ec = 0;
+    lsp_position_from_offset(text, len, start, &sl, &sc);
+    lsp_position_from_offset(text, len, end, &el, &ec);
+    buf_printf(b, "{\"start\":{\"line\":%d,\"character\":%d},"
+                  "\"end\":{\"line\":%d,\"character\":%d}}", sl, sc, el, ec);
+}
+
+/* ============================================================
+ * 第二批：折叠、文档内高亮、选择范围
+ * ============================================================ */
+
+static void handle_folding_range(Jv *id, Jv *params) {
+    LspDoc *d = doc_from_params(params);
+    if (!d || !d->text) {
+        send_response_ok(id);
+        return;
+    }
+
+    Buf b;
+    buf_init(&b);
+    write_id(&b, id);
+    buf_putc(&b, '[');
+
+    int stack[512];
+    int sp = 0;
+    int line = 0;
+    int first = 1;
+    for (int i = 0; i < d->len; i++) {
+        char c = d->text[i];
+        if (c == '\n') {
+            line++;
+        } else if (c == '{') {
+            if (sp < (int)(sizeof(stack) / sizeof(stack[0]))) stack[sp++] = line;
+        } else if (c == '}') {
+            if (sp > 0) {
+                int start = stack[--sp];
+                if (line > start) {
+                    if (!first) buf_putc(&b, ',');
+                    first = 0;
+                    buf_printf(&b, "{\"startLine\":%d,\"endLine\":%d}", start, line);
+                }
+            }
+        }
+    }
+
+    buf_putc(&b, ']');
+    buf_putc(&b, '}');
+    write_frame(b.data, b.len);
+    buf_free(&b);
+}
+
+static void handle_document_highlight(Jv *id, Jv *params) {
+    LspDoc *d = doc_from_params(params);
+    if (!d || !d->text) {
+        send_response_ok(id);
+        return;
+    }
+    int line0 = 0, char0 = 0;
+    cursor_position(params, &line0, &char0);
+    int s = 0, e = 0;
+    if (!ident_span(d->text, d->len, line0, char0, &s, &e)) {
+        send_response_ok(id);
+        return;
+    }
+
+    char name[SLYZ3_SYM_NAME_MAX];
+    int name_len = e - s;
+    if (name_len >= (int)sizeof(name)) name_len = (int)sizeof(name) - 1;
+    memcpy(name, d->text + s, (size_t)name_len);
+    name[name_len] = '\0';
+
+    Buf b;
+    buf_init(&b);
+    write_id(&b, id);
+    buf_putc(&b, '[');
+    int first = 1;
+    for (int i = 0; i + name_len <= d->len; i++) {
+        if (memcmp(d->text + i, name, (size_t)name_len) != 0) continue;
+        if (i > 0 && is_ident_char((unsigned char)d->text[i - 1])) continue;
+        int end = i + name_len;
+        if (end < d->len && is_ident_char((unsigned char)d->text[end])) continue;
+        if (!first) buf_putc(&b, ',');
+        first = 0;
+        buf_puts(&b, "{\"range\":");
+        write_offset_range(&b, d->text, d->len, i, end);
+        buf_puts(&b, ",\"kind\":1}");
+        i = end - 1;
+    }
+    buf_putc(&b, ']');
+    buf_putc(&b, '}');
+    write_frame(b.data, b.len);
+    buf_free(&b);
+}
+
+static void handle_selection_range(Jv *id, Jv *params) {
+    LspDoc *d = doc_from_params(params);
+    if (!d || !d->text) {
+        send_response_ok(id);
+        return;
+    }
+    Jv *positions = jv_get(params, "positions");
+    if (!positions || positions->kind != JV_ARR) {
+        send_response_ok(id);
+        return;
+    }
+
+    Buf b;
+    buf_init(&b);
+    write_id(&b, id);
+    buf_putc(&b, '[');
+
+    for (int k = 0; k < positions->nitems; k++) {
+        int line0 = jv_get_int(positions->items[k], "line", 0);
+        int char0 = jv_get_int(positions->items[k], "character", 0);
+        int pos = offset_at(d->text, d->len, line0, char0);
+
+        int ls = 0, cs = 0, le = 0, ce = 0;
+        lsp_position_from_offset(d->text, d->len, pos, &ls, &cs);
+        (void)cs;
+
+        /* 第一层：整行 */
+        int line_start = pos;
+        while (line_start > 0 && d->text[line_start - 1] != '\n') line_start--;
+        int line_end = pos;
+        while (line_end < d->len && d->text[line_end] != '\n') line_end++;
+
+        int sl = 0, sc = 0, el = 0, ec = 0;
+        lsp_position_from_offset(d->text, d->len, line_start, &sl, &sc);
+        lsp_position_from_offset(d->text, d->len, line_end, &el, &ec);
+        (void)le;
+        (void)ce;
+
+        if (k) buf_putc(&b, ',');
+        buf_printf(&b, "{\"range\":{\"start\":{\"line\":%d,\"character\":%d},"
+                       "\"end\":{\"line\":%d,\"character\":%d}},"
+                       "\"parent\":{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+                       "\"end\":{\"line\":%d,\"character\":0}}}}",
+                   sl, sc, el, ec, ls);
+    }
+
+    buf_putc(&b, ']');
+    buf_putc(&b, '}');
+    write_frame(b.data, b.len);
+    buf_free(&b);
+}
+
 static void handle_initialize(Jv *id) {
     Buf b;
     buf_init(&b);
@@ -1111,6 +1282,9 @@ static void handle_initialize(Jv *id) {
     buf_puts(&b, ",\"hoverProvider\":true");
     buf_puts(&b, ",\"definitionProvider\":true");
     buf_puts(&b, ",\"documentSymbolProvider\":true");
+    buf_puts(&b, ",\"foldingRangeProvider\":true");
+    buf_puts(&b, ",\"documentHighlightProvider\":true");
+    buf_puts(&b, ",\"selectionRangeProvider\":true");
     buf_puts(&b, "},\"serverInfo\":{\"name\":\"slyz3c\",\"version\":\"3.0\"}}}");
     write_frame(b.data, b.len);
     buf_free(&b);
@@ -1238,6 +1412,12 @@ int slyz3_lsp_run(void) {
             if (is_request) handle_hover(id, params);
         } else if (strcmp(method, "textDocument/definition") == 0) {
             if (is_request) handle_definition(id, params);
+        } else if (strcmp(method, "textDocument/foldingRange") == 0) {
+            if (is_request) handle_folding_range(id, params);
+        } else if (strcmp(method, "textDocument/documentHighlight") == 0) {
+            if (is_request) handle_document_highlight(id, params);
+        } else if (strcmp(method, "textDocument/selectionRange") == 0) {
+            if (is_request) handle_selection_range(id, params);
         } else if (strcmp(method, "$/cancelRequest") == 0) {
             /* 通知，无响应；分析是同步的，没有可取消的任务。 */
         } else {
