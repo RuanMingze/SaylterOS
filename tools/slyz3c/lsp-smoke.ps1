@@ -118,7 +118,7 @@ fn bump(step) {
     if (-not $caps.completionProvider) { throw 'initialize 未声明 completionProvider' }
     if (-not $caps.hoverProvider) { throw 'initialize 未声明 hoverProvider' }
     if (-not $caps.definitionProvider) { throw 'initialize 未声明 definitionProvider' }
-    Write-Host '[1/12] initialize 通过（sync + 4 项特性已声明）' -ForegroundColor Green
+    Write-Host '[1/16] initialize 通过（sync + 4 项特性已声明）' -ForegroundColor Green
 
     # 2) didOpen -> publishDiagnostics
     Send-Lsp @{
@@ -143,7 +143,7 @@ fn bump(step) {
     if ($first.range.start.line -ne 3) {
         throw "诊断行号不对：期望 0-based 第 3 行（源码第 4 行 let next = ;），实际 $($first.range.start.line)"
     }
-    Write-Host ("[2/12] publishDiagnostics 通过，共 {0} 条，首条：{1}:{2} {3}" -f `
+    Write-Host ("[2/16] publishDiagnostics 通过，共 {0} 条，首条：{1}:{2} {3}" -f `
         $items.Count, ($first.range.start.line + 1), ($first.range.start.character + 1), $first.message) `
         -ForegroundColor Green
 
@@ -159,7 +159,7 @@ fn bump(step) {
     if ($names -contains '__main') {
         throw 'documentSymbol 不应包含编译器合成的 __main'
     }
-    Write-Host ("[3/12] documentSymbol 通过，符号：{0}" -f ($names -join ', ')) -ForegroundColor Green
+    Write-Host ("[3/16] documentSymbol 通过，符号：{0}" -f ($names -join ', ')) -ForegroundColor Green
 
     # 4) completion
     $completion = Request-Lsp 3 'textDocument/completion' @{
@@ -173,7 +173,7 @@ fn bump(step) {
             throw "completion 缺少候选 $expected"
         }
     }
-    Write-Host ("[4/12] completion 通过，共 {0} 项（含关键字/符号/内建）" -f $labels.Count) -ForegroundColor Green
+    Write-Host ("[4/16] completion 通过，共 {0} 项（含关键字/符号/内建）" -f $labels.Count) -ForegroundColor Green
 
     # 5) hover：光标放在第 5 行第 5 列的 counter 上
     $hover = Request-Lsp 4 'textDocument/hover' @{
@@ -185,7 +185,7 @@ fn bump(step) {
     if ($hoverText -notlike '*state counter*') {
         throw "hover 内容不对：$hoverText"
     }
-    Write-Host ("[5/12] hover 通过：{0}" -f ($hoverText -replace "`n", ' ')) -ForegroundColor Green
+    Write-Host ("[5/16] hover 通过：{0}" -f ($hoverText -replace "`n", ' ')) -ForegroundColor Green
 
     # 6) definition
     $def = Request-Lsp 5 'textDocument/definition' @{
@@ -197,7 +197,7 @@ fn bump(step) {
     if ($null -eq $loc -or $loc.range.start.line -ne 0) {
         throw "definition 位置不对：期望第 1 行（0-based 0），实际 $($loc.range.start.line)"
     }
-    Write-Host '[6/12] definition 通过：跳回 state counter 声明处' -ForegroundColor Green
+    Write-Host '[6/16] definition 通过：跳回 state counter 声明处' -ForegroundColor Green
 
     # 7) foldingRange：函数体应折叠成 2..6
     $folds = Request-Lsp 6 'textDocument/foldingRange' @{ textDocument = @{ uri = $uri } }
@@ -205,7 +205,7 @@ fn bump(step) {
     if ($null -eq $fold -or $fold.startLine -ne 2 -or $fold.endLine -ne 6) {
         throw "foldingRange 不对：期望 2..6，实际 $($fold.startLine)..$($fold.endLine)"
     }
-    Write-Host ("[7/12] foldingRange 通过：{0}..{1}" -f $fold.startLine, $fold.endLine) -ForegroundColor Green
+    Write-Host ("[7/16] foldingRange 通过：{0}..{1}" -f $fold.startLine, $fold.endLine) -ForegroundColor Green
 
     # 8) documentHighlight：counter 在文档里出现 3 次
     $hl = Request-Lsp 7 'textDocument/documentHighlight' @{
@@ -214,7 +214,7 @@ fn bump(step) {
     }
     $hlCount = @($hl.result).Count
     if ($hlCount -lt 3) { throw "documentHighlight 期望至少 3 处 counter，实际 $hlCount" }
-    Write-Host ("[8/12] documentHighlight 通过：{0} 处" -f $hlCount) -ForegroundColor Green
+    Write-Host ("[8/16] documentHighlight 通过：{0} 处" -f $hlCount) -ForegroundColor Green
 
     # 9) selectionRange
     $sel = Request-Lsp 8 'textDocument/selectionRange' @{
@@ -225,7 +225,7 @@ fn bump(step) {
     if ($null -eq $firstSel -or $null -eq $firstSel.parent) {
         throw 'selectionRange 没有返回嵌套范围'
     }
-    Write-Host '[9/12] selectionRange 通过' -ForegroundColor Green
+    Write-Host '[9/16] selectionRange 通过' -ForegroundColor Green
 
     # 10) semanticTokens/full
     $st = Request-Lsp 9 'textDocument/semanticTokens/full' @{ textDocument = @{ uri = $uri } }
@@ -233,7 +233,44 @@ fn bump(step) {
     if ($data.Count -lt 5 -or ($data.Count % 5) -ne 0) {
         throw "semanticTokens data 长度异常：$($data.Count)，应为 5 的倍数"
     }
-    Write-Host ("[10/12] semanticTokens 通过：{0} 个 token" -f ($data.Count / 5)) -ForegroundColor Green
+    Write-Host ("[10/16] semanticTokens 通过：{0} 个 token" -f ($data.Count / 5)) -ForegroundColor Green
+
+    # 11) references
+    $refs = Request-Lsp 10 'textDocument/references' @{
+        textDocument = @{ uri = $uri }
+        position     = @{ line = 4; character = 5 }
+        context      = @{ includeDeclaration = $true }
+    }
+    $refCount = @($refs.result).Count
+    if ($refCount -lt 3) { throw "references 期望至少 3 处，实际 $refCount" }
+    Write-Host ("[11/16] references 通过：{0} 处" -f $refCount) -ForegroundColor Green
+
+    # 12) prepareRename
+    $prep = Request-Lsp 11 'textDocument/prepareRename' @{
+        textDocument = @{ uri = $uri }
+        position     = @{ line = 4; character = 5 }
+    }
+    if ($null -eq $prep -or $prep.result.placeholder -ne 'counter') {
+        throw "prepareRename 返回不对：$($prep.result.placeholder)"
+    }
+    Write-Host '[12/16] prepareRename 通过' -ForegroundColor Green
+
+    # 13) rename
+    $ren = Request-Lsp 12 'textDocument/rename' @{
+        textDocument = @{ uri = $uri }
+        position     = @{ line = 4; character = 5 }
+        newName      = 'total'
+    }
+    $changes = $ren.result.changes
+    $edits = @($changes.PSObject.Properties[$uri].Value).Count
+    if ($edits -lt 3) { throw "rename 编辑数不足：$edits" }
+    Write-Host ("[13/16] rename 通过：{0} 处替换" -f $edits) -ForegroundColor Green
+
+    # 14) workspace/symbol
+    $ws = Request-Lsp 13 'workspace/symbol' @{ query = 'bump' }
+    $wsNames = @($ws.result | ForEach-Object { $_.name })
+    if ($wsNames -notcontains 'bump') { throw 'workspace/symbol 没找到 bump' }
+    Write-Host ("[14/16] workspace/symbol 通过：{0}" -f ($wsNames -join ', ')) -ForegroundColor Green
 
     # 7) didChange 修复后诊断清空
     Send-Lsp @{
@@ -247,7 +284,7 @@ fn bump(step) {
     $after = Read-Lsp
     if ($null -eq $after) { throw 'didChange 之后没有收到 publishDiagnostics' }
     if (@($after.params.diagnostics).Count -ne 0) { throw '修好之后诊断没有清空' }
-    Write-Host '[11/12] didChange 后诊断已清空' -ForegroundColor Green
+    Write-Host '[15/16] didChange 后诊断已清空' -ForegroundColor Green
 
     # 8) shutdown / exit
     $shutdown = Request-Lsp 9 'shutdown' @{}
@@ -256,7 +293,7 @@ fn bump(step) {
     if (-not $proc.WaitForExit(5000)) {
         throw 'exit 之后进程没有在 5 秒内退出'
     }
-    Write-Host "[12/12] shutdown/exit 通过（exit code $($proc.ExitCode)）" -ForegroundColor Green
+    Write-Host "[16/16] shutdown/exit 通过（exit code $($proc.ExitCode)）" -ForegroundColor Green
 
     Write-Host 'LSP 冒烟测试全部通过' -ForegroundColor Green
 } finally {

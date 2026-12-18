@@ -727,11 +727,30 @@ static int lsp_line_end_char(const char *text, int len, int line0) {
 
 #define LSP_DIAG_MAX 256
 
+/* 编译器只有一份全局 AST，所有符号查询都读它。workspace/symbol 会遍历
+ * 多个文档，若不记录"当前分析的是谁"，后续 documentSymbol 就会拿到
+ * 别的文件的符号。这里用 (文档指针, 版本号) 做一次简单缓存。 */
+static LspDoc *g_analyzed_doc = 0;
+static int g_analyzed_version = -1;
+
+static int analyze_doc(LspDoc *d, Slyz3LspDiag *diags, int max) {
+    int n = slyz3_analyze_source(d->path, d->text, d->len, diags, max);
+    g_analyzed_doc = d;
+    g_analyzed_version = d->version;
+    return n;
+}
+
+static void ensure_analyzed(LspDoc *d) {
+    if (g_analyzed_doc == d && g_analyzed_version == d->version) return;
+    static Slyz3LspDiag diags[LSP_DIAG_MAX];
+    analyze_doc(d, diags, LSP_DIAG_MAX);
+}
+
 static void publish_diagnostics(LspDoc *d) {
     if (!d || !d->text) return;
 
     static Slyz3LspDiag diags[LSP_DIAG_MAX];
-    int count = slyz3_analyze_source(d->path, d->text, d->len, diags, LSP_DIAG_MAX);
+    int count = analyze_doc(d, diags, LSP_DIAG_MAX);
 
     Buf b;
     buf_init(&b);
@@ -914,6 +933,7 @@ static void handle_document_symbol(Jv *id, Jv *params) {
         return;
     }
 
+    ensure_analyzed(d);
     static Slyz3Symbol syms[LSP_SYM_MAX];
     int n = slyz3_collect_symbols(syms, LSP_SYM_MAX);
 
@@ -946,6 +966,7 @@ static void handle_completion(Jv *id, Jv *params) {
         return;
     }
 
+    ensure_analyzed(d);
     static Slyz3Symbol syms[LSP_SYM_MAX];
     int n = slyz3_collect_symbols(syms, LSP_SYM_MAX);
 
@@ -1018,6 +1039,7 @@ static void handle_hover(Jv *id, Jv *params) {
     memcpy(name, d->text + s, (size_t)name_len);
     name[name_len] = '\0';
 
+    ensure_analyzed(d);
     static Slyz3Symbol syms[LSP_SYM_MAX];
     int n = slyz3_collect_symbols(syms, LSP_SYM_MAX);
 
@@ -1071,6 +1093,7 @@ static void handle_definition(Jv *id, Jv *params) {
     memcpy(name, d->text + s, (size_t)name_len);
     name[name_len] = '\0';
 
+    ensure_analyzed(d);
     static Slyz3Symbol syms[LSP_SYM_MAX];
     int n = slyz3_collect_symbols(syms, LSP_SYM_MAX);
     Slyz3Symbol found;
@@ -1277,6 +1300,7 @@ static void handle_semantic_tokens(Jv *id, Jv *params) {
         return;
     }
 
+    ensure_analyzed(d);
     static Slyz3Symbol syms[LSP_SYM_MAX];
     int nsym = slyz3_collect_symbols(syms, LSP_SYM_MAX);
 
@@ -1341,6 +1365,185 @@ static void handle_semantic_tokens(Jv *id, Jv *params) {
     buf_free(&b);
 }
 
+/* ============================================================
+ * 导航与重构：引用、重命名、工作区符号
+ * ============================================================ */
+
+/* 扫描一个文档里所有同名标识符，写入 Location 数组（不含开头 '[' 与结尾 ']'）。 */
+static int write_occurrences(Buf *b, LspDoc *d, const char *name, int first) {
+    int name_len = (int)strlen(name);
+    if (name_len <= 0) return first;
+    for (int i = 0; i + name_len <= d->len; i++) {
+        if (memcmp(d->text + i, name, (size_t)name_len) != 0) continue;
+        if (i > 0 && is_ident_char((unsigned char)d->text[i - 1])) continue;
+        int end = i + name_len;
+        if (end < d->len && is_ident_char((unsigned char)d->text[end])) continue;
+
+        if (!first) buf_putc(b, ',');
+        first = 0;
+        buf_puts(b, "{\"uri\":");
+        buf_json_string(b, d->uri);
+        buf_puts(b, ",\"range\":");
+        write_offset_range(b, d->text, d->len, i, end);
+        buf_putc(b, '}');
+        i = end - 1;
+    }
+    return first;
+}
+
+/* 把光标处的标识符取出来，失败返回 0。 */
+static int ident_at_cursor(LspDoc *d, Jv *params, char *name, int name_size,
+                           int *out_start, int *out_end) {
+    int line0 = 0, char0 = 0;
+    cursor_position(params, &line0, &char0);
+    int s = 0, e = 0;
+    if (!ident_span(d->text, d->len, line0, char0, &s, &e)) return 0;
+    int n = e - s;
+    if (n <= 0 || n >= name_size) return 0;
+    memcpy(name, d->text + s, (size_t)n);
+    name[n] = '\0';
+    if (out_start) *out_start = s;
+    if (out_end) *out_end = e;
+    return 1;
+}
+
+static void handle_references(Jv *id, Jv *params) {
+    LspDoc *d = doc_from_params(params);
+    if (!d || !d->text) {
+        send_response_ok(id);
+        return;
+    }
+    char name[SLYZ3_SYM_NAME_MAX];
+    if (!ident_at_cursor(d, params, name, (int)sizeof(name), 0, 0)) {
+        send_response_ok(id);
+        return;
+    }
+
+    Buf b;
+    buf_init(&b);
+    write_id(&b, id);
+    buf_putc(&b, '[');
+    write_occurrences(&b, d, name, 1);
+    buf_putc(&b, ']');
+    buf_putc(&b, '}');
+    write_frame(b.data, b.len);
+    buf_free(&b);
+}
+
+static void handle_prepare_rename(Jv *id, Jv *params) {
+    LspDoc *d = doc_from_params(params);
+    if (!d || !d->text) {
+        send_response_ok(id);
+        return;
+    }
+    char name[SLYZ3_SYM_NAME_MAX];
+    int s = 0, e = 0;
+    if (!ident_at_cursor(d, params, name, (int)sizeof(name), &s, &e)) {
+        send_response_ok(id);
+        return;
+    }
+
+    Buf b;
+    buf_init(&b);
+    write_id(&b, id);
+    buf_puts(&b, "{\"range\":");
+    write_offset_range(&b, d->text, d->len, s, e);
+    buf_puts(&b, ",\"placeholder\":");
+    buf_json_string(&b, name);
+    buf_putc(&b, '}');
+    buf_putc(&b, '}');
+    write_frame(b.data, b.len);
+    buf_free(&b);
+}
+
+static void handle_rename(Jv *id, Jv *params) {
+    LspDoc *d = doc_from_params(params);
+    if (!d || !d->text) {
+        send_response_ok(id);
+        return;
+    }
+    const char *new_name = jv_get_string(params, "newName");
+    char old_name[SLYZ3_SYM_NAME_MAX];
+    if (!new_name || !new_name[0] ||
+        !ident_at_cursor(d, params, old_name, (int)sizeof(old_name), 0, 0)) {
+        send_response_ok(id);
+        return;
+    }
+
+    /* 新名字必须是合法标识符，否则拒绝整个重命名。 */
+    for (const char *p = new_name; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '_';
+        if (!ok) {
+            send_error(id, -32602, "newName is not a valid identifier");
+            return;
+        }
+    }
+
+    int name_len = (int)strlen(old_name);
+    Buf b;
+    buf_init(&b);
+    write_id(&b, id);
+    buf_puts(&b, "{\"changes\":{");
+    buf_json_string(&b, d->uri);
+    buf_puts(&b, ":[");
+    int first = 1;
+    for (int i = 0; i + name_len <= d->len; i++) {
+        if (memcmp(d->text + i, old_name, (size_t)name_len) != 0) continue;
+        if (i > 0 && is_ident_char((unsigned char)d->text[i - 1])) continue;
+        int end = i + name_len;
+        if (end < d->len && is_ident_char((unsigned char)d->text[end])) continue;
+        if (!first) buf_putc(&b, ',');
+        first = 0;
+        buf_puts(&b, "{\"range\":");
+        write_offset_range(&b, d->text, d->len, i, end);
+        buf_puts(&b, ",\"newText\":");
+        buf_json_string(&b, new_name);
+        buf_putc(&b, '}');
+        i = end - 1;
+    }
+    buf_puts(&b, "]}}");
+    buf_putc(&b, '}');
+    write_frame(b.data, b.len);
+    buf_free(&b);
+}
+
+static void handle_workspace_symbol(Jv *id, Jv *params) {
+    const char *query = jv_get_string(params, "query");
+
+    Buf b;
+    buf_init(&b);
+    write_id(&b, id);
+    buf_putc(&b, '[');
+    int first = 1;
+
+    for (int i = 0; i < g_ndocs; i++) {
+        LspDoc *d = &g_docs[i];
+        if (!d->text || !d->uri) continue;
+        ensure_analyzed(d);
+        static Slyz3Symbol syms[LSP_SYM_MAX];
+        int n = slyz3_collect_symbols(syms, LSP_SYM_MAX);
+        for (int k = 0; k < n; k++) {
+            if (query && query[0] && !strstr(syms[k].name, query)) continue;
+            if (!first) buf_putc(&b, ',');
+            first = 0;
+            buf_puts(&b, "{\"name\":");
+            buf_json_string(&b, syms[k].name);
+            buf_printf(&b, ",\"kind\":%d,\"location\":{\"uri\":", symbol_kind_lsp(syms[k].kind));
+            buf_json_string(&b, d->uri);
+            buf_puts(&b, ",\"range\":");
+            write_symbol_range(&b, d->text, d->len, syms[k].line, syms[k].col);
+            buf_puts(&b, "}}");
+        }
+    }
+
+    buf_putc(&b, ']');
+    buf_putc(&b, '}');
+    write_frame(b.data, b.len);
+    buf_free(&b);
+}
+
 static void handle_initialize(Jv *id) {
     Buf b;
     buf_init(&b);
@@ -1365,6 +1568,9 @@ static void handle_initialize(Jv *id) {
     buf_puts(&b, ",\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":"
                  "[\"keyword\",\"function\",\"variable\",\"number\",\"string\",\"operator\"],"
                  "\"tokenModifiers\":[]},\"full\":true}");
+    buf_puts(&b, ",\"referencesProvider\":true");
+    buf_puts(&b, ",\"renameProvider\":{\"prepareProvider\":true}");
+    buf_puts(&b, ",\"workspaceSymbolProvider\":true");
     buf_puts(&b, "},\"serverInfo\":{\"name\":\"slyz3c\",\"version\":\"3.0\"}}}");
     write_frame(b.data, b.len);
     buf_free(&b);
@@ -1500,6 +1706,14 @@ int slyz3_lsp_run(void) {
             if (is_request) handle_selection_range(id, params);
         } else if (strcmp(method, "textDocument/semanticTokens/full") == 0) {
             if (is_request) handle_semantic_tokens(id, params);
+        } else if (strcmp(method, "textDocument/references") == 0) {
+            if (is_request) handle_references(id, params);
+        } else if (strcmp(method, "textDocument/prepareRename") == 0) {
+            if (is_request) handle_prepare_rename(id, params);
+        } else if (strcmp(method, "textDocument/rename") == 0) {
+            if (is_request) handle_rename(id, params);
+        } else if (strcmp(method, "workspace/symbol") == 0) {
+            if (is_request) handle_workspace_symbol(id, params);
         } else if (strcmp(method, "$/cancelRequest") == 0) {
             /* 通知，无响应；分析是同步的，没有可取消的任务。 */
         } else {
