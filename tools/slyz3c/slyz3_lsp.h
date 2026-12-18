@@ -90,6 +90,31 @@ int slyz3_keyword_count(void);
 /** 取第 index 个关键字，返回 1 表示成功。 */
 int slyz3_keyword_at(int index, char *out, int out_size);
 
+typedef enum {
+    SLYZ3_TOK_KEYWORD = 0,
+    SLYZ3_TOK_IDENT,
+    SLYZ3_TOK_NUMBER,
+    SLYZ3_TOK_STRING,
+    SLYZ3_TOK_PUNCT
+} Slyz3TokenKind;
+
+typedef struct {
+    int start;      /* 起始字节偏移 */
+    int end;        /* 结束字节偏移（不含） */
+    int kind;       /* Slyz3TokenKind */
+} Slyz3Token;
+
+/**
+ * 扫描一份源码的词法单元，供语义高亮使用。
+ *
+ * 扫描复用编译器的 lex_next，因此关键字集合、字符串转义、注释跳过规则
+ * 与真实编译完全一致。注释不会产生 token（由编辑器自身的语法着色处理）。
+ * 遇到未终止字符串等致命词法错误时，返回已经扫描到的部分，不中断服务。
+ *
+ * @return 实际写入的 token 数
+ */
+int slyz3_scan_tokens(const char *src, int len, Slyz3Token *out, int max);
+
 /**
  * LSP 服务主循环：从 stdin 读 Content-Length 帧，向 stdout 写响应，
  * 直到收到 exit 通知或 stdin 关闭。

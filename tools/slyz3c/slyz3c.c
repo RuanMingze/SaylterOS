@@ -48,6 +48,7 @@ typedef struct {
     char  text[96];
     char *sval;
     int   slen;
+    int   start_pos;
     int   end_pos;
 } Token;
 
@@ -249,6 +250,7 @@ static void lex_next(void) {
     memset(&g_tok, 0, sizeof(g_tok));
     g_tok.line = g_line;
     g_tok.col = g_col;
+    g_tok.start_pos = g_pos;
 
     if (g_pos >= g_src_len) {
         g_tok.kind = TK_EOF;
@@ -3419,6 +3421,49 @@ int slyz3_keyword_at(int index, char *out, int out_size) {
     if (index < 0 || index >= n) return 0;
     if (out && out_size > 0) snprintf(out, (size_t)out_size, "%s", g_keywords[index]);
     return 1;
+}
+
+int slyz3_scan_tokens(const char *src, int len, Slyz3Token *out, int max) {
+    if (!src || len <= 0 || !out || max <= 0) return 0;
+
+    g_src = src;
+    g_src_len = len;
+    g_pos = 0;
+    g_line = 1;
+    g_col = 1;
+
+    /* 词法错误（未终止字符串、非法字符）会走 die_at；这里临时打开恢复模式，
+     * 把致命错误变成"停止扫描、返回已有结果"，避免整个语言服务被一行坏代码带走。 */
+    g_recover = 1;
+    g_recover_armed = 1;
+    volatile int n = 0;
+    if (setjmp(g_recover_jmp) != 0) {
+        g_recover = 0;
+        g_recover_armed = 0;
+        return (int)n;
+    }
+
+    for (;;) {
+        lex_next();
+        if (g_tok.kind == TK_EOF) break;
+        if (n >= max) break;
+        int kind;
+        switch (g_tok.kind) {
+        case TK_IDENT: kind = SLYZ3_TOK_IDENT;  break;
+        case TK_INT:   kind = SLYZ3_TOK_NUMBER; break;
+        case TK_STR:   kind = SLYZ3_TOK_STRING; break;
+        case TK_KW:    kind = SLYZ3_TOK_KEYWORD; break;
+        default:       kind = SLYZ3_TOK_PUNCT;  break;
+        }
+        out[n].start = g_tok.start_pos;
+        out[n].end = g_tok.end_pos;
+        out[n].kind = kind;
+        n++;
+    }
+
+    g_recover = 0;
+    g_recover_armed = 0;
+    return (int)n;
 }
 
 int main(int argc, char **argv) {

@@ -1264,6 +1264,83 @@ static void handle_selection_range(Jv *id, Jv *params) {
     buf_free(&b);
 }
 
+/* ============================================================
+ * 语义高亮：token 流来自编译器词法
+ * ============================================================ */
+
+#define LSP_TOKEN_MAX 16384
+
+static void handle_semantic_tokens(Jv *id, Jv *params) {
+    LspDoc *d = doc_from_params(params);
+    if (!d || !d->text) {
+        send_response_ok(id);
+        return;
+    }
+
+    static Slyz3Symbol syms[LSP_SYM_MAX];
+    int nsym = slyz3_collect_symbols(syms, LSP_SYM_MAX);
+
+    static Slyz3Token toks[LSP_TOKEN_MAX];
+    int nt = slyz3_scan_tokens(d->text, d->len, toks, LSP_TOKEN_MAX);
+
+    Buf b;
+    buf_init(&b);
+    write_id(&b, id);
+    buf_puts(&b, "{\"data\":[");
+    int prev_line = 0;
+    int prev_char = 0;
+    int first = 1;
+
+    for (int i = 0; i < nt; i++) {
+        int sl = 0, sc = 0, el = 0, ec = 0;
+        lsp_position_from_offset(d->text, d->len, toks[i].start, &sl, &sc);
+        lsp_position_from_offset(d->text, d->len, toks[i].end, &el, &ec);
+        /* LSP 的语义 token 必须单行；跨行字符串直接跳过，
+         * 交给编辑器的普通语法着色兜底。 */
+        if (sl != el) continue;
+        int width = ec - sc;
+        if (width <= 0) continue;
+
+        int type;
+        if (toks[i].kind == SLYZ3_TOK_KEYWORD) {
+            type = 0;
+        } else if (toks[i].kind == SLYZ3_TOK_IDENT) {
+            type = 2;
+            int nlen = toks[i].end - toks[i].start;
+            char name[SLYZ3_SYM_NAME_MAX];
+            if (nlen > 0 && nlen < (int)sizeof(name)) {
+                memcpy(name, d->text + toks[i].start, (size_t)nlen);
+                name[nlen] = '\0';
+                for (int k = 0; k < nsym; k++) {
+                    if (syms[k].name[0] && strcmp(syms[k].name, name) == 0) {
+                        if (syms[k].kind == SLYZ3_SYM_FUNCTION) type = 1;
+                        break;
+                    }
+                }
+            }
+        } else if (toks[i].kind == SLYZ3_TOK_NUMBER) {
+            type = 3;
+        } else if (toks[i].kind == SLYZ3_TOK_STRING) {
+            type = 4;
+        } else {
+            type = 5;
+        }
+
+        int dl = sl - prev_line;
+        int dc = (dl == 0) ? (sc - prev_char) : sc;
+        if (!first) buf_putc(&b, ',');
+        first = 0;
+        buf_printf(&b, "%d,%d,%d,%d,0", dl, dc, width, type);
+        prev_line = sl;
+        prev_char = sc;
+    }
+
+    buf_puts(&b, "]}");
+    buf_putc(&b, '}');
+    write_frame(b.data, b.len);
+    buf_free(&b);
+}
+
 static void handle_initialize(Jv *id) {
     Buf b;
     buf_init(&b);
@@ -1285,6 +1362,9 @@ static void handle_initialize(Jv *id) {
     buf_puts(&b, ",\"foldingRangeProvider\":true");
     buf_puts(&b, ",\"documentHighlightProvider\":true");
     buf_puts(&b, ",\"selectionRangeProvider\":true");
+    buf_puts(&b, ",\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":"
+                 "[\"keyword\",\"function\",\"variable\",\"number\",\"string\",\"operator\"],"
+                 "\"tokenModifiers\":[]},\"full\":true}");
     buf_puts(&b, "},\"serverInfo\":{\"name\":\"slyz3c\",\"version\":\"3.0\"}}}");
     write_frame(b.data, b.len);
     buf_free(&b);
@@ -1418,6 +1498,8 @@ int slyz3_lsp_run(void) {
             if (is_request) handle_document_highlight(id, params);
         } else if (strcmp(method, "textDocument/selectionRange") == 0) {
             if (is_request) handle_selection_range(id, params);
+        } else if (strcmp(method, "textDocument/semanticTokens/full") == 0) {
+            if (is_request) handle_semantic_tokens(id, params);
         } else if (strcmp(method, "$/cancelRequest") == 0) {
             /* 通知，无响应；分析是同步的，没有可取消的任务。 */
         } else {
