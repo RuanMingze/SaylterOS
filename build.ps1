@@ -748,7 +748,7 @@ Build-CFile "$bld\vbe.o" "src\kernel\vbe.c" $cfVbeFastSseArgs 'vbe'
 Build-CFile "$bld\gpu.o" "src\kernel\gpu.c" $cfFastSseArgs 'gpu'
 # gui.c 是整套图形会话（启动页/登录/桌面/文件管理器/编辑器），
 # 绘制循环在 -O2 下才不至于让打字与窗口拖动明显掉帧。
-foreach ($f in @('gui_core','gui_dwm','gui_taskbar','gui_dialog','gui_icon','gui','gui_install','srv_present')) {
+foreach ($f in @('gui_core','gui_dwm','gui_taskbar','gui_dialog','gui_icon','gui','gui_install','srv_present','mica')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfVbeFastArgs $f
 }
 
@@ -830,7 +830,7 @@ $elfLinkArgs = @('-m64', '-nostdlib', '-nostartfiles', '-static', '-no-pie',
                  '-Wl,--build-id=none', '-Wl,-z,max-page-size=0x1000')
 & $x64gcc @elfLinkArgs -o "$bld\kernel.elf" `
     "$bld\entry64.o" "$bld\tty.o" "$bld\keyboard.o" "$bld\mouse.o" `
-    "$bld\vbe.o" "$bld\shell.o" "$bld\font16x32.o" "$bld\kernel.o" "$bld\reboot.o" "$bld\editor.o" "$bld\ui.o" "$bld\html.o" "$bld\html_layout.o" "$bld\image.o" "$bld\inflate.o" "$bld\png_dec.o" "$bld\jpeg_dec.o" "$bld\svg_dec.o" "$bld\audio.o" "$bld\crypto.o" "$bld\x509.o" "$bld\tls.o" "$bld\slys.o" "$bld\slyz3_tty.o" "$bld\gui_core.o" "$bld\gui_dwm.o" "$bld\gui_taskbar.o" "$bld\gui_dialog.o" "$bld\gui_icon.o" "$bld\gui.o" "$bld\gui_slyz.o" "$bld\slyo.o" "$bld\ico.o" "$bld\icon.o" "$bld\shortcut.o" "$bld\fwcfg.o" "$bld\acpi.o" `
+    "$bld\vbe.o" "$bld\shell.o" "$bld\font16x32.o" "$bld\kernel.o" "$bld\reboot.o" "$bld\editor.o" "$bld\ui.o" "$bld\mica.o" "$bld\html.o" "$bld\html_layout.o" "$bld\image.o" "$bld\inflate.o" "$bld\png_dec.o" "$bld\jpeg_dec.o" "$bld\svg_dec.o" "$bld\audio.o" "$bld\crypto.o" "$bld\x509.o" "$bld\tls.o" "$bld\slys.o" "$bld\slyz3_tty.o" "$bld\gui_core.o" "$bld\gui_dwm.o" "$bld\gui_taskbar.o" "$bld\gui_dialog.o" "$bld\gui_icon.o" "$bld\gui.o" "$bld\gui_slyz.o" "$bld\slyo.o" "$bld\ico.o" "$bld\icon.o" "$bld\shortcut.o" "$bld\fwcfg.o" "$bld\acpi.o" `
     "$bld\apic.o" "$bld\smp.o" "$bld\ap_tramp.o" `
     "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\clock.o" "$bld\task.o" "$bld\sched.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\fdtest_blob.o" "$bld\fsd_blob.o" "$bld\netd_blob.o" "$bld\cmpd_blob.o" "$bld\srv_present.o" "$bld\pe.o" "$bld\gui_pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" "$bld\a11y.o" `
     "$bld\unicode.o" "$bld\ime.o" "$bld\ime_pinyin.o" "$bld\ime_words.o" "$bld\font_cjk.o" "$bld\slyertype.o" "$bld\vfs.o" "$bld\debug.o" `    "$bld\net.o" "$bld\netcmds.o" "$bld\system_cfg.o" "$bld\lang.o" `

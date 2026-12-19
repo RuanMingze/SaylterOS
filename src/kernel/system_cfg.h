@@ -65,6 +65,12 @@ int system_cfg_set_theme(int id);
 int system_cfg_anim(void);
 int system_cfg_set_anim(int on);
 
+/* 材质特效（Mica）：1 = 窗口/任务栏/面板使用壁纸模糊玻璃，0 = 纯色。
+ * 配置项写作 mica=on / mica=off，默认 on。即使配置为 on，GPU 后端
+ * 不可用时 GUI 也会自动禁用（见 mica.c 的 mica_init）。 */
+int system_cfg_mica(void);
+int system_cfg_set_mica(int on);
+
 /* ============================================================
  * 网络授时（SNTP）
  * ------------------------------------------------------------

@@ -536,12 +536,18 @@ void gui_window_frame(int id, const ui_theme *t) {
     ui_rect r = g_wins[id].r;
 
     ui_shadow(r, 16, 10);
-    ui_round_gradient(r, 16, C_PANEL2, C_PANEL);
-    ui_round_panel(r, 16, (g_focus == id) ? C_ACCENT2 : C_BORDER, C_WIN_BG);
+    /* 窗口体走材质面板：材质可用时是壁纸模糊 + 主题色 214/255，
+     * 不可用时自动退回原来的渐变 + 不透明填充。不再单独画
+     * ui_round_gradient——玻璃本身带壁纸的明暗层次，再叠线性渐变
+     * 会把材质的细节压平，看起来像半透明色块而不是玻璃。 */
+    ui_round_panel_glass(r, 16,
+                         (g_focus == id) ? C_ACCENT2 : C_BORDER,
+                         C_WIN_BG, 140);
 
     /* 标题栏 */
     ui_rect title = { r.x + 2, r.y + 2, r.w - 4, 50 };
-    ui_round_fill(title, 14, (g_focus == id) ? g_pal.title_active : C_TITLE);
+    ui_round_fill_glass(title, 14,
+                        (g_focus == id) ? g_pal.title_active : C_TITLE, 92);
     ui_hline(r.x + 16, r.y + 52, r.w - 32, C_BORDER);
 
     int ix = r.x + 18;

@@ -518,6 +518,12 @@ static int cfg_get_value(const char *key, char *out, int cap) {
         slz_copy(out, system_cfg_anim() ? "on" : "off", cap);
         return 1;
     }
+    /* 材质特效：设置页"个性化 → 视觉效果"读写这一项。
+     * 键名是 mica，值是 on/off（与 system.cfg 的写法一致）。 */
+    if (slz_strlen(key) == 4 && key[0] == 'm') {
+        slz_copy(out, system_cfg_mica() ? "on" : "off", cap);
+        return 1;
+    }
     if (slz_strlen(key) == 7 && key[0] == 't' && key[1] == 'a') {
         int pos = gui_tb_pos();
         slz_copy(out, pos == 1 ? "top" : (pos == 2 ? "left" : "bottom"), cap);
@@ -584,6 +590,13 @@ static int cfg_set_value(const char *key, const char *value) {
     }
     if (slz_strlen(key) == 4 && key[0] == 'a') {
         if (!system_cfg_set_anim(value[0] == 'o' && value[1] == 'n')) return -1;
+        gui_request_redraw_all();
+        return 0;
+    }
+    /* 材质特效开关：落盘成功后立刻整屏重绘，mica_refresh 会在下一帧
+     * 发现配置变化，自动重建或释放材质图——用户不重启就能看到差别。 */
+    if (slz_strlen(key) == 4 && key[0] == 'm') {
+        if (!system_cfg_set_mica(value[0] == 'o' && value[1] == 'n')) return -1;
         gui_request_redraw_all();
         return 0;
     }
@@ -819,7 +832,7 @@ static int gui_sys(struct SlyzVm *vm, uint16_t id,
 
         case SLE_SYS_CFG_KEYS: {
             static const char *keys[8] = {
-                "boot.mode", "lang", "timezone", "theme", "anim",
+                "boot.mode", "lang", "timezone", "theme", "anim", "mica",
                 "wallpaper", "avatar", "taskbar"
             };
             if (!slyz_ret_arr(vm, ret, 8)) return -1;
@@ -1469,7 +1482,7 @@ static int slyz3_gui_sys(struct Slyz3Vm *vm, uint16_t id,
 
         case SLE_SYS_CFG_KEYS: {
             static const char *keys[8] = {
-                "boot.mode", "lang", "timezone", "theme", "anim",
+                "boot.mode", "lang", "timezone", "theme", "anim", "mica",
                 "wallpaper", "avatar", "taskbar"
             };
             if (!slyz3_ret_arr(vm, ret, 8)) return -1;

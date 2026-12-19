@@ -18,6 +18,7 @@
 #include "slyertype.h"
 #include "ui.h"
 #include "keyboard.h"
+#include "mica.h"
 #include "mouse.h"
 #include "acpi.h"
 #include "acpica_glue.h"
@@ -218,6 +219,39 @@ void ui_round_panel(ui_rect r, int radius, uint32_t border, uint32_t fill)
     in.w = r.w - 4;
     in.h = r.h - 4;
     ui_round_fill(in, radius > 2 ? radius - 2 : 0, fill);
+}
+
+/* ============================================================
+ * 材质面板（Mica）
+ * ------------------------------------------------------------
+ * 这两个函数是 GUI 使用材质的统一入口：材质可用时画"壁纸模糊 +
+ * 主题色半透明"的玻璃面板；不可用（配置关闭 / 无 GPU / 无壁纸）
+ * 时退回原来的不透明填充。调用方不需要自己判断分支，因此窗口、
+ * 任务栏、开始菜单、对话框可以用同一行代码同时得到两种观感。
+ * ============================================================ */
+
+void ui_round_fill_glass(ui_rect r, int radius, uint32_t tint, uint8_t alpha)
+{
+    if (mica_available()) {
+        mica_fill_round(r, radius, tint, alpha);
+        return;
+    }
+    ui_round_fill(r, radius, tint);
+}
+
+void ui_round_panel_glass(ui_rect r, int radius, uint32_t border,
+                          uint32_t tint, uint8_t alpha)
+{
+    if (!mica_available()) {
+        ui_round_panel(r, radius, border, tint);
+        return;
+    }
+
+    /* 玻璃面板用 1px 半透明描边：材质本身有明暗层次，2px 实心边
+     * 会把它压成一块贴纸。alpha 180 让边框也跟着壁纸轻微呼吸，
+     * 同时仍能勾出面板边界。 */
+    mica_fill_round(r, radius, tint, alpha);
+    ui_round_border_alpha(r, radius, border, 180);
 }
 
 void ui_hline(int x, int y, int w, uint32_t color)

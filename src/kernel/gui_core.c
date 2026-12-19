@@ -4,6 +4,7 @@
 #include "slyz.h"
 #include "imgcodec.h"
 #include "a11y.h"
+#include "mica.h"
 
 int gW = 0;
 int gH = 0;
@@ -1325,6 +1326,16 @@ static int wall_cache_ensure(const char *path, int handle) {
     return 1;
 }
 
+/* 材质系统（mica.c）需要壁纸像素来做降采样与卷积。
+ * 只暴露只读指针与尺寸，缓冲的生命周期仍然完全由本文件管理：
+ * 换壁纸时 wall_cache_drop 会释放它，材质图以"壁纸像素指纹"为准，
+ * 指针失效后 mica_refresh 会检测到壁纸不可用并回退。 */
+const uint32_t *gui_wallpaper_pixels(int *w, int *h) {
+    if (w) *w = g_wall_w;
+    if (h) *h = g_wall_h;
+    return g_wall_px;
+}
+
 void gui_background(void) {
     /* 配置了壁纸就直接拉伸铺满屏幕；绘制遵守当前裁剪矩形，
      * 因此局部重绘只解码一次缓存并只写脏矩形覆盖的像素。 */
@@ -1334,6 +1345,9 @@ void gui_background(void) {
         if (handle >= 0) {
             if (wall_cache_ensure(wallpaper, handle)) {
                 vbe_blit_argb(g_wall_px, gW, 0, 0, gW, gH);
+                /* 壁纸缓存刚就绪（或刚切换）时重建材质图。内部用
+                 * 像素指纹比对，连续调用只做几十次采样就返回。 */
+                mica_refresh();
             } else {
                 image_draw_scaled(handle, 0, 0, gW, gH);
             }
@@ -1408,6 +1422,11 @@ void gui_background(void) {
     /* 底部一条很淡的强调色光带，避免大面积纯色显得空 */
     ui_rect strip = { 0, gH - 3, gW, 3 };
     ui_gradient_v(strip, C_ACCENT2, C_BG2);
+
+    /* 走到这里说明当前桌面是内置渐变（没有壁纸）。材质系统据此
+     * 释放已生成的材质图并回到"无壁纸"状态，避免窗口继续沿用
+     * 上一张壁纸模糊出来的色块——那会和渐变桌面严重冲突。 */
+    mica_refresh();
 }
 
 /* ============================================================

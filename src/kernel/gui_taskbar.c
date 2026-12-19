@@ -737,8 +737,10 @@ static void gui_taskbar_render_h(void) {
     int bar_y = gui_taskbar_bar_y();
     ui_rect bar = { 0, bar_y, gW, GUI_TASKBAR_H };
     /* Win11 任务栏是平涂 + 一道极细高光，不用垂直渐变：上下渐变是
-     * 2010 年网页按钮的语汇，套在系统外壳上立刻显廉价。 */
-    ui_rect_fill(bar, C_BAR_TOP);
+     * 2010 年网页按钮的语汇，套在系统外壳上立刻显廉价。
+     * 材质开启时改为 232/255 的玻璃底：任务栏文字密集，透明度必须
+     * 比窗口主体更低，否则壁纸的高对比区域会吃掉图标与时间。 */
+    ui_round_fill_glass(bar, 0, C_BAR_TOP, 150);
     if (g_tb_pos == GUI_TB_TOP) {
         ui_hline(0, bar_y + GUI_TASKBAR_H - 1, gW, C_BORDER);
         ui_hline(0, bar_y, gW, C_PANEL3);
@@ -881,8 +883,9 @@ void gui_taskbar_render(void) {
     }
     int vx = tb_vx();
     ui_rect bar = { vx, 0, GUI_TASKBAR_W, gH };
-    /* 与横向任务栏一致：平涂 + 单侧高光，不用渐变 */
-    ui_rect_fill(bar, C_BAR_TOP);
+    /* 与横向任务栏一致：平涂 + 单侧高光，不用渐变。
+     * 材质开启时同样走玻璃底，透明度与横向保持一致。 */
+    ui_round_fill_glass(bar, 0, C_BAR_TOP, 150);
     ui_vline(vx + GUI_TASKBAR_W - 1, 0, gH, C_BORDER);
     ui_vline(vx + GUI_TASKBAR_W - 2, 0, gH, C_PANEL3);
 
@@ -1019,7 +1022,7 @@ void gui_taskbar_render(void) {
 void gui_search_panel_render(void) {
     ui_rect p = search_panel_rect();
     ui_shadow(p, 16, 10);
-    ui_round_panel(p, 16, C_BORDER, C_MENU_BG);
+    ui_round_panel_glass(p, 16, C_BORDER, C_MENU_BG, 148);
 
     ui_text_transparent(p.x + 20, p.y + 12, "SEARCH", C_DIM);
 
@@ -1067,7 +1070,7 @@ void gui_search_panel_render(void) {
 void gui_user_menu_render(void) {
     ui_rect p = user_menu_rect();
     ui_shadow(p, 14, 8);
-    ui_round_panel(p, 14, C_BORDER, C_MENU_BG);
+    ui_round_panel_glass(p, 14, C_BORDER, C_MENU_BG, 148);
 
     const struct AuthUser *u = auth_current();
     gui_avatar(p.x + 38, p.y + 40, 22, u ? u->name : "?", C_AVATAR_A, C_AVATAR_B);
@@ -1090,7 +1093,7 @@ void gui_user_menu_render(void) {
 void gui_power_menu_render(void) {
     ui_rect p = power_menu_rect();
     ui_shadow(p, 14, 8);
-    ui_round_panel(p, 14, C_BORDER, C_MENU_BG);
+    ui_round_panel_glass(p, 14, C_BORDER, C_MENU_BG, 148);
 
     ui_text_transparent(p.x + 20, p.y + 14, LTR("POWER"), C_DIM);
     ui_hline(p.x + 16, p.y + 52, p.w - 32, C_BORDER);
@@ -1120,7 +1123,7 @@ static ui_rect flight_toggle_rect(const ui_rect *p) {
 void gui_net_menu_render(void) {
     ui_rect p = net_menu_rect();
     ui_shadow(p, 14, 8);
-    ui_round_panel(p, 14, C_BORDER, C_MENU_BG);
+    ui_round_panel_glass(p, 14, C_BORDER, C_MENU_BG, 148);
 
     struct NetInfo *ni = net_info();
     int ready = net_ready();
@@ -1529,7 +1532,7 @@ static void tm_put2(char *out, int v) {
 void gui_time_menu_render(void) {
     ui_rect p = time_menu_rect();
     ui_shadow(p, 16, 10);
-    ui_round_panel(p, 16, C_BORDER, C_MENU_BG);
+    ui_round_panel_glass(p, 16, C_BORDER, C_MENU_BG, 148);
 
     ui_text_transparent(p.x + 20, p.y + 14, "DATE & TIME", C_DIM);
 
@@ -1665,7 +1668,7 @@ ui_rect tb_overflow_rect(void) {
 void gui_tb_overflow_render(void) {
     ui_rect p = tb_overflow_rect();
     ui_shadow(p, 14, 8);
-    ui_round_panel(p, 14, C_BORDER, C_MENU_BG);
+    ui_round_panel_glass(p, 14, C_BORDER, C_MENU_BG, 148);
 
     ui_text_transparent(p.x + 18, p.y + 12, "MORE APPS", C_DIM);
 
@@ -1757,7 +1760,7 @@ ui_rect tb_menu_rect(void) {
 void gui_tb_menu_render(void) {
     ui_rect p = tb_menu_rect();
     ui_shadow(p, 14, 8);
-    ui_round_panel(p, 14, C_BORDER, C_MENU_BG);
+    ui_round_panel_glass(p, 14, C_BORDER, C_MENU_BG, 148);
 
     if (g_tb_menu_kind == 1) {
         static const char *items[2] = { "Open", "Unpin from taskbar" };

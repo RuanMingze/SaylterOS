@@ -389,6 +389,13 @@ static int t3_cfg_get(const char *key, char *out, int cap) {
         out[i] = '\0';
         return 1;
     }
+    if (t3_strcmp(key, "mica") == 0) {
+        const char *v = system_cfg_mica() ? "on" : "off";
+        int i = 0;
+        while (v[i] && i < cap - 1) { out[i] = v[i]; i++; }
+        out[i] = '\0';
+        return 1;
+    }
     return 0;
 }
 
@@ -413,6 +420,10 @@ static int t3_cfg_set(const char *key, const char *value) {
     }
     if (t3_strcmp(key, "avatar") == 0) {
         return system_cfg_set_avatar(value) ? 0 : -1;
+    }
+    if (t3_strcmp(key, "mica") == 0) {
+        return system_cfg_set_mica(t3_strcmp(value, "on") == 0 ||
+                                   t3_strcmp(value, "1") == 0) ? 0 : -1;
     }
     return -1;
 }
@@ -627,7 +638,7 @@ static int tty3_sys(struct Slyz3Vm *vm, uint16_t id,
 
         case SLE_SYS_CFG_KEYS: {
             static const char *keys[7] = {
-                "boot.mode", "lang", "timezone", "theme", "anim",
+                "boot.mode", "lang", "timezone", "theme", "anim", "mica",
                 "wallpaper", "avatar"
             };
             if (!slyz3_ret_arr(vm, ret, 7)) return -1;

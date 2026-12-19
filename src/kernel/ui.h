@@ -73,6 +73,12 @@ void ui_round_gradient(ui_rect r, int radius, uint32_t top, uint32_t bottom);
 void ui_gradient_v(ui_rect r, uint32_t top, uint32_t bottom);
 void ui_shadow(ui_rect r, int radius, int spread);
 void ui_round_panel(ui_rect r, int radius, uint32_t border, uint32_t fill);
+
+/* 材质面板：材质可用时画壁纸模糊玻璃，否则退回不透明填充。
+ * alpha 越大越接近主题色（越不透），常用区间 150..230。 */
+void ui_round_fill_glass(ui_rect r, int radius, uint32_t tint, uint8_t alpha);
+void ui_round_panel_glass(ui_rect r, int radius, uint32_t border,
+                          uint32_t tint, uint8_t alpha);
 void ui_hline(int x, int y, int w, uint32_t color);
 void ui_vline(int x, int y, int h, uint32_t color);
 void ui_line(int x0, int y0, int x1, int y1, uint32_t color);

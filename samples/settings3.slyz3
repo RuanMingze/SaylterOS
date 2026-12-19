@@ -23,6 +23,9 @@ state msg = ""
 state theme = "dark"
 state lang = "en"
 state anim = "off"
+# 材质特效（Mica）：窗口/任务栏/面板的壁纸模糊玻璃。
+# 内核侧还有一道 GPU 检查，这里只负责用户偏好。
+state mica = "on"
 state taskbar = "bottom"
 state wallpaper = ""
 state avatar = ""
@@ -268,6 +271,10 @@ fn load_all() {
     if anim == "" {
         anim = "off"
     }
+    mica = cfg.get("mica")
+    if mica == "" {
+        mica = "on"
+    }
     taskbar = cfg.get("taskbar")
     if taskbar == "" {
         taskbar = "bottom"
@@ -453,6 +460,14 @@ fn page_personal() {
     m = m + 'row gap=8 {'
     m = m + btn("anim-on", "开", sel(anim == "on"))
     m = m + btn("anim-off", "关", sel(anim != "on"))
+    m = m + '}'
+
+    # 玻璃材质：窗口、任务栏、开始菜单与对话框的壁纸模糊。
+    # 没有 GPU 硬件加速的机器会被内核自动禁用，这里的选择会保留。
+    m = m + line_of("玻璃材质（Mica）", "label")
+    m = m + 'row gap=8 {'
+    m = m + btn("mica-on", "开", sel(mica == "on"))
+    m = m + btn("mica-off", "关", sel(mica != "on"))
     m = m + '}'
     m = m + '} }'
     return m
@@ -1044,6 +1059,20 @@ on click(id) {
         cfg.set("anim", "off")
         anim = "off"
         notify("动画已关闭。")
+        refresh()
+        return
+    }
+    if id == "mica-on" {
+        cfg.set("mica", "on")
+        mica = "on"
+        notify("玻璃材质已开启（无 GPU 的机器会自动禁用）。")
+        refresh()
+        return
+    }
+    if id == "mica-off" {
+        cfg.set("mica", "off")
+        mica = "off"
+        notify("玻璃材质已关闭，界面回到纯色。")
         refresh()
         return
     }

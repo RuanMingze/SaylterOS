@@ -171,7 +171,7 @@ void gui_toast_render(void) {
     int y = gui_work_bottom() - h - 28;
 
     ui_shadow((ui_rect){ x, y, w, h }, 14, 8);
-    ui_round_panel((ui_rect){ x, y, w, h }, 14, C_ACCENT, C_TIP_BG);
+    ui_round_panel_glass((ui_rect){ x, y, w, h }, 14, C_ACCENT, C_TIP_BG, 186);
     gui_text_n(x + 18, y + 8, g_toast, (w - 36) / 16, C_TEXT);
     g_toast_visible = 1;
 }
@@ -455,7 +455,7 @@ static ui_rect dlg_cancel_rect(const ui_rect *c) {
 
 static void dlg_render_content(const ui_rect *c) {
     ui_shadow(*c, 18, 12);
-    ui_round_panel(*c, 18, C_BORDER, C_MENU_BG);
+    ui_round_panel_glass(*c, 18, C_BORDER, C_MENU_BG, 172);
 
     ui_text_transparent(c->x + 24, c->y + 14, "SAVE SCREENSHOT", C_DIM);
 

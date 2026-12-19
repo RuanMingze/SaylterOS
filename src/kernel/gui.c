@@ -18,6 +18,7 @@
 
 #include "vbe.h"
 #include "ui.h"
+#include "mica.h"
 #include "tty.h"
 #include "io.h"
 #include "keyboard.h"
@@ -8819,6 +8820,14 @@ void gui_main(void) {
     /* 主题在登录前就应用，启动画面与登录页也使用用户选择的配色。 */
     gui_theme_apply(system_cfg_theme());
     perf_boot_stage("theme");
+
+    /* 材质系统（Mica）：登录页与桌面都会用到窗口/面板的玻璃效果，
+     * 所以在第一帧之前初始化。内部先看配置再探测 GPU，两者任一
+     * 不满足就整体禁用，所有 ui_*_glass 退回不透明填充——不会出现
+     * "半套生效"导致面板忽明忽暗。材质图等壁纸缓存就绪后由
+     * gui_background → mica_refresh 生成，这里只做能力检查。 */
+    mica_init();
+    perf_boot_stage("mica");
 
     /* boot.mode=gui 时立刻切到 Windows 风格开机画面，覆盖 TTY 残留。 */
     gui_boot_stage(1);

@@ -71,6 +71,12 @@ static int g_theme = SYSTEM_THEME_DARK_ORANGE;
 /* 界面动画：默认关闭。 */
 static int g_anim = 0;
 
+/* 材质特效（Mica）：1 = 窗口/任务栏/面板使用壁纸模糊玻璃。
+ * 出厂默认开启——它只在 GPU 后端可用时真正生效，没有硬件加速的
+ * 机器由 GUI 侧自动禁用，不会因为默认值而掉帧。
+ * 配置项写作 mica=on / mica=off（也接受 effects=1/0）。 */
+static int g_mica = 1;
+
 /* 网络授时（NTP/SNTP）。
  *   ntp.auto   1 = 进入桌面后自动校时一次
  *   ntp.server 主授时服务器，默认国家授时中心
@@ -292,6 +298,10 @@ static void cfg_parse(const char *buf, int len) {
             g_anim = (cfg_strcmp(value, "on") == 0 ||
                       cfg_strcmp(value, "1") == 0 ||
                       cfg_strcmp(value, "yes") == 0) ? 1 : 0;
+        } else if (cfg_strcmp(key, "mica") == 0 || cfg_strcmp(key, "effects") == 0) {
+            g_mica = (cfg_strcmp(value, "on") == 0 ||
+                      cfg_strcmp(value, "1") == 0 ||
+                      cfg_strcmp(value, "yes") == 0) ? 1 : 0;
         } else if (cfg_strcmp(key, "ntp.auto") == 0) {
             g_ntp_auto = (cfg_strcmp(value, "1") == 0 ||
                           cfg_strcmp(value, "on") == 0 ||
@@ -410,6 +420,8 @@ static int cfg_save_state(int gui, int tz, int lang, int theme, int anim,
                 cfg_line_owns_key(g_raw + start, end - start, "theme") ||
                 cfg_line_owns_key(g_raw + start, end - start, "anim") ||
                 cfg_line_owns_key(g_raw + start, end - start, "animation") ||
+                cfg_line_owns_key(g_raw + start, end - start, "mica") ||
+                cfg_line_owns_key(g_raw + start, end - start, "effects") ||
                 cfg_line_owns_key(g_raw + start, end - start, "wallpaper") ||
                 cfg_line_owns_key(g_raw + start, end - start, "avatar") ||
                 cfg_line_owns_key(g_raw + start, end - start, "ntp.auto") ||
@@ -444,6 +456,10 @@ static int cfg_save_state(int gui, int tz, int lang, int theme, int anim,
     }
     if (!cfg_buf_append_line(out, (int)sizeof(out), &o,
             anim ? "anim=on" : "anim=off")) return 0;
+    /* 材质特效跟随每一次配置保存一起写出，避免"改壁纸把特效设置
+     * 冲掉"这类丢配置问题（与 ntp.* 的处理方式一致）。 */
+    if (!cfg_buf_append_line(out, (int)sizeof(out), &o,
+            g_mica ? "mica=on" : "mica=off")) return 0;
 
     if (!cfg_buf_append_line(out, (int)sizeof(out), &o, "wallpaper=")) return 0;
     if (!cfg_buf_append(out, (int)sizeof(out), &o, wallpaper ? wallpaper : "")) return 0;
@@ -631,6 +647,24 @@ int system_cfg_anim(void) {
 int system_cfg_set_anim(int on) {
     return cfg_save_state(g_boot_gui, g_timezone, g_lang, g_theme,
                           on ? 1 : 0, g_wallpaper, g_avatar);
+}
+
+/* 材质特效开关。与 ntp.* 同样的"落盘成功才算生效"语义：
+ * 先改内存再保存，失败则回滚，避免设置页显示已开启而配置文件
+ * 里还是旧值。 */
+int system_cfg_mica(void) {
+    return g_mica;
+}
+
+int system_cfg_set_mica(int on) {
+    int old = g_mica;
+    g_mica = on ? 1 : 0;
+    if (!cfg_save_state(g_boot_gui, g_timezone, g_lang, g_theme, g_anim,
+                        g_wallpaper, g_avatar)) {
+        g_mica = old;
+        return 0;
+    }
+    return 1;
 }
 
 /* ============================================================
