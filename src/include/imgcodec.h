@@ -4,6 +4,9 @@
  * 解码器只处理内存中的完整文件，输出统一的 0xAARRGGBB 像素。
  * 内存申请走 img_alloc/img_free：内核映射到 kmalloc/kfree，
  * Windows 端测试工具映射到 malloc/free，解码逻辑只有一份。
+ *
+ * 放在 src\include 而不是 src\kernel：slyo.h / ico.h 这类对外
+ * 格式头会引用 ImgBitmap，而它们的包含者不一定带 -Isrc\kernel。
  * ============================================================ */
 
 #ifndef IMGCODEC_H

@@ -2597,43 +2597,81 @@ static void resolve_script_url(const char *src, char *out, int cap) {
     out[pos] = '\0';
 }
 
-static char *fetch_script_text(const char *url, int *out_len) {
-    *out_len = 0;
-#ifndef JS_HOST_TEST
-    static char buf[262144];
-    char ctype[64];
-    int code = 0;
+/* ============================================================
+ * 外链脚本的异步加载队列
+ * ------------------------------------------------------------
+ * 脚本下载必须在后台任务里完成：主循环里同步 net_http_get 会把整个
+ * 窗口冻住，这正是 F9 的第二条成因。这里把 <script src> 按 DOM 顺序
+ * 排队，每帧由 js_dom_script_tick() 推进一个状态变化，下载完成后再在
+ * 主循环里执行代码——执行是纯 CPU 工作，不能放进网络任务。
+ *
+ * DOMContentLoaded / load 推迟到队列清空后派发，否则页面脚本还没跑
+ * 就告诉它"文档就绪"，依赖脚本的初始化逻辑会全部落空。
+ * ============================================================ */
 
-    kserial_puts("[JS] fetch ");
-    kserial_puts(url);
-    kserial_puts("\n");
+#define JSDOM_SCRIPT_QUEUE 8
+#define JSDOM_SCRIPT_MAX   (256 * 1024)
 
-    int n = net_http_get_ex(url, buf, (int)sizeof(buf) - 1, &code, ctype,
-                            (int)sizeof(ctype), 0);
-    kserial_puts("[JS] fetch rc=");
-    {
-        char num[16];
-        int p = 0;
-        int v = n;
-        char tmp[12];
-        int q = 0;
-        if (v < 0) { kserial_puts("-"); v = -v; }
-        if (v == 0) tmp[q++] = '0';
-        while (v > 0) { tmp[q++] = (char)('0' + (v % 10)); v /= 10; }
-        while (q > 0) num[p++] = tmp[--q];
-        num[p] = '\0';
-        kserial_puts(num);
+struct JsScriptJob {
+    int used;
+    JsDomNode *node;
+    char url[512];
+    int ticket;
+};
+
+static struct JsScriptJob g_script_job[JSDOM_SCRIPT_QUEUE];
+static JsRuntime *g_script_rt;
+static struct JsDom *g_script_dom;
+static int g_script_pending;
+static int g_script_ready_sent;
+static char g_script_buf[JSDOM_SCRIPT_MAX];
+
+static void run_script_code(JsRuntime *rt, const char *name,
+                            const char *code, int len) {
+    int rc = js_eval(rt, code, len);
+    if (rc == 0) return;
+
+    /* 在错误前加上脚本文件名，便于定位 */
+    char msg[220];
+    int p = 0;
+    const char *base = name;
+    for (int i = 0; name[i]; i++) {
+        if (name[i] == '/') base = name + i + 1;
     }
-    kserial_puts("\n");
+    for (int i = 0; base[i] && p < 60; i++) msg[p++] = base[i];
+    msg[p++] = ':';
+    msg[p++] = ' ';
+    const char *err = js_last_error(rt);
+    for (int i = 0; err[i] && p < (int)sizeof(msg) - 1; i++) msg[p++] = err[i];
+    msg[p] = '\0';
+    js_set_error_text(rt, msg);
+    JS_LOG("[JS] ");
+    JS_LOG(msg);
+    JS_LOG("\n");
+}
 
-    if (n <= 0) return 0;
-    buf[n] = '\0';
-    *out_len = n;
-    return buf;
-#else
-    (void)url;
-    return 0;
-#endif
+static void enqueue_script(JsDomNode *node, const char *url) {
+    for (int i = 0; i < JSDOM_SCRIPT_QUEUE; i++) {
+        if (g_script_job[i].used) continue;
+
+        g_script_job[i].used = 1;
+        g_script_job[i].node = node;
+        g_script_job[i].ticket = -1;
+        int p = 0;
+        while (url[p] && p < (int)sizeof(g_script_job[i].url) - 1) {
+            g_script_job[i].url[p] = url[p];
+            p++;
+        }
+        g_script_job[i].url[p] = '\0';
+        g_script_pending++;
+        return;
+    }
+
+    /* 队列满：真实页面不会有 8 个以上外链脚本；多余的直接跳过，
+     * 绝不退回同步加载——那会把主循环重新冻住。 */
+    JS_LOG("[JS] too many external scripts, skipped: ");
+    JS_LOG(url);
+    JS_LOG("\n");
 }
 
 static void run_one_script(JsRuntime *rt, JsDomNode *script) {
@@ -2659,49 +2697,27 @@ static void run_one_script(JsRuntime *rt, JsDomNode *script) {
         char url[512];
         resolve_script_url(src_attr, url, (int)sizeof(url));
 
-        int n = 0;
-        char *code = fetch_script_text(url, &n);
-        if (!code || n <= 0) {
-            char msg[256];
-            int p = 0;
-            const char *prefix = "Failed to load script: ";
-            for (int i = 0; prefix[i] && p < (int)sizeof(msg) - 2; i++) {
-                msg[p++] = prefix[i];
-            }
-            for (int i = 0; url[i] && p < (int)sizeof(msg) - 1; i++) {
-                msg[p++] = url[i];
-            }
-            msg[p] = '\0';
-            js_set_error_text(rt, msg);
-            rt->error_count++;
-            JS_LOG("[JS] ");
-            JS_LOG(msg);
-            JS_LOG("\n");
-            return;
+#ifdef JS_HOST_TEST
+        /* 宿主测试没有网络：保持"加载失败"语义 */
+        char msg[256];
+        int p = 0;
+        const char *prefix = "Failed to load script: ";
+        for (int i = 0; prefix[i] && p < (int)sizeof(msg) - 2; i++) {
+            msg[p++] = prefix[i];
         }
-
-        int rc = js_eval(rt, code, n);
-        if (rc != 0) {
-            /* 在错误前加上脚本文件名，便于定位 */
-            char msg[220];
-            int p = 0;
-            const char *name = url;
-            for (int i = 0; url[i]; i++) {
-                if (url[i] == '/') name = url + i + 1;
-            }
-            for (int i = 0; name[i] && p < 60; i++) msg[p++] = name[i];
-            msg[p++] = ':';
-            msg[p++] = ' ';
-            const char *err = js_last_error(rt);
-            for (int i = 0; err[i] && p < (int)sizeof(msg) - 1; i++) {
-                msg[p++] = err[i];
-            }
-            msg[p] = '\0';
-            js_set_error_text(rt, msg);
-            JS_LOG("[JS] ");
-            JS_LOG(msg);
-            JS_LOG("\n");
+        for (int i = 0; url[i] && p < (int)sizeof(msg) - 1; i++) {
+            msg[p++] = url[i];
         }
+        msg[p] = '\0';
+        js_set_error_text(rt, msg);
+        rt->error_count++;
+        JS_LOG("[JS] ");
+        JS_LOG(msg);
+        JS_LOG("\n");
+#else
+        /* 下载交给后台任务，执行由 js_dom_script_tick 按 DOM 顺序推进 */
+        enqueue_script(script, url);
+#endif
         return;
     }
 
@@ -2721,16 +2737,117 @@ static void run_scripts_walk(JsRuntime *rt, JsDomNode *n) {
     for (JsDomNode *c = n->first; c; c = c->next) run_scripts_walk(rt, c);
 }
 
-void js_run_scripts(JsRuntime *rt, struct JsDom *dom) {
-    if (!rt || !dom) return;
-
-    run_scripts_walk(rt, dom->root);
-
+static void dispatch_ready_events(JsRuntime *rt, struct JsDom *dom) {
     JsString *dcl = js_string_new_ascii(rt, "DOMContentLoaded");
     js_dom_dispatch(rt, dcl, dom->root);
 
     JsString *load = js_string_new_ascii(rt, "load");
     js_dom_dispatch_window(rt, load);
     js_dom_dispatch(rt, load, dom->root);
+}
+
+void js_run_scripts(JsRuntime *rt, struct JsDom *dom) {
+    if (!rt || !dom) return;
+
+    /* 新页面：把上一页还没下载完的脚本请求全部退回队列 */
+    for (int i = 0; i < JSDOM_SCRIPT_QUEUE; i++) {
+        if (g_script_job[i].used && g_script_job[i].ticket >= 0) {
+            net_async_release(g_script_job[i].ticket);
+        }
+        g_script_job[i].used = 0;
+        g_script_job[i].ticket = -1;
+        g_script_job[i].node = 0;
+        g_script_job[i].url[0] = '\0';
+    }
+    g_script_rt = rt;
+    g_script_dom = dom;
+    g_script_pending = 0;
+    g_script_ready_sent = 0;
+
+    run_scripts_walk(rt, dom->root);
+
+    if (g_script_pending == 0) {
+        /* 没有外链脚本：保持原来的"立即派发"语义 */
+        dispatch_ready_events(rt, dom);
+        g_script_ready_sent = 1;
+    }
+}
+
+/* 每帧推进一次外链脚本队列。返回 1 表示状态有推进（调用方应刷新
+ * DOM 序列化结果并重绘），返回 0 表示无事可做。 */
+int js_dom_script_tick(JsRuntime *rt, struct JsDom *dom) {
+#ifdef JS_HOST_TEST
+    (void)rt;
+    (void)dom;
+    return 0;
+#else
+    if (!rt || !dom) return 0;
+    if (rt != g_script_rt || dom != g_script_dom) return 0;
+
+    if (g_script_pending == 0) {
+        if (g_script_ready_sent) return 0;
+        g_script_ready_sent = 1;
+        dispatch_ready_events(rt, dom);
+        return 1;
+    }
+
+    for (int i = 0; i < JSDOM_SCRIPT_QUEUE; i++) {
+        struct JsScriptJob *j = &g_script_job[i];
+        if (!j->used) continue;
+
+        if (j->ticket < 0) {
+            j->ticket = net_async_submit(NET_ASYNC_GET, j->url, 0, 0,
+                                         g_script_buf,
+                                         (int)sizeof(g_script_buf) - 1, 0);
+            if (j->ticket < 0) return 0;   /* 请求队列满：下一帧再试 */
+            return 0;                      /* 串行：一次只推进一个请求 */
+        }
+
+        int st = net_async_state(j->ticket);
+        if (st == NET_ASYNC_PENDING || st == NET_ASYNC_RUNNING) return 0;
+
+        int code = 0;
+        int len = 0;
+        uint32_t total = 0;
+        net_async_take(j->ticket, &code, &len, &total);
+
+        char url_copy[512];
+        int p = 0;
+        while (j->url[p] && p < (int)sizeof(url_copy) - 1) {
+            url_copy[p] = j->url[p];
+            p++;
+        }
+        url_copy[p] = '\0';
+
+        j->ticket = -1;
+        j->used = 0;
+        if (g_script_pending > 0) g_script_pending--;
+
+        if (len <= 0) {
+            char msg[300];
+            int q = 0;
+            const char *prefix = "Failed to load script: ";
+            for (int k = 0; prefix[k] && q < (int)sizeof(msg) - 2; k++) {
+                msg[q++] = prefix[k];
+            }
+            for (int k = 0; url_copy[k] && q < (int)sizeof(msg) - 1; k++) {
+                msg[q++] = url_copy[k];
+            }
+            msg[q] = '\0';
+            js_set_error_text(rt, msg);
+            rt->error_count++;
+            JS_LOG("[JS] ");
+            JS_LOG(msg);
+            JS_LOG("\n");
+            return 1;
+        }
+
+        g_script_buf[len] = '\0';
+        run_script_code(rt, url_copy, g_script_buf, len);
+        return 1;
+    }
+
+    return 0;
+#endif
 }
 

@@ -24,6 +24,11 @@ void gui_request_redraw_all(void);
  * 自动居中并夹在可用桌面内。窗口尚未打开时同时完成打开与聚焦。 */
 void gui_slyz_resize_window(int win, int w, int h);
 
+/* 原生应用窗口（WIN_EXTERNAL）内容区的屏幕矩形。
+ * 返回 1 = 窗口已打开且矩形有效，0 = 当前没有托管窗口。
+ * 供 gui_pe.c 在"指令流模式"下把文字画进正确的内容区。 */
+int gui_ext_content_bounds(int *x, int *y, int *w, int *h);
+
 /* 按扩展名打开文件：.mp3 -> 媒体播放器，SLYZ 程序 -> 应用窗口，
  * 其他文本 -> 编辑器。返回占用的窗口 id，失败返回 -1。
  * 供 SLYZ 的 os.open() 与桌面/文件管理器共用。 */

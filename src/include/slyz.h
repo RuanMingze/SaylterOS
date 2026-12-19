@@ -197,6 +197,12 @@
 #define SLE_SYS_UI_PRESENT     57u /* ()           布局 + 绘制 + 取事件 */
 #define SLE_SYS_UI_SET         58u /* (id, text)   更新控件文本，0 成功 */
 #define SLE_SYS_UI_GET         59u /* (id)         读取控件文本 */
+/* 侧边导航/分页所需：show 控制控件显隐（会触发重排），value 设置
+ * 选中态（button 的 value > 0 渲染为选中样式）。 */
+#define SLE_SYS_UI_SHOW        66u /* (id, on)     显示/隐藏控件，0 成功 */
+#define SLE_SYS_UI_VALUE       67u /* (id, v)      设置控件值，0 成功 */
+/* 当前登录用户：配置管理器等 root 专属功能用它判断权限。 */
+#define SLE_SYS_UID            68u /* ()           当前 uid，0 = root */
 
 #define SLE_SYS_EXEC        50u  /* (cmdline)      shell 执行，返回退出码 */
 #define SLE_SYS_EXIT        51u  /* (code)         立即结束程序 */
@@ -269,6 +275,36 @@
 #define SLE_SYS_IMG_DRAW_SCALED  97u  /* (handle, x, y, w, h)  */
 #define SLE_SYS_IMG_DRAW_CIRCLE  98u  /* (handle, cx, cy, r)   */
 #define SLE_SYS_IMG_FREE         99u  /* (handle)              */
+
+/* ---------- 版本信息（128 起：100-127 已被内置函数占用） ----------
+ * winver / slyzver 需要展示系统版本、内部构建号与版权文案。
+ * 这些值必须只有一个来源（saylter_version.h），应用通过本调用读取，
+ * 禁止在脚本里写死，否则换工作树变种时会漏改。 */
+#define SLE_SYS_VER_INFO         128u  /* (key) -> 字符串；未知 key 返回 "" */
+
+/* 固定尺寸窗口：win.fixed(on)。禁止边缘缩放与最大化，
+ * 用于 winver 这类按内容排版的对话框。 */
+#define SLE_SYS_WIN_FIXED        129u  /* (on) -> 0 */
+
+/* ---------- 网络授时（设置 -> 日期与时间） ----------
+ * 校时在独立内核任务里执行，脚本只提交与轮询，界面不会被
+ * DNS/UDP 的等待冻住。
+ *   sync_start(server)  0 已启动 / -1 正在运行 / -2 网络未就绪 / -3 无任务槽
+ *   sync_poll()         0 进行中 / 1 成功 / 负值错误码
+ *   time_local()        [年, 月, 日, 时, 分, 秒, 星期(0=周日)]，失败返回 nil
+ */
+#define SLE_SYS_TIME_SYNC_START  130u  /* (server) -> int */
+#define SLE_SYS_TIME_SYNC_POLL   131u  /* ()       -> int */
+#define SLE_SYS_TIME_LOCAL       132u  /* ()       -> 数组或 nil */
+
+/* SLE_SYS_VER_INFO 的 key */
+#define SLE_VER_PRODUCT          1   /* 产品名，如 "SaylterOS" */
+#define SLE_VER_VERSION          2   /* 对外版本，SAYLTER_VERSION */
+#define SLE_VER_BUILD_NUMBER     3   /* 内部构建号，SAYLTER_BUILD_NUMBER */
+#define SLE_VER_ARCH             4   /* 架构，如 "x86_64" */
+#define SLE_VER_EDITION          5   /* 版本分支，如 "家庭版" */
+#define SLE_VER_COPYRIGHT        6   /* 版权行 */
+#define SLE_VER_LICENSE_NOTE     7   /* 许可声明段落 */
 
 /* SLE_SYS_INFO 的 key */
 #define SLE_INFO_MEM_TOTAL     1

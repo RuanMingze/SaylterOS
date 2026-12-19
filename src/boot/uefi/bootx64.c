@@ -400,6 +400,7 @@ typedef struct __attribute__((packed)) {
 
 extern void isr_default(void);
 extern void isr_timer(void);
+extern void isr_yield(void);
 extern void isr_keyboard(void);
 extern void isr_sci(void);
 extern void isr_spurious(void);
@@ -430,6 +431,9 @@ static void idt_init(void) {
     }
     idt_set(14, (UINT64)(UINTN)&isr_exc14, cs);
     idt_set(0x20, (UINT64)(UINTN)&isr_timer, cs);
+    /* 向量 0x81：内核用 int $0x81 主动让出，与时钟中断共用
+     * 同一套寄存器现场保存/恢复出口。 */
+    idt_set(0x81, (UINT64)(UINTN)&isr_yield, cs);
     idt_set(0x21, (UINT64)(UINTN)&isr_keyboard, cs);
     idt_set(0x29, (UINT64)(UINTN)&isr_sci, cs);
     idt_set(0xF0, (UINT64)(UINTN)&isr_ipi, cs);

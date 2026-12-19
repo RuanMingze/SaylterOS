@@ -37,6 +37,12 @@ static uint32_t back_pitch_bytes = 0;   /* 每行 stride (字节) */
  * 拖窗口与整屏刷新上，因此默认关闭，可用 `ttyfont smooth` 打开。 */
 static int g_smooth_text = 0;
 
+/* 是否已经因为"扫描输出被 GPU 接管"而自动打开平滑字体。
+ * 只自动执行一次：用户之后用 ttyfont 手动切换，不再被覆盖。 */
+static int g_smooth_auto_done = 0;
+
+extern void kserial_puts(const char *s);
+
 void vbe_set_smooth_text(int on) {
     g_smooth_text = on ? 1 : 0;
 }
@@ -340,12 +346,24 @@ void vbe_swap(void) {
 /* ---- 脏矩形：只 blit 一个矩形区域 ---- */
 void vbe_swap_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     if (!vbe_is_enabled()) return;
+
+    /* GPU 后端降级后需要一次整屏 CPU 重画：virtio 的扫描输出已经
+     * 交还 VGA，屏幕上是 GPU 接管前的旧内容，只补当前脏矩形会在
+     * 画面上留下明显的断层。整屏重画一次，之后恢复按矩形刷新。 */
+    if (gpu_take_full_swap_request()) {
+        vbe_swap();
+        return;
+    }
+
     if ((uint32_t)x + w > vbe_current.width) w = (uint16_t)(vbe_current.width - x);
     if ((uint32_t)y + h > vbe_current.height) h = (uint16_t)(vbe_current.height - y);
     if (w == 0 || h == 0) return;
 
-    /* 大面积脏矩形交给 GPU 的 XY_SRC_COPY_BLT；失败自动回退 */
-    if ((uint32_t)w * (uint32_t)h >= VBE_GPU_MIN_PIXELS) {
+    /* 大面积脏矩形交给 GPU 的 XY_SRC_COPY_BLT；失败自动回退。
+     * virtio 扫描输出激活时 CPU 写 LFB 不再显示，所以小矩形也必须
+     * 走 GPU——此时 GPU 是不可替代的呈现通路，不是可选的加速。 */
+    if ((uint32_t)w * (uint32_t)h >= VBE_GPU_MIN_PIXELS ||
+        gpu_scanout_active()) {
         if (gpu_copy_rect(x, y, w, h) == 0) return;
     }
 
@@ -927,8 +945,87 @@ static inline volatile uint32_t *fb_ptr(uint16_t x, uint16_t y) {
                                  (uint32_t)x * 4u);
 }
 
+/* ---- GPU 扫描输出激活时的终端呈现 ----
+ * virtio-vga 一旦 SET_SCANOUT 就永久离开 VGA 兼容模式，CPU 直写
+ * LFB 不再显示。此时把 vbe_fb_* 的绘制目标改成 backbuffer，累积
+ * 脏矩形；tty 的 gfx_present() 在合适的粒度调 vbe_fb_present()，
+ * 一次 GPU transfer+flush 把整块脏区送上屏。
+ *
+ * 没有 GPU 时 fb_gpu_mode() 恒为 0，所有函数保持原来的直写 LFB
+ * 路径，行为与之前完全一致。 */
+static int      fb_dirty;
+static uint16_t fb_dx0, fb_dy0, fb_dx1, fb_dy1;
+
+static inline int fb_gpu_mode(void) {
+    return gpu_scanout_active();
+}
+
+static void fb_mark_dirty(int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    int x1 = x + w;
+    int y1 = y + h;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x1 > (int)vbe_current.width) x1 = (int)vbe_current.width;
+    if (y1 > (int)vbe_current.height) y1 = (int)vbe_current.height;
+    if (x >= x1 || y >= y1) {
+        return;
+    }
+
+    if (!fb_dirty) {
+        fb_dx0 = (uint16_t)x;
+        fb_dy0 = (uint16_t)y;
+        fb_dx1 = (uint16_t)x1;
+        fb_dy1 = (uint16_t)y1;
+        fb_dirty = 1;
+        return;
+    }
+
+    if (x < (int)fb_dx0) fb_dx0 = (uint16_t)x;
+    if (y < (int)fb_dy0) fb_dy0 = (uint16_t)y;
+    if (x1 > (int)fb_dx1) fb_dx1 = (uint16_t)x1;
+    if (y1 > (int)fb_dy1) fb_dy1 = (uint16_t)y1;
+}
+
+/* 把累积的脏矩形一次性交给 GPU 上屏。
+ * 没有脏区时是空操作；非 GPU 模式下 fb_dirty 永远为 0。 */
+void vbe_fb_present(void) {
+    if (!fb_dirty) {
+        return;
+    }
+    fb_dirty = 0;
+    vbe_swap_rect(fb_dx0, fb_dy0,
+                  (uint16_t)(fb_dx1 - fb_dx0),
+                  (uint16_t)(fb_dy1 - fb_dy0));
+
+    /* virtio-gpu 的扫描输出是在"第一次真正上屏"时才接管的，所以
+     * gpu_start() 返回时 gpu_scanout_active() 还是 0。把平滑字体的
+     * 自动切换挂在接管发生的那一刻，任何引导路径、任何首次刷新时机
+     * 都能命中。接管后字形合成走 GPU 上屏，抗锯齿不再额外消耗 CPU
+     * 逐像素混合；没有 GPU 时永远走不到这里，保持点阵字体。 */
+    if (!g_smooth_auto_done && gpu_scanout_active()) {
+        g_smooth_auto_done = 1;
+        if (!g_smooth_text) {
+            g_smooth_text = 1;
+            kserial_puts("[GPU] scanout taken, smooth text on\n");
+        }
+    }
+}
+
 void vbe_fb_clear(uint32_t color) {
     if (!vbe_is_enabled()) return;
+
+    if (fb_gpu_mode()) {
+        uint32_t bstride = back_pitch_bytes / 4u;
+        for (uint32_t y = 0; y < vbe_current.height; y++) {
+            fast_fill_dwords(back + y * bstride, vbe_current.width, color);
+        }
+        fb_mark_dirty(0, 0, vbe_current.width, vbe_current.height);
+        return;
+    }
+
     uint32_t stride = vbe_current.pitch / 4;
     volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)vbe_current.framebuffer;
     for (uint32_t y = 0; y < vbe_current.height; y++) {
@@ -943,6 +1040,13 @@ void vbe_fb_fill_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint32_t c
     if (!vbe_is_enabled()) return;
     if ((uint32_t)x + w > vbe_current.width) return;
     if ((uint32_t)y + h > vbe_current.height) return;
+
+    if (fb_gpu_mode()) {
+        vbe_fill_rect(x, y, w, h, color);
+        fb_mark_dirty(x, y, w, h);
+        return;
+    }
+
     uint32_t stride = vbe_current.pitch / 4;
     volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)vbe_current.framebuffer;
     for (uint16_t row = 0; row < h; row++) {
@@ -958,6 +1062,13 @@ void vbe_fb_draw_char(uint16_t cx, uint16_t cy, char c, uint32_t fg, uint32_t bg
     uint16_t py = (uint16_t)(cy * FONT16_H);
     if ((uint32_t)px + FONT16_W > vbe_current.width) return;
     if ((uint32_t)py + FONT16_H > vbe_current.height) return;
+
+    if (fb_gpu_mode()) {
+        /* 复用 backbuffer 版本：平滑字形与点阵回退都在里面 */
+        vbe_draw_char(cx, cy, c, fg, bg);
+        fb_mark_dirty(px, py, FONT16_W, FONT16_H);
+        return;
+    }
 
     /* 终端直写优先走 SlyerType 平滑字形。字形掩码由引擎按
      * (码位, 字号, 单元格) 缓存，重复字符不会重新光栅化，
@@ -1012,25 +1123,19 @@ static inline uint32_t missing_row_bits(int row) {
     return 0x80000001u;
 }
 
-int font_cjk_index(uint16_t cp) {
-    int lo = 0;
-    int hi = FONT_CJK_COUNT - 1;
-    while (lo <= hi) {
-        int mid = (lo + hi) >> 1;
-        uint16_t v = font_cjk_codes[mid];
-        if (v == cp) return mid;
-        if (v < cp) lo = mid + 1;
-        else hi = mid - 1;
-    }
-    return -1;
-}
-
 void vbe_fb_draw_cjk(uint16_t cx, uint16_t cy, uint32_t cp, uint32_t fg, uint32_t bg) {
     if (!vbe_is_enabled()) return;
     uint32_t px = (uint32_t)cx * FONT16_W;
     uint32_t py = (uint32_t)cy * FONT16_H;
     if (px + FONT_CJK_W > vbe_current.width) return;
     if (py + FONT_CJK_H > vbe_current.height) return;
+
+    if (fb_gpu_mode()) {
+        /* 复用 backbuffer 版本（平滑字形 + 点阵回退 + 缺字方框） */
+        vbe_draw_cjk_px((uint16_t)px, (uint16_t)py, cp, fg, bg);
+        fb_mark_dirty((int)px, (int)py, FONT_CJK_W, FONT_CJK_H);
+        return;
+    }
 
     /* 与 ASCII 直写一致：优先平滑字形，缺字再回退 32×32 点阵。 */
     if (cp != 0 && g_smooth_text && slyertype_available() &&
@@ -1039,10 +1144,9 @@ void vbe_fb_draw_cjk(uint16_t cx, uint16_t cy, uint32_t cp, uint32_t fg, uint32_
         return;
     }
 
-    int idx = (cp <= 0xFFFFu) ? font_cjk_index((uint16_t)cp) : -1;
+    const uint32_t *bm = font_cjk_bitmap(cp);
     for (int row = 0; row < FONT_CJK_H; row++) {
-        uint32_t bits = (idx >= 0) ? font_cjk_rows[idx][row]
-                                   : missing_row_bits(row);
+        uint32_t bits = bm ? bm[row] : missing_row_bits(row);
         volatile uint32_t *line = fb_ptr((uint16_t)px, (uint16_t)(py + row));
         if (bits == 0) {
             for (int i = 0; i < FONT_CJK_W; i++) line[i] = bg;
@@ -1068,14 +1172,13 @@ void vbe_draw_cjk_px(uint16_t x, uint16_t y, uint32_t cp, uint32_t fg, uint32_t 
         return;
     }
 
-    int idx = (cp <= 0xFFFFu) ? font_cjk_index((uint16_t)cp) : -1;
+    const uint32_t *bm = font_cjk_bitmap(cp);
     uint32_t stride = back_pitch_bytes / 4;
 
     for (int row = 0; row < FONT_CJK_H; row++) {
         int py = (int)y + row;
         if (g_clip_active && (py < g_clip_y0 || py >= g_clip_y1)) continue;
-        uint32_t bits = (idx >= 0) ? font_cjk_rows[idx][row]
-                                   : missing_row_bits(row);
+        uint32_t bits = bm ? bm[row] : missing_row_bits(row);
         uint32_t *line = back + (uint32_t)py * stride + x;
         for (int i = 0; i < FONT_CJK_W; i++) {
             int pxx = (int)x + i;
@@ -1098,8 +1201,8 @@ void vbe_draw_cjk_transparent(uint16_t x, uint16_t y, uint32_t cp, uint32_t fg) 
         return;
     }
 
-    int idx = (cp <= 0xFFFFu) ? font_cjk_index((uint16_t)cp) : -1;
-    if (idx < 0) {
+    const uint32_t *bm = font_cjk_bitmap(cp);
+    if (!bm) {
         /* 缺字：只画一个 1px 方框，保留底色 */
         for (int row = 0; row < FONT_CJK_H; row++) {
             uint32_t bits = missing_row_bits(row);
@@ -1117,7 +1220,7 @@ void vbe_draw_cjk_transparent(uint16_t x, uint16_t y, uint32_t cp, uint32_t fg) 
 
     uint32_t stride = back_pitch_bytes / 4;
     for (int row = 0; row < FONT_CJK_H; row++) {
-        uint32_t bits = font_cjk_rows[idx][row];
+        uint32_t bits = bm[row];
         if (!bits) continue;
         int py = (int)y + row;
         if (g_clip_active && (py < g_clip_y0 || py >= g_clip_y1)) continue;
@@ -1136,18 +1239,51 @@ void vbe_fb_scroll_up(uint16_t pixel_rows, uint32_t fill_color) {
         vbe_fb_clear(fill_color);
         return;
     }
+
+    if (fb_gpu_mode()) {
+        uint32_t bstride = back_pitch_bytes / 4u;
+        uint32_t width = vbe_current.width;
+        uint32_t height = vbe_current.height;
+        uint32_t rows = height - pixel_rows;
+
+        /* 步长等于宽度时整屏在内存里连续，一次搬完；否则逐行。
+         * 5.6MB 的整屏搬移在 QEMU TCG 下是终端滚屏的主要成本，
+         * 真机的 SSE2 拷贝带宽足以把它压到亚毫秒级。 */
+        if (bstride == width) {
+            fast_copy_dwords(back,
+                             back + (uint32_t)pixel_rows * bstride,
+                             rows * bstride);
+        } else {
+            for (uint32_t y = 0; y < rows; y++) {
+                fast_copy_dwords(back + y * bstride,
+                                 back + (y + pixel_rows) * bstride, width);
+            }
+        }
+        for (uint32_t y = rows; y < height; y++) {
+            fast_fill_dwords(back + y * bstride, width, fill_color);
+        }
+        fb_mark_dirty(0, 0, (int)width, (int)height);
+        return;
+    }
+
     uint32_t stride = vbe_current.pitch / 4;
     uint32_t width = vbe_current.width;
     uint32_t height = vbe_current.height;
     volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)vbe_current.framebuffer;
     uint32_t rows = height - pixel_rows;
 
-    /* 滚动是每行一次整行搬运：rep movsq 把 1600×1200 的整屏滚动
-     * 从数百万条逐像素 load/store 降到一次线性拷贝。 */
-    for (uint32_t y = 0; y < rows; y++) {
-        fast_copy_dwords(fb + y * stride,
-                         (const uint32_t *)(uintptr_t)(fb + (y + pixel_rows) * stride),
-                         width);
+    /* 直写 LFB 的滚动同样按"整屏连续一次搬"处理：
+     * 步长等于宽度时 1600×900 的屏幕在显存里就是一段连续内存。 */
+    if (stride == width) {
+        fast_copy_dwords(fb,
+                         (const uint32_t *)(uintptr_t)(fb + (uint32_t)pixel_rows * stride),
+                         rows * stride);
+    } else {
+        for (uint32_t y = 0; y < rows; y++) {
+            fast_copy_dwords(fb + y * stride,
+                             (const uint32_t *)(uintptr_t)(fb + (y + pixel_rows) * stride),
+                             width);
+        }
     }
     for (uint32_t y = rows; y < height; y++) {
         fast_fill_dwords((uint32_t *)(uintptr_t)(fb + y * stride), width, fill_color);

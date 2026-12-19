@@ -98,6 +98,7 @@ void vbe_draw_text_px(uint16_t x, uint16_t y, const char *s, uint32_t fg, uint32
 
 /* ---- UTF-8 / 中文 ----
  * ASCII 占 16×32，汉字占 32×32（一个字占两个字符格）。
+ * 点阵来自外置字库 system\fonts\saylter-han.sfont（见 font_cjk.h），
  * 未收录的字画 1px 空心方框，明确表示缺字。 */
 int  font_cjk_index(uint16_t cp);   /* 字库下标，未收录返回 -1 */
 uint16_t vbe_utf8_width_px(const char *s);
@@ -116,6 +117,13 @@ void vbe_fb_fill_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint32_t c
 void vbe_fb_draw_char(uint16_t cx, uint16_t cy, char c, uint32_t fg, uint32_t bg);
 void vbe_fb_draw_cjk(uint16_t cx, uint16_t cy, uint32_t cp, uint32_t fg, uint32_t bg);
 void vbe_fb_scroll_up(uint16_t pixel_rows, uint32_t fill_color);
+
+/* 把 vbe_fb_* 累积的脏矩形一次性上屏。
+ * 无 GPU 时是空操作（直写 LFB 已经生效）；virtio 扫描输出激活时
+ * 由 tty 的 gfx_present() 调用，合并成一次 GPU transfer+flush。
+ * 调用方应在一次完整的终端刷新（一行输出、一次滚动、一次清屏）
+ * 之后调用，而不是每个字符调用。 */
+void vbe_fb_present(void);
 
 /* 状态 */
 uint8_t vbe_is_enabled(void);

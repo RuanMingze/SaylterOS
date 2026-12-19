@@ -1098,6 +1098,40 @@ int vm_map_page(uint64_t pml4_phys, uint64_t va, uint32_t phys, uint64_t flags) 
     return 1;
 }
 
+uint32_t vm_unmap_user_page(uint64_t pml4_phys, uint64_t va) {
+    if (!pml4_phys || (va >> 47) != 0) {
+        return 0;
+    }
+
+    uint32_t i4 = (uint32_t)((va >> 39) & 0x1FFull);
+    if (i4 == 0) return 0;
+
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)pml4_phys;
+    if ((pml4[i4] & VM_PTE_PRESENT) == 0) return 0;
+
+    uint32_t i3 = (uint32_t)((va >> 30) & 0x1FFull);
+    uint64_t *pdpt = (uint64_t *)(uintptr_t)(pml4[i4] & VM_PTE_ADDR_MASK);
+    if ((pdpt[i3] & VM_PTE_PRESENT) == 0) return 0;
+
+    uint32_t i2 = (uint32_t)((va >> 21) & 0x1FFull);
+    uint64_t *pd = (uint64_t *)(uintptr_t)(pdpt[i3] & VM_PTE_ADDR_MASK);
+    if ((pd[i2] & VM_PTE_PRESENT) == 0) return 0;
+    /* 用户窗口不允许 2MB 大页，出现即说明页表被外部改过，直接拒绝。 */
+    if (pd[i2] & 0x80ull) return 0;
+
+    uint32_t i1 = (uint32_t)((va >> 12) & 0x1FFull);
+    uint64_t *pt = (uint64_t *)(uintptr_t)(pd[i2] & VM_PTE_ADDR_MASK);
+    if ((pt[i1] & VM_PTE_PRESENT) == 0) return 0;
+
+    uint32_t phys = (uint32_t)(pt[i1] & VM_PTE_FRAME_MASK);
+    pt[i1] = 0;
+
+    if (vm_current_cr3() == pml4_phys) {
+        vm_flush_page(va);
+    }
+    return phys;
+}
+
 int vm_user_page_present(uint64_t pml4_phys, uint64_t va) {
     if (!pml4_phys || (va >> 47) != 0) {
         return 0;

@@ -57,6 +57,15 @@ int  usb_kbd_init(void);
 int  usb_kbd_poll_report(uint8_t *out8);
 int  usb_kbd_present(void);
 
+/* ---- USB HID 启动鼠标（与键盘共用同一个 xHCI 控制器） ----
+ * usb_mouse_poll_report() 非阻塞：有新报告返回 1，并把 4 字节写入
+ * out（按键位 / dx / dy / 滚轮）。dx 向右为正，dy 向上为正，
+ * 上层负责把 dy 取反成屏幕坐标。
+ * 与键盘共用事件环，内部按槽位分派，两者不会互抢完成事件。 */
+int  usb_mouse_init(void);
+int  usb_mouse_poll_report(uint8_t *out, int *len_out);
+int  usb_mouse_present(void);
+
 #ifdef __cplusplus
 }
 #endif

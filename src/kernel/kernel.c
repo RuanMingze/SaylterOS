@@ -12,10 +12,13 @@
 #include "vbe.h"
 #include "ui.h"
 #include "gpu.h"
+#include "sgds.h"
 #include "blk.h"
 #include "smp.h"
 #include "debug.h"
 #include "boot_screen.h"
+#include "clock.h"
+#include "sched.h"
 
 /* linker.ld 定义的 BSS 边界 */
 extern char _bss_start[];
@@ -159,12 +162,21 @@ void _bss_init(void) {
 }
 
 void kernel_main(void) {
+    /* 调度回调槽必须先清空：UEFI 引导时 pm.asm 没有运行过，
+     * 低地址槽里是固件残留，IRQ0 万一提前到来会 call 到随机地址。 */
+    sched_early_init();
+
     /* --- 初始化 COM1 串口（QEMU serial log） --- */
     outb(0x3F8 + 3, 0x80);   /* DLAB on */
     outb(0x3F8 + 0, 115200 / 9600);    /* 9600 baud low */
     outb(0x3F8 + 1, 0);                /* 9600 baud high */
     outb(0x3F8 + 3, 0x03);   /* DLAB off, 8N1 */
     outb(0x3F8 + 1, 0x00);   /* interrupts off */
+
+    /* 校准 TSC 必须在 PIT 被重编程为 1 kHz 之前完成：
+     * 此时通道 0 还是 BIOS 留下的 65536 分频（约 55 ms 一圈），
+     * 校准循环有最宽裕的采样窗口。之后所有计时都只依赖 TSC。 */
+    clock_init();
 
     /* 启动图形栈：VBE → GPU → 文本控制台。
      * 屏幕输出随后静音，内核日志只走串口，屏幕上只保留图形启动画面。 */
@@ -222,6 +234,20 @@ void kernel_main(void) {
      * printk（tty 已就绪）。硬件不存在或自测失败时 gpu_start 直接
      * 返回 0，图形栈继续走原来的 CPU 路径。 */
     gpu_start();
+    /* 扫描输出由 GPU 接管后，终端与界面的字形合成都通过 GPU 上屏，
+     * 抗锯齿（平滑）字体不再额外消耗 CPU 逐像素混合，默认打开。
+     * 没有 GPU 扫描输出时保持点阵字体：CPU 直写 LFB 的路径下平滑
+     * 字形要回读背景做混合，反而更慢。用户仍可用 ttyfont 命令覆盖。 */
+    if (gpu_scanout_active()) {
+        vbe_set_smooth_text(1);
+    }
+    /* 诊断：确认后端选择、扫描输出接管与字体模式。这行只走串口，
+     * 屏幕上不显示，便于无人值守启动时远程核对。 */
+    printk("[GPU] scanout=%d smooth=%d\n",
+           (int)gpu_scanout_active(), vbe_smooth_text());
+    /* SGDS 的启动公告必须排在 gpu_start() 之后：在它之前后端还没自测，
+     * 状态机只会读出 disabled，那是假象。这行只走串口。 */
+    sgds_core_init();
     boot_screen_stage("Initializing graphics", 40);
 
     /* --- 块设备后端：USB xHCI MSC 优先，失败回退 ATA PIO ---

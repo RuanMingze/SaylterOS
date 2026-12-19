@@ -24,6 +24,32 @@
 #include "saylter_version.h"
 #include "process.h"
 #include "svc_proto.h"
+#include "clock.h"
+#include "smp.h"
+#include "task.h"
+#include "sched.h"
+#include "tty.h"
+
+/* ============================================================
+ * 等待切片
+ * ------------------------------------------------------------
+ * 协议栈是轮询式的，等待循环过去是"死转"：虽然 IRQ0 抢占能把
+ * CPU 抢走，但那一毫秒里别的任务拿不到整段可用的时间，GUI 的
+ * 帧节奏会被切成碎片。这里统一改成"主动阻塞 1ms 再回来"：
+ *
+ *   - 后台任务（浏览器异步请求、NTP）等待时，CPU 完整地还给 GUI；
+ *   - 没有其它就绪任务时，sched_block 退化成一次普通让出，不会
+ *     把自己永久挂起（见 sched_switch_from_irq 的状态回退）；
+ *   - 调度器尚未初始化时 task_current() 返回 0，sched_block 直接
+ *     返回，早期启动阶段的调用行为不变。
+ *
+ * 为什么是 1ms：接收环 32 个描述符，QEMU 与实体千兆网卡在 1ms
+ * 内积压的报文远小于环容量，不存在丢包风险；再长就会拖慢握手。
+ * ============================================================ */
+
+static void net_wait_slice(void) {
+    sched_block(SCHED_WAIT_NET, 1u);
+}
 
 /* ============================================================
  * 基础工具
@@ -57,19 +83,13 @@ static inline uint32_t net_bswap32(uint32_t v) {
 #define net_ntohl32 net_bswap32
 
 /* ============================================================
- * 时间基准：PIT 校准 TSC
+ * 时间基准：统一时钟（clock.c，TSC 校准）
  * ------------------------------------------------------------
- * PIT 通道 0 只有 16 位递减计数器（默认分频下约 55ms 回绕一次），
- * 直接用它记时会在长时间不采样时丢圈。这里用 PIT 做一次性校准，
- * 之后全部依赖 TSC 的单调递增。校准窗口 20ms，QEMU 与真机的
- * TSC 在长模式下都可用；-mno-sse 不影响 rdtsc。
+ * 这里原先自己用 PIT 校准一份 TSC，与 clock.c 是同一逻辑的两份拷贝。
+ * 抢占式调度把 PIT 改成 1 kHz 之后，重复校准既多余又会在第一次
+ * 调用时多阻塞 20 ms。现在全内核只有一个时间基准。
+ * net_rdtsc 保留：生成 DNS 源端口与 TCP 初始序列号需要随机源。
  * ============================================================ */
-
-#define NET_PIT_HZ 1193182u
-
-static uint64_t g_tsc_base = 0;
-static uint64_t g_tsc_per_ms = 0;
-static int      g_time_ready = 0;
 
 static inline uint64_t net_rdtsc(void) {
     uint32_t lo;
@@ -78,45 +98,16 @@ static inline uint64_t net_rdtsc(void) {
     return ((uint64_t)hi << 32) | (uint64_t)lo;
 }
 
-static uint16_t net_pit_latch(void) {
-    outb(0x43, 0x00);          /* latch channel 0 */
-    uint8_t lo = inb(0x40);
-    uint8_t hi = inb(0x40);
-    return (uint16_t)(((uint16_t)hi << 8) | (uint16_t)lo);
-}
-
 static void net_time_init(void) {
-    if (g_time_ready) return;
-
-    uint16_t last = net_pit_latch();
-    uint32_t ticks = 0;
-    uint64_t start = net_rdtsc();
-
-    /* 累计 20ms 的 PIT 滴答。循环体本身很快（每次几微秒），
-     * 远小于 16 位计数器 55ms 的回绕周期，不会漏圈。 */
-    while (ticks < (NET_PIT_HZ / 50u)) {
-        uint16_t cur = net_pit_latch();
-        ticks += (uint16_t)(last - cur);
-        last = cur;
-    }
-
-    uint64_t delta = net_rdtsc() - start;
-    g_tsc_per_ms = delta / 20u;
-    if (g_tsc_per_ms == 0) g_tsc_per_ms = 1;
-    g_tsc_base = net_rdtsc();
-    g_time_ready = 1;
+    clock_init();
 }
 
 uint32_t net_now_ms(void) {
-    if (!g_time_ready) net_time_init();
-    return (uint32_t)((net_rdtsc() - g_tsc_base) / g_tsc_per_ms);
+    return clock_ms();
 }
 
 uint32_t net_now_us(void) {
-    if (!g_time_ready) net_time_init();
-    /* 先乘 1000 再除：g_tsc_per_ms 通常是几十万量级，
-     * 这样在几百毫秒的差值范围内不会溢出 64 位。 */
-    return (uint32_t)(((net_rdtsc() - g_tsc_base) * 1000ull) / g_tsc_per_ms);
+    return clock_us();
 }
 
 /* ============================================================
@@ -397,6 +388,32 @@ static uint8_t g_udp_pkt[1600];
 static uint8_t g_tcp_pkt[1600];
 static uint8_t g_dns_query[512];
 static uint8_t g_dns_reply[512];
+
+/* ============================================================
+ * SNTP 授时状态
+ * ------------------------------------------------------------
+ * 校时放在独立任务里跑（DNS + UDP 往返最长几秒），GUI 主循环只
+ * 轮询状态，不参与等待，鼠标不会被冻住。
+ * g_ntp_reply 由网卡中断后的 poll 路径（udp_handle）填充，
+ * 任务侧只读校验标志，因此不需要额外的锁。
+ * ============================================================ */
+enum {
+    NTP_PHASE_IDLE = 0,
+    NTP_PHASE_RUNNING,
+    NTP_PHASE_OK
+};
+
+static volatile int      g_ntp_phase = NTP_PHASE_IDLE;
+static volatile int      g_ntp_code;
+static volatile int64_t  g_ntp_unix;
+static volatile int      g_ntp_rtt_ms;
+static volatile uint16_t g_ntp_local_port;
+static volatile uint32_t g_ntp_src_ip;
+static volatile int      g_ntp_reply_ok;
+static volatile int      g_ntp_task_on;
+static uint8_t           g_ntp_reply[128];
+static char              g_ntp_primary[128];
+static char              g_ntp_used[128];
 
 static inline uint32_t e1000_read(uint32_t off) {
     return g_mmio[off >> 2];
@@ -1205,6 +1222,61 @@ static int      g_dns_waiting = 0;
 static int      g_dns_ok = 0;
 static uint32_t g_dns_result = 0;
 
+/* DNS 诊断与 CNAME 跟随：
+ *   g_dns_cname  最近一次响应里的 CNAME 目标名（空表示没有）；
+ *   g_dns_rcode  响应码；g_dns_ancount 答案数；g_dns_first_type 首答案类型。
+ * 这几个值只在失败时用于串口定位，不参与正常解析。 */
+static char     g_dns_cname[128];
+static int      g_dns_rcode = 0;
+static int      g_dns_ancount = 0;
+static int      g_dns_first_type = 0;
+
+/* DNS 结果缓存（60 秒）。同域多资源请求复用解析结果，
+ * 避免每个脚本/图片都付一次 DNS 往返。 */
+struct DnsCacheEntry {
+    char     host[96];
+    uint32_t ip;
+    uint32_t stamp;
+};
+#define DNS_CACHE_N 12
+static struct DnsCacheEntry g_dns_cache[DNS_CACHE_N];
+static int g_dns_cache_n = 0;
+
+static void dns_cache_store(const char *host, uint32_t ip) {
+    if (!host || !host[0] || ip == 0) return;
+
+    int slot = -1;
+    for (int i = 0; i < g_dns_cache_n; i++) {
+        int same = 1;
+        for (int k = 0; ; k++) {
+            if (host[k] != g_dns_cache[i].host[k]) { same = 0; break; }
+            if (host[k] == '\0') break;
+            if (k >= (int)sizeof(g_dns_cache[i].host) - 1) { same = 0; break; }
+        }
+        if (same) { slot = i; break; }
+    }
+    if (slot < 0) {
+        if (g_dns_cache_n < DNS_CACHE_N) {
+            slot = g_dns_cache_n++;
+        } else {
+            /* 满了淘汰最旧的一条 */
+            slot = 0;
+            for (int i = 1; i < DNS_CACHE_N; i++) {
+                if (g_dns_cache[i].stamp < g_dns_cache[slot].stamp) slot = i;
+            }
+        }
+    }
+
+    int k = 0;
+    while (host[k] && k < (int)sizeof(g_dns_cache[slot].host) - 1) {
+        g_dns_cache[slot].host[k] = host[k];
+        k++;
+    }
+    g_dns_cache[slot].host[k] = '\0';
+    g_dns_cache[slot].ip = ip;
+    g_dns_cache[slot].stamp = net_now_ms();
+}
+
 static int udp_send(uint32_t dst_ip, uint16_t sport, uint16_t dport,
                     const uint8_t *data, uint16_t len) {
     if ((uint32_t)(sizeof(struct UdpHeader) + len) > sizeof(g_udp_pkt)) return 0;
@@ -1291,6 +1363,45 @@ static int dns_skip_name(const uint8_t *buf, uint32_t len, uint32_t *off) {
     return 0;
 }
 
+/* 把 DNS 报文里的域名解析成点分字符串。
+ * DNS 名字支持压缩指针（0xC0），CNAME 的 rdata 通常就是指向报文前面
+ * 某个名字的压缩指针，必须正确跟随，否则 CNAME 链会断掉。 */
+static int dns_read_name(const uint8_t *buf, uint32_t len, uint32_t off,
+                         char *out, int cap) {
+    int o = 0;
+    int jumps = 0;
+
+    if (!out || cap < 2) return 0;
+    out[0] = '\0';
+
+    for (;;) {
+        if (off >= len) return 0;
+        uint8_t c = buf[off];
+
+        if (c == 0) break;
+
+        if ((c & 0xC0u) == 0xC0u) {
+            if (off + 1u >= len) return 0;
+            uint32_t ptr = (uint32_t)(((uint32_t)(c & 0x3Fu) << 8) | buf[off + 1u]);
+            if (++jumps > 8) return 0;
+            off = ptr;
+            continue;
+        }
+        if ((c & 0xC0u) != 0) return 0;
+
+        uint32_t l = c;
+        if (off + 1u + l > len) return 0;
+        if (o > 0 && o < cap - 1) out[o++] = '.';
+        for (uint32_t i = 0; i < l; i++) {
+            if (o < cap - 1) out[o++] = (char)buf[off + 1u + i];
+        }
+        off += 1u + l;
+    }
+
+    out[o] = '\0';
+    return o > 0;
+}
+
 static int dns_parse_reply(const uint8_t *buf, uint32_t len, uint16_t expect_id,
                            uint32_t *ip_out) {
     if (len < 12) return 0;
@@ -1299,10 +1410,13 @@ static int dns_parse_reply(const uint8_t *buf, uint32_t len, uint16_t expect_id,
 
     uint16_t flags = (uint16_t)(((uint16_t)buf[2] << 8) | buf[3]);
     if ((flags & 0x8000u) == 0) return 0;          /* 不是响应 */
-    if ((flags & 0x000Fu) != 0) return 0;          /* RCODE != NoError */
+
+    g_dns_rcode = (int)(flags & 0x000Fu);
+    if (g_dns_rcode != 0) return 0;                /* RCODE != NoError */
 
     uint16_t qdcount = (uint16_t)(((uint16_t)buf[4] << 8) | buf[5]);
     uint16_t ancount = (uint16_t)(((uint16_t)buf[6] << 8) | buf[7]);
+    g_dns_ancount = (int)ancount;
 
     uint32_t off = 12;
     for (uint16_t i = 0; i < qdcount; i++) {
@@ -1322,6 +1436,8 @@ static int dns_parse_reply(const uint8_t *buf, uint32_t len, uint16_t expect_id,
 
         if (off + rdlen > len) return 0;
 
+        if (i == 0) g_dns_first_type = (int)type;
+
         if (type == 1u && klass == 1u && rdlen == 4u) {
             *ip_out = ((uint32_t)buf[off] << 24) |
                       ((uint32_t)buf[off + 1] << 16) |
@@ -1329,6 +1445,21 @@ static int dns_parse_reply(const uint8_t *buf, uint32_t len, uint16_t expect_id,
                       (uint32_t)buf[off + 3];
             return 1;
         }
+
+        /* CNAME：记下目标名。Cloudflare Pages 这类站点经常只回 CNAME，
+         * 必须由调用方用目标名再查一次 A 记录才能拿到地址。 */
+        if (type == 5u && klass == 1u && rdlen > 0 && g_dns_cname[0] == '\0') {
+            char nm[128];
+            if (dns_read_name(buf, len, off, nm, (int)sizeof(nm))) {
+                int k = 0;
+                while (nm[k] && k < (int)sizeof(g_dns_cname) - 1) {
+                    g_dns_cname[k] = nm[k];
+                    k++;
+                }
+                g_dns_cname[k] = '\0';
+            }
+        }
+
         off += rdlen;
     }
     return 0;
@@ -1367,6 +1498,16 @@ static void udp_handle(const uint8_t *pkt, uint16_t len, uint32_t src_ip) {
             g_dns_waiting = 0;
         }
     }
+
+    /* SNTP 响应：只认正在等待的那个服务器地址与临时端口，
+     * 避免其他 UDP 流量被误当作授时结果。 */
+    if (g_ntp_phase == NTP_PHASE_RUNNING && g_ntp_local_port != 0 &&
+        dport == g_ntp_local_port && sport == 123u && src_ip == g_ntp_src_ip) {
+        uint16_t copy = ulen - (uint16_t)sizeof(struct UdpHeader);
+        if (copy > sizeof(g_ntp_reply)) copy = sizeof(g_ntp_reply);
+        net_memcpy(g_ntp_reply, pkt + sizeof(struct UdpHeader), copy);
+        g_ntp_reply_ok = 1;
+    }
 }
 
 int net_dns_resolve(const char *host, uint32_t *ip_out, uint32_t timeout_ms) {
@@ -1379,45 +1520,116 @@ int net_dns_resolve(const char *host, uint32_t *ip_out, uint32_t timeout_ms) {
     if (net_init() != 0) return 0;
     if (g_info.dns == 0) return 0;
 
-    /* 协议栈下沉：UDP/DNS 由 netd 处理，内核不再解析 UDP 帧。 */
-    if (g_offload_on) return net_service_dns(host, ip_out, timeout_ms);
-
-    /* timeout_ms 是整个解析的总预算，拆成 3 次重试，
-     * 避免一次 NXDOMAIN 让调用者等满 15 秒。 */
-    uint32_t per_try = timeout_ms / 3u;
-    if (per_try < 1000u) per_try = 1000u;
-
-    for (int attempt = 0; attempt < 3; attempt++) {
-        uint16_t id = (uint16_t)(net_rdtsc() ^ (uint64_t)(attempt * 7919));
-        uint16_t qlen = 0;
-        if (!dns_build_query(host, g_dns_query, (uint16_t)sizeof(g_dns_query),
-                             &qlen, id)) {
-            return 0;
-        }
-
-        g_dns_local_port = (uint16_t)(53000u + (net_rdtsc() & 0x3FFu));
-        g_dns_txid = id;
-        g_dns_ok = 0;
-        g_dns_waiting = 1;
-
-        if (!udp_send(g_info.dns, g_dns_local_port, 53, g_dns_query, qlen)) {
-            g_dns_waiting = 0;
-            continue;
-        }
-
-        uint32_t start = net_now_ms();
-        while (net_now_ms() - start < per_try) {
-            net_poll();
-            if (!g_dns_waiting) break;
-        }
-        g_dns_waiting = 0;
-
-        if (g_dns_ok) {
-            *ip_out = g_dns_result;
-            return 1;
+    /* DNS 结果缓存：一页要拉主文档、样式表、十几个脚本和几十张图，
+     * 全部同域。没有缓存时每个请求都要重做一次 DNS 往返，
+     * 这是"页面加载很慢"的主要来源之一。 */
+    {
+        uint32_t now = net_now_ms();
+        for (int i = 0; i < g_dns_cache_n; i++) {
+            if (g_dns_cache[i].ip != 0 &&
+                (uint32_t)(now - g_dns_cache[i].stamp) < 60000u) {
+                int same = 1;
+                for (int k = 0; ; k++) {
+                    if (host[k] != g_dns_cache[i].host[k]) { same = 0; break; }
+                    if (host[k] == '\0') break;
+                    if (k >= (int)sizeof(g_dns_cache[i].host) - 1) { same = 0; break; }
+                }
+                if (same) {
+                    *ip_out = g_dns_cache[i].ip;
+                    return 1;
+                }
+            }
         }
     }
 
+    /* 协议栈下沉：UDP/DNS 由 netd 处理，内核不再解析 UDP 帧。 */
+    if (g_offload_on) return net_service_dns(host, ip_out, timeout_ms);
+
+    char cur[128];
+    {
+        int k = 0;
+        while (host[k] && k < (int)sizeof(cur) - 1) {
+            cur[k] = host[k];
+            k++;
+        }
+        cur[k] = '\0';
+    }
+
+    /* CNAME 链最多跟随 4 层：ruanftrix.cn 这种站点常出现
+     * www -> xxx.pages.dev -> （边缘）A 记录的多级跳转。 */
+    for (int pass = 0; pass < 4; pass++) {
+        g_dns_cname[0] = '\0';
+        g_dns_rcode = 0;
+        g_dns_ancount = 0;
+        g_dns_first_type = 0;
+
+        /* 第一轮用完整预算，后续轮次减半，避免 CNAME 链把总耗时拉长 */
+        uint32_t budget = (pass == 0) ? timeout_ms : (timeout_ms / 2u);
+        if (budget < 1500u) budget = 1500u;
+
+        /* 每轮拆成 3 次重试，避免一次丢包让调用者等满整个预算 */
+        uint32_t per_try = budget / 3u;
+        if (per_try < 1000u) per_try = 1000u;
+
+        int got = 0;
+        for (int attempt = 0; attempt < 3 && !got; attempt++) {
+            uint16_t id = (uint16_t)(net_rdtsc() ^
+                                     (uint64_t)(attempt * 7919 + pass * 104729));
+            uint16_t qlen = 0;
+            if (!dns_build_query(cur, g_dns_query,
+                                 (uint16_t)sizeof(g_dns_query), &qlen, id)) {
+                return 0;
+            }
+
+            g_dns_local_port = (uint16_t)(53000u + (net_rdtsc() & 0x3FFu));
+            g_dns_txid = id;
+            g_dns_ok = 0;
+            g_dns_waiting = 1;
+
+            if (!udp_send(g_info.dns, g_dns_local_port, 53, g_dns_query, qlen)) {
+                g_dns_waiting = 0;
+                continue;
+            }
+
+            uint32_t start = net_now_ms();
+            while (net_now_ms() - start < per_try) {
+                net_poll();
+                if (!g_dns_waiting) break;
+                if (net_http_job_should_cancel()) {
+                    g_dns_waiting = 0;
+                    return 0;
+                }
+            }
+            g_dns_waiting = 0;
+
+            if (g_dns_ok) {
+                *ip_out = g_dns_result;
+                got = 1;
+            }
+        }
+
+        if (got) {
+            dns_cache_store(host, *ip_out);
+            return 1;
+        }
+
+        if (g_dns_cname[0]) {
+            printk("[DNS] cname %s -> %s\n", cur, g_dns_cname);
+            int k = 0;
+            while (g_dns_cname[k] && k < (int)sizeof(cur) - 1) {
+                cur[k] = g_dns_cname[k];
+                k++;
+            }
+            cur[k] = '\0';
+            continue;
+        }
+
+        printk("[DNS] fail %s rcode=%d an=%d t0=%d\n",
+               cur, g_dns_rcode, g_dns_ancount, g_dns_first_type);
+        return 0;
+    }
+
+    printk("[DNS] cname too deep %s\n", host);
     return 0;
 }
 
@@ -1563,6 +1775,11 @@ int net_tcp_connect(uint32_t ip, uint16_t port, uint32_t timeout_ms) {
             net_poll();
             if (g_tcp.state == TCP_STATE_ESTABLISHED) return 0;
             if (g_tcp.state == TCP_STATE_CLOSED) return -1;
+            /* 用户换了地址：立刻放弃这次握手，别让旧请求占着单连接。 */
+            if (net_http_job_should_cancel()) {
+                g_tcp.state = TCP_STATE_CLOSED;
+                return -1;
+            }
         }
     }
 
@@ -1600,6 +1817,7 @@ int net_tcp_send(const void *data, uint32_t len, uint32_t timeout_ms) {
         net_poll();
 
         if (g_tcp.state == TCP_STATE_CLOSED || g_tcp.failed) return -1;
+        if (net_http_job_should_cancel()) return -1;
 
         if (g_tcp.snd_una >= g_tcp.snd_nxt) break;
 
@@ -1640,6 +1858,9 @@ int net_tcp_recv(void *buf, uint32_t buflen, uint32_t timeout_ms) {
         }
         if (g_tcp.peer_closed || g_tcp.state == TCP_STATE_CLOSED) return 0;
         if (net_now_ms() - start >= timeout_ms) return -1;
+        /* TLS 的每一次记录读取最终都落到这里，取消位在接收侧检查
+         * 就能让正在握手的 HTTPS 请求在毫秒级内退出。 */
+        if (net_http_job_should_cancel()) return -1;
 
         net_poll();
     }
@@ -1818,6 +2039,14 @@ static void net_handle_frame(const uint8_t *frame, uint32_t len) {
         if (g_offload_on && plen >= 20u && (payload[0] >> 4) == 4u) {
             uint8_t proto = payload[9];
             if (proto == IP_PROTO_ICMP || proto == IP_PROTO_UDP) {
+                /* 协议栈下沉后 UDP 由 netd 处理，但授时响应必须由内核
+                 * 自己解析（netd 不提供 NTP 转发）。这里在送服务之前
+                 * 让内核也看一眼，和 ARP 双份是同一思路；未在等授时时
+                 * 不做额外解析，不影响 DNS 等既有流量。 */
+                if (proto == IP_PROTO_UDP &&
+                    g_ntp_phase == NTP_PHASE_RUNNING) {
+                    ip_handle(payload, plen);
+                }
                 g_info.ip_rx++;
                 net_off_push(frame, len);
                 return;
@@ -1827,9 +2056,18 @@ static void net_handle_frame(const uint8_t *frame, uint32_t len) {
     }
 }
 
+/* RX 环是单生产者单消费者的共享结构：一旦 HTTP 请求搬到后台任务，
+ * 这里就会同时被"任务里的等待循环"和"进程服务循环 SYS_NET_RECV"调用。
+ * 两个上下文同时推进 g_rx_cur 会让描述符状态错乱（同一帧被处理两次或
+ * 直接丢帧），所以整段收包用自旋锁串行化。临界区内只做描述符搬运与
+ * 帧分发，不阻塞、不睡眠，不会形成死锁。 */
+static smp_lock_t g_net_poll_lock;
+
 void net_poll(void) {
     if (g_flight_mode) return;
     if (!g_info.present) return;
+
+    smp_spin_lock(&g_net_poll_lock);
 
     for (uint32_t budget = 0; budget < NET_POLL_BUDGET; budget++) {
         struct E1000RxDesc *desc = &g_rx_ring[g_rx_cur];
@@ -1852,6 +2090,8 @@ void net_poll(void) {
         e1000_write(E1000_RDT, g_rx_cur);
         g_rx_cur = (g_rx_cur + 1u) % NET_RX_COUNT;
     }
+
+    smp_spin_unlock(&g_net_poll_lock);
 }
 
 /* ============================================================
@@ -2103,6 +2343,8 @@ int net_http_get_ex(const char *url, char *out, int cap, int *status_out,
 
     for (int hop = 0; hop <= HTTP_MAX_HOPS; hop++) {
 
+    if (net_http_job_should_cancel()) return NET_HTTP_ERR_CONNECT;
+
     char host[96];
     char path[256];
     uint16_t port = 80;
@@ -2112,17 +2354,33 @@ int net_http_get_ex(const char *url, char *out, int cap, int *status_out,
         return NET_HTTP_ERR_CONNECT;
     }
 
-    if (!net_ready()) return NET_HTTP_ERR_CONNECT;
+    if (!net_ready()) {
+        printk("[HTTP] net not ready\n");
+        return NET_HTTP_ERR_CONNECT;
+    }
+
+    printk("[HTTP] hop=%d host=%s port=%u tls=%d\n",
+           hop, host, (unsigned)port, is_tls);
 
     uint32_t ip = 0;
-    if (!net_dns_resolve(host, &ip, 6000u)) return NET_HTTP_ERR_CONNECT;
+    if (!net_dns_resolve(host, &ip, 6000u)) {
+        printk("[HTTP] dns fail %s\n", host);
+        return NET_HTTP_ERR_CONNECT;
+    }
+    printk("[HTTP] dns ok ip=%x\n", (unsigned)ip);
 
     if (is_tls) {
         int rc = tls_connect_addr(host, ip, port, insecure ? 0 : 1);
         if (rc == TLS_ERR_VERIFY) return NET_HTTP_ERR_TLS_VERIFY;
-        if (rc != TLS_OK) return NET_HTTP_ERR_TLS;
+        if (rc != TLS_OK) {
+            printk("[HTTP] tls fail rc=%d\n", rc);
+            return NET_HTTP_ERR_TLS;
+        }
     } else {
-        if (net_tcp_connect(ip, port, 6000u) != 0) return NET_HTTP_ERR_CONNECT;
+        if (net_tcp_connect(ip, port, 6000u) != 0) {
+            printk("[HTTP] tcp fail\n");
+            return NET_HTTP_ERR_CONNECT;
+        }
     }
 
     char req[512];
@@ -2215,9 +2473,11 @@ int net_http_get_ex(const char *url, char *out, int cap, int *status_out,
             loc[0]) {
             char next[512];
             if (http_join(cur, loc, next, (int)sizeof(next))) {
+                printk("[HTTP] redirect %d -> %s\n", code, next);
                 http_copy(cur, (int)sizeof(cur), next);
                 continue;
             }
+            printk("[HTTP] redirect %d but join failed loc=%s\n", code, loc);
         }
     }
 
@@ -2533,3 +2793,436 @@ int net_http_get_range(const char *url, uint32_t offset, uint32_t len,
 
     return NET_HTTP_ERR_CONNECT;
 }
+
+/* ============================================================
+ * 异步请求队列（主页面 / 外链脚本 / 图片共用）
+ * ------------------------------------------------------------
+ * 为什么必须是"任务 + 抢占"而不是"主循环里让出"：
+ *   主循环与请求在同一调用栈上时，任何"协作让出"都只能把控制权
+ *   交给别的任务，却无法回到主循环去读输入、重绘；而请求本身还在
+ *   期待同一个栈帧继续跑，最终仍表现为界面冻住。把请求整体搬进
+ *   独立任务后，PIT 抢占按时间片在两者之间切换，鼠标与窗口不再受
+ *   请求进度影响。
+ *
+ * 为什么是队列而不是单请求：
+ *   一个页面除了主文档，还要拉外链脚本与图片；网络栈只有一套
+ *   TCP/TLS 全局状态，所以这些请求必须串行。这里用一个 8 槽 FIFO，
+ *   由同一个后台任务逐个执行，GUI 侧按 ticket 轮询，谁都不会阻塞
+ *   主循环。
+ *
+ * 取消语义：
+ *   新导航调用 net_async_cancel_all()：排队中的请求直接作废，
+ *   正在执行的那个在等待循环里看到取消位后立刻返回；连接始终由
+ *   任务自己关闭，不会把 g_tcp 留在半开状态。
+ * ============================================================ */
+
+#define NET_ASYNC_URL_MAX 512
+#define NET_ASYNC_QUEUE   8
+
+struct NetAsyncReq {
+    volatile int state;
+    int kind;
+    char url[NET_ASYNC_URL_MAX];
+    uint32_t offset;
+    uint32_t length;
+    char *out;
+    int cap;
+    int insecure;
+    volatile int code;
+    volatile int len;
+    volatile uint32_t total;
+};
+
+static struct NetAsyncReq g_async_req[NET_ASYNC_QUEUE];
+static volatile int g_async_owner = -1;      /* 正在执行的槽位，-1 空闲 */
+static volatile int g_async_cancel;
+static volatile int g_async_task_on;
+static volatile int g_async_worker_tid = -1;
+
+static void net_async_task(void);
+
+int net_http_job_should_cancel(void) {
+    if (g_async_worker_tid < 0) return 0;
+    /* 只有正在执行请求的那个任务才认取消位：主循环里的
+     * 其它同步网络调用（shell 的 curl/ping）不能被误杀。 */
+    if (task_current_id() != g_async_worker_tid) return 0;
+    if (__atomic_load_n(&g_async_owner, __ATOMIC_ACQUIRE) < 0) return 0;
+    return __atomic_load_n(&g_async_cancel, __ATOMIC_ACQUIRE);
+}
+
+int net_async_submit(int kind, const char *url, uint32_t offset, uint32_t length,
+                     char *out, int cap, int insecure) {
+    if (!url || !url[0] || !out || cap < 512) return -1;
+
+    int slot = -1;
+    for (int i = 0; i < NET_ASYNC_QUEUE; i++) {
+        if (__atomic_load_n(&g_async_req[i].state, __ATOMIC_ACQUIRE) ==
+            NET_ASYNC_FREE) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) return -1;
+
+    struct NetAsyncReq *r = &g_async_req[slot];
+    net_memzero(r->url, (uint32_t)sizeof(r->url));
+    int i = 0;
+    while (url[i] && i < (int)sizeof(r->url) - 1) {
+        r->url[i] = url[i];
+        i++;
+    }
+    r->kind = kind;
+    r->offset = offset;
+    r->length = length;
+    r->out = out;
+    r->cap = cap;
+    r->insecure = insecure;
+    __atomic_store_n(&r->code, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->len, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->total, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->state, NET_ASYNC_PENDING, __ATOMIC_RELEASE);
+
+    if (!__atomic_load_n(&g_async_task_on, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_async_task_on, 1, __ATOMIC_RELEASE);
+        int id = task_spawn("http", net_async_task, TASK_QUOTA_DEFAULT);
+        if (id < 0) {
+            __atomic_store_n(&g_async_task_on, 0, __ATOMIC_RELEASE);
+            printk("[HTTP] task spawn failed (no free slot)\n");
+            __atomic_store_n(&r->len, NET_HTTP_ERR_CONNECT, __ATOMIC_RELEASE);
+            __atomic_store_n(&r->state, NET_ASYNC_FAILED, __ATOMIC_RELEASE);
+            return slot;
+        }
+        printk("[HTTP] worker tid=%d start\n", id);
+    }
+    return slot;
+}
+
+int net_async_state(int ticket) {
+    if (ticket < 0 || ticket >= NET_ASYNC_QUEUE) return NET_ASYNC_FREE;
+    return __atomic_load_n(&g_async_req[ticket].state, __ATOMIC_ACQUIRE);
+}
+
+int net_async_take(int ticket, int *code, int *len, uint32_t *total) {
+    if (ticket < 0 || ticket >= NET_ASYNC_QUEUE) return NET_ASYNC_FREE;
+
+    struct NetAsyncReq *r = &g_async_req[ticket];
+    int st = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE);
+    if (st != NET_ASYNC_DONE && st != NET_ASYNC_FAILED) return st;
+
+    if (code) *code = __atomic_load_n(&r->code, __ATOMIC_ACQUIRE);
+    if (len) *len = __atomic_load_n(&r->len, __ATOMIC_ACQUIRE);
+    if (total) *total = __atomic_load_n(&r->total, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&r->state, NET_ASYNC_FREE, __ATOMIC_RELEASE);
+    return st;
+}
+
+void net_async_release(int ticket) {
+    if (ticket < 0 || ticket >= NET_ASYNC_QUEUE) return;
+
+    struct NetAsyncReq *r = &g_async_req[ticket];
+    int st = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE);
+    if (st == NET_ASYNC_PENDING) {
+        __atomic_store_n(&r->state, NET_ASYNC_FREE, __ATOMIC_RELEASE);
+        return;
+    }
+    if (st == NET_ASYNC_RUNNING) {
+        /* 让任务在等待循环里尽快返回，结果由 take 丢弃 */
+        __atomic_store_n(&g_async_cancel, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&r->state, NET_ASYNC_FREE, __ATOMIC_RELEASE);
+}
+
+void net_async_cancel_all(void) {
+    for (int i = 0; i < NET_ASYNC_QUEUE; i++) {
+        if (__atomic_load_n(&g_async_req[i].state, __ATOMIC_ACQUIRE) ==
+            NET_ASYNC_PENDING) {
+            __atomic_store_n(&g_async_req[i].state, NET_ASYNC_FREE,
+                             __ATOMIC_RELEASE);
+        }
+    }
+    __atomic_store_n(&g_async_cancel, 1, __ATOMIC_RELEASE);
+}
+
+static int net_async_pick(void) {
+    for (int i = 0; i < NET_ASYNC_QUEUE; i++) {
+        if (__atomic_load_n(&g_async_req[i].state, __ATOMIC_ACQUIRE) ==
+            NET_ASYNC_PENDING) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* ---- 主页面包装：保留"单请求 + 新导航覆盖"的对外语义 ---- */
+static int g_main_ticket = -1;
+
+int net_http_job_state(void) {
+    if (g_main_ticket < 0) return NET_HTTP_JOB_IDLE;
+    int st = net_async_state(g_main_ticket);
+    if (st == NET_ASYNC_PENDING || st == NET_ASYNC_RUNNING) {
+        return NET_HTTP_JOB_RUNNING;
+    }
+    if (st == NET_ASYNC_FAILED) return NET_HTTP_JOB_FAILED;
+    if (st == NET_ASYNC_DONE) return NET_HTTP_JOB_DONE;
+    return NET_HTTP_JOB_IDLE;
+}
+
+int net_http_job_start(const char *url, char *out, int cap, int insecure) {
+    if (g_main_ticket >= 0) {
+        net_async_release(g_main_ticket);
+        g_main_ticket = -1;
+    }
+    /* 单连接：新导航意味着上一页的脚本/图片请求全部作废 */
+    net_async_cancel_all();
+
+    int t = net_async_submit(NET_ASYNC_GET, url, 0, 0, out, cap, insecure);
+    if (t < 0) return -1;
+    g_main_ticket = t;
+    return 0;
+}
+
+int net_http_job_poll(int *code, int *len, int *err) {
+    if (g_main_ticket < 0) return NET_HTTP_JOB_IDLE;
+
+    int st = net_async_state(g_main_ticket);
+    if (st == NET_ASYNC_PENDING || st == NET_ASYNC_RUNNING) {
+        return NET_HTTP_JOB_RUNNING;
+    }
+
+    int c = 0;
+    int n = 0;
+    uint32_t total = 0;
+    net_async_take(g_main_ticket, &c, &n, &total);
+    g_main_ticket = -1;
+
+    if (code) *code = c;
+    if (len) *len = n > 0 ? n : 0;
+    if (err) *err = n;
+    return st == NET_ASYNC_FAILED ? NET_HTTP_JOB_FAILED : NET_HTTP_JOB_DONE;
+}
+
+void net_http_job_cancel(void) {
+    if (g_main_ticket >= 0) {
+        net_async_release(g_main_ticket);
+        g_main_ticket = -1;
+    }
+    net_async_cancel_all();
+}
+
+static void net_async_task(void) {
+    __atomic_store_n(&g_async_worker_tid, task_current_id(), __ATOMIC_RELEASE);
+
+    for (;;) {
+        int idx = net_async_pick();
+
+        if (idx < 0) {
+            /* 关闭窗口：先放掉"任务存在"标记，再看一眼队列。
+             * submit 与本函数并发时，要么它看到标记为 0 自己 spawn，
+             * 要么我们在这里看到新请求继续干，不会漏掉请求。 */
+            __atomic_store_n(&g_async_task_on, 0, __ATOMIC_RELEASE);
+            idx = net_async_pick();
+            if (idx < 0) break;
+            __atomic_store_n(&g_async_task_on, 1, __ATOMIC_RELEASE);
+        }
+
+        struct NetAsyncReq *r = &g_async_req[idx];
+        __atomic_store_n(&r->state, NET_ASYNC_RUNNING, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_async_owner, idx, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_async_cancel, 0, __ATOMIC_RELEASE);
+
+        int code = 0;
+        int n = 0;
+        uint32_t total = 0;
+
+        if (r->kind == NET_ASYNC_RANGE) {
+            n = net_http_get_range(r->url, r->offset, r->length,
+                                   (uint8_t *)r->out, r->cap,
+                                   &code, &total, r->insecure);
+        } else {
+            n = net_http_get_ex(r->url, r->out, r->cap, &code, 0, 0,
+                                r->insecure);
+        }
+
+        int cancelled = __atomic_load_n(&g_async_cancel, __ATOMIC_ACQUIRE);
+
+        __atomic_store_n(&r->code, code, __ATOMIC_RELEASE);
+        __atomic_store_n(&r->len, cancelled ? NET_HTTP_ERR_CONNECT : n,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&r->total, total, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_async_owner, -1, __ATOMIC_RELEASE);
+        __atomic_store_n(&r->state,
+                         cancelled ? NET_ASYNC_FAILED : NET_ASYNC_DONE,
+                         __ATOMIC_RELEASE);
+
+        printk("[HTTP] %s n=%d code=%d cancelled=%d url=%s\n",
+               r->kind == NET_ASYNC_RANGE ? "range" : "get",
+               n, code, cancelled, r->url);
+    }
+
+    __atomic_store_n(&g_async_worker_tid, -1, __ATOMIC_RELEASE);
+    task_exit(0);
+}
+
+/* ============================================================
+ * SNTP 授时（RFC 4330 客户端子集）
+ * ------------------------------------------------------------
+ * 报文固定 48 字节：首字节 LI=0 / VN=4 / Mode=3（客户端）。
+ * 服务器在 transmit timestamp（偏移 40）回填发送时刻，
+ * 单位是自 1900-01-01 起的秒数，减去 2208988800 就是 Unix 秒。
+ *
+ * 只取秒级精度：RTC 本身只到秒，亚秒修正没有意义；RTT 仅用于
+ * 设置页展示链路质量。
+ *
+ * 失败自动切下一个候选：主服务器（用户配置）优先，其后是三家
+ * 境内可直连的公共授时服务。任务串行尝试，任一成功即停止。
+ * ============================================================ */
+
+static const char *const g_ntp_fallback[] = {
+    "ntp.aliyun.com",
+    "time.cloud.tencent.com",
+    "ntp.tuna.tsinghua.edu.cn"
+};
+
+static int ntp_host_same(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+        if (ca != cb) return 0;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static void ntp_host_copy(char *dst, const char *src, int cap) {
+    int i = 0;
+    while (src && src[i] && i < cap - 1) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+static int ntp_try_server(const char *host, uint32_t timeout_ms) {
+    uint32_t ip = 0;
+    if (!host || !host[0]) return NET_NTP_ERR_DNS;
+    if (!net_dns_resolve(host, &ip, 5000)) return NET_NTP_ERR_DNS;
+    if (ip == 0) return NET_NTP_ERR_DNS;
+
+    uint8_t req[48];
+    net_memzero(req, sizeof(req));
+    req[0] = 0x23;   /* LI=0, VN=4, Mode=3 */
+
+    g_ntp_local_port = (uint16_t)(41000u + (net_rdtsc() & 0x7FFu));
+    g_ntp_src_ip = ip;
+    g_ntp_reply_ok = 0;
+
+    uint32_t t1 = net_now_ms();
+    if (!udp_send(ip, g_ntp_local_port, 123u, req, (uint16_t)sizeof(req))) {
+        return NET_NTP_ERR_SEND;
+    }
+
+    while ((uint32_t)(net_now_ms() - t1) < timeout_ms) {
+        net_poll();
+        if (g_ntp_reply_ok) break;
+        task_yield();
+    }
+    if (!g_ntp_reply_ok) return NET_NTP_ERR_TIMEOUT;
+
+    uint32_t t4 = net_now_ms();
+
+    uint64_t secs = 0;
+    for (int i = 0; i < 4; i++) {
+        secs = (secs << 8) | (uint64_t)g_ntp_reply[40 + i];
+    }
+    /* 1900..2100 之外的响应一律视为无效（伪造/错位报文）。 */
+    if (secs < 2208988800ULL || secs > 4102444800ULL) {
+        return NET_NTP_ERR_REPLY;
+    }
+
+    g_ntp_unix = (int64_t)secs - 2208988800LL;
+    g_ntp_rtt_ms = (int)(t4 - t1);
+    return 0;
+}
+
+static void net_ntp_task(void) {
+    int code = NET_NTP_ERR_DNS;
+
+    if (g_ntp_primary[0]) {
+        code = ntp_try_server(g_ntp_primary, 6000);
+        if (code == 0) {
+            ntp_host_copy(g_ntp_used, g_ntp_primary, (int)sizeof(g_ntp_used));
+        }
+    }
+
+    for (int i = 0;
+         code != 0 && i < (int)(sizeof(g_ntp_fallback) / sizeof(g_ntp_fallback[0]));
+         i++) {
+        if (g_ntp_primary[0] && ntp_host_same(g_ntp_fallback[i], g_ntp_primary)) {
+            continue;
+        }
+        code = ntp_try_server(g_ntp_fallback[i], 6000);
+        if (code == 0) {
+            ntp_host_copy(g_ntp_used, g_ntp_fallback[i], (int)sizeof(g_ntp_used));
+        }
+    }
+
+    g_ntp_code = code;
+    g_ntp_phase = (code == 0) ? NTP_PHASE_OK : NTP_PHASE_IDLE;
+    __atomic_store_n(&g_ntp_task_on, 0, __ATOMIC_RELEASE);
+    task_exit(0);
+}
+
+int net_ntp_start(const char *server) {
+    if (g_ntp_phase == NTP_PHASE_RUNNING) return -1;
+
+    if (net_init() != 0) return -2;
+    if (!net_ready()) return -2;
+    if (g_flight_mode) return -2;
+    if (g_info.ip == 0 || g_info.dns == 0) return -2;
+
+    ntp_host_copy(g_ntp_primary,
+                  (server && server[0]) ? server : "ntp.ntsc.ac.cn",
+                  (int)sizeof(g_ntp_primary));
+    ntp_host_copy(g_ntp_used, "", (int)sizeof(g_ntp_used));
+
+    g_ntp_code = 0;
+    g_ntp_unix = 0;
+    g_ntp_rtt_ms = 0;
+    g_ntp_reply_ok = 0;
+    g_ntp_local_port = 0;
+    g_ntp_phase = NTP_PHASE_RUNNING;
+
+    if (!__atomic_load_n(&g_ntp_task_on, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_ntp_task_on, 1, __ATOMIC_RELEASE);
+        int id = task_spawn("ntp", net_ntp_task, TASK_QUOTA_DEFAULT);
+        if (id < 0) {
+            __atomic_store_n(&g_ntp_task_on, 0, __ATOMIC_RELEASE);
+            g_ntp_phase = NTP_PHASE_IDLE;
+            g_ntp_code = NET_NTP_ERR_NET;
+            return -3;
+        }
+        printk("[NTP] worker tid=%d server=%s\n", id, g_ntp_primary);
+    }
+    return 0;
+}
+
+int net_ntp_state(void) {
+    if (g_ntp_phase == NTP_PHASE_RUNNING) return 0;
+    if (g_ntp_phase == NTP_PHASE_OK) return 1;
+    return g_ntp_code;
+}
+
+int64_t net_ntp_unix(void) {
+    return g_ntp_unix;
+}
+
+int net_ntp_rtt_ms(void) {
+    return g_ntp_rtt_ms;
+}
+
+const char *net_ntp_server_used(void) {
+    return g_ntp_used;
+}
+

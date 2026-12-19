@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "updated": "2026-12-13",
+  "languages": [
+    {
+      "code": "en",
+      "name": "English",
+      "native": "English",
+      "version": 1,
+      "file": "en.json",
+      "sha256": "e14189dbf8158ea986c3680a671ec72324689af80deea0b4f23ccbfff448e580"
+    },
+    {
+      "code": "zh-Hans",
+      "name": "Chinese (Simplified)",
+      "native": "简体中文",
+      "version": 1,
+      "file": "zh-Hans.json",
+      "sha256": "8dab06695856a7048139be6e9e45868faf362a41678c125cce347a0b4478cffb"
+    },
+    {
+      "code": "zh-Hant",
+      "name": "Chinese (Traditional)",
+      "native": "繁體中文",
+      "version": 1,
+      "file": "zh-Hant.json",
+      "sha256": "055617d5fe8bf4087ebdd685a75a78fbb252c3b2d62c03450f7f2cf1774be66a"
+    },
+    {
+      "code": "ja",
+      "name": "Japanese",
+      "native": "日本語",
+      "version": 1,
+      "file": "ja.json",
+      "sha256": "efa0a93da025ee57bca197ac38fc2e1339f819c1de2eb46d8c7583ea26202581"
+    }
+  ]
+}

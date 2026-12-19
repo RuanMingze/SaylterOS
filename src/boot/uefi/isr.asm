@@ -18,6 +18,7 @@ section .text
 
 global isr_default
 global isr_timer
+global isr_yield
 global isr_keyboard
 global isr_sci
 global isr_spurious
@@ -35,6 +36,12 @@ PF_LAST_CR2     equ 0x7DD0
 PF_LAST_ERROR   equ 0x7DD8
 PF_LAST_RIP     equ 0x7DC8
 SCI_CALLBACK_ADDR equ 0x7DE8
+
+; 调度回调槽，与 pm.asm 保持同一地址，内核 sched_init 写入：
+;   0x7DB8 : IRQ0 tick 入口（sched_tick_entry）
+;   0x7DA8 : int 0x81 主动让出入口（sched_yield_entry）
+TIMER_CALLBACK_ADDR equ 0x7DB8
+YIELD_CALLBACK_ADDR equ 0x7DA8
 
 ; 未注册向量：EOI 双 PIC 后返回
 isr_default:
@@ -55,13 +62,107 @@ isr_spurious:
 isr_ipi:
     iretq
 
-; PIT 定时器：特定 EOI（主片 IRQ0）
+; ============================================================
+; PIT 定时器（IRQ0 / 向量 0x20）—— 抢占式调度的时钟源
+; ------------------------------------------------------------
+; 保存完整通用寄存器现场：中断可能发生在任意指令处，被中断的代码
+; 仍依赖 caller-saved 寄存器。帧布局与 pm.asm 完全一致：
+;   ss rsp rflags cs rip | rax rbx rcx rdx rsi rdi rbp r8..r15
+; sched_tick_entry 返回 0 表示继续当前任务，非 0 是要恢复的帧地址。
+; ============================================================
 isr_timer:
     push rax
+    push rbx
+    push rcx
     push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov rdi, rsp
+    mov rax, [abs TIMER_CALLBACK_ADDR]
+    test rax, rax
+    jz .eoi
+    call rax
+    test rax, rax
+    jz .eoi
+    mov rsp, rax
+
+.eoi:
     mov al, 0x60
     out 0x20, al
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
     pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    iretq
+
+; ============================================================
+; 软中断 0x81 —— 主动让出 CPU（不发 EOI，8259 未参与）
+; 长模式下 int n 与硬件中断压入相同的 iret 帧，故可复用同一套
+; 保存/恢复序列。
+; ============================================================
+isr_yield:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov rdi, rsp
+    mov rax, [abs YIELD_CALLBACK_ADDR]
+    test rax, rax
+    jz .done
+    call rax
+    test rax, rax
+    jz .done
+    mov rsp, rax
+
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
     pop rax
     iretq
 

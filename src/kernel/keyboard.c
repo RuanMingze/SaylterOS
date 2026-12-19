@@ -12,6 +12,7 @@
 #include "io.h"
 #include "usb_msc.h"
 #include "net.h"
+#include "a11y.h"
 
 #define KB_HEAD      (*(volatile uint16_t *)0xA000)
 #define KB_TAIL      (*(volatile uint16_t *)0xA002)
@@ -95,6 +96,7 @@ void kb_flush(void) {
     ctrl_pressed = 0;
     alt_pressed = 0;
     ext_prefix = 0;
+    a11y_flush_keys();
 
     if (flags & 0x200u) {
         __asm__ volatile ("sti");
@@ -414,7 +416,7 @@ static const char shift_map[128] = {
     [0x5A] = 0, [0x5B] = 0, [0x5C] = 0, [0x5D] = 0, [0x5E] = 0, [0x5F] = 0
 };
 
-char kb_read_char(void) {
+static char kb_read_char_raw(void) {
     uint16_t tail = KB_TAIL;
 
     if (tail == KB_HEAD) {
@@ -428,6 +430,7 @@ char kb_read_char(void) {
     KB_TAIL = (uint16_t)((tail + 1) & KB_BUF_MASK);
 
     uint8_t code = sc & 0x7F;
+    uint32_t now = net_now_ms();
 
     if (sc == 0xE0) {
         ext_prefix = 1;
@@ -455,6 +458,10 @@ char kb_read_char(void) {
     }
 
     if (sc & 0x80) {
+        /* 无障碍层需要看到每个键的抬起：Shift 连击计数、
+         * 鼠标键方向释放都依赖它。CapsLock/NumLock 不参与。 */
+        if (code != 0x3A) a11y_key_up(code, now);
+
         if (code == 0x1D) {
             ctrl_pressed = 0;
         } else if (code == 0x2A || code == 0x36) {
@@ -464,6 +471,10 @@ char kb_read_char(void) {
         }
         return 0;
     }
+
+    /* 无障碍层可能消费该键（Alt+Shift+NumLock 切换鼠标键），
+     * 被消费时不再走后续的锁定状态翻转与字符映射。 */
+    if (code != 0x3A && a11y_key_down(code, now)) return 0;
 
     if (code == 0x1D) {
         ctrl_pressed = 1;
@@ -480,14 +491,21 @@ char kb_read_char(void) {
         return 0;
     }
 
+    /* 无障碍：粘滞键锁存的修饰键与物理按键等效。
+     * 两处字符解析（kb_read_char_raw 与 scancode_to_char）都要叠加，
+     * 否则编辑器/脚本路径与普通输入会出现不一致的 Shift 行为。 */
+    int shift_on = shift_pressed || a11y_shift_latched();
+    int ctrl_on = ctrl_pressed || a11y_ctrl_latched();
+    int alt_on = alt_pressed || a11y_alt_latched();
+
     /* Alt+F4：GUI 专用键码 0xFD（有焦点窗口则关闭，桌面则弹电源菜单） */
-    if (alt_pressed && code == 0x3E) {
+    if (alt_on && code == 0x3E) {
         return (char)0xFD;
     }
 
     /* Ctrl+Space 是输入法的标准切换键；空格不是字母，无法走下面的
      * Ctrl+字母映射，这里单独给出一个专用键码 0xFE。 */
-    if (ctrl_pressed && code == 0x39) {
+    if (ctrl_on && code == 0x39) {
         return (char)0xFE;
     }
 
@@ -495,7 +513,7 @@ char kb_read_char(void) {
      * 编辑器依赖这套通用映射实现 Ctrl+S 保存 / Ctrl+X 退出等快捷键；
      * shell 的 readline 会把除 Ctrl+C 之外的控制字符当作不可打印输入忽略，
      * 因此扩充映射不会改变现有命令行行为。 */
-    if (ctrl_pressed) {
+    if (ctrl_on) {
         char base = normal_map[code];
         if (base >= 'a' && base <= 'z') {
             return (char)(base - 'a' + 1);
@@ -515,6 +533,10 @@ char kb_read_char(void) {
     }
 
     if (code >= 0x47 && code <= 0x53) {
+        /* 鼠标键开启且 NumLock 关闭：小键盘交给无障碍层驱动指针，
+         * 不再产生方向键/数字（与 Windows 的默认行为一致）。 */
+        if (!num_lock && a11y_mousekeys_captured()) return 0;
+
         if (!num_lock) {
             switch (code) {
                 case 0x47: return (char)0xF3; /* home */
@@ -542,10 +564,29 @@ char kb_read_char(void) {
         return apply_caps_state(code, lower);
     }
 
-    if (shift_pressed) {
+    if (shift_on) {
         return shift_map[code];
     }
     return normal_map[code];
+}
+
+/* 无障碍包装：筛选键把击键挂起 50ms 再输出；
+ * 原有字符解析逻辑全部留在 kb_read_char_raw 里，不改一行映射。 */
+char kb_read_char(void) {
+    uint32_t now = net_now_ms();
+
+    a11y_tick(now);
+
+    char pending = 0;
+    if (a11y_filter_poll(now, &pending)) return pending;
+
+    char ch = kb_read_char_raw();
+    if (ch != 0 && a11y_filter_hold(ch, now)) return 0;
+    return ch;
+}
+
+char kb_read_char_plain(void) {
+    return kb_read_char_raw();
 }
 
 char scancode_to_char(uint8_t sc) {
@@ -579,6 +620,11 @@ char scancode_to_char(uint8_t sc) {
     if (code > 0x5F) return 0;
 
     if (sc & 0x80) {
+        /* GUI 独占键盘后走这条直读路径（gui_keyboard_poll），
+         * 无障碍层必须在这里也看到抬起事件，否则 Shift 连击、
+         * 鼠标键方向释放都不会生效。CapsLock 不参与。 */
+        if (code != 0x3A) a11y_key_up(code, net_now_ms());
+
         if (code == 0x1D) {
             ctrl_pressed = 0;
         } else if (code == 0x2A || code == 0x36) {
@@ -588,6 +634,10 @@ char scancode_to_char(uint8_t sc) {
         }
         return 0;
     }
+
+    /* 无障碍层可能消费该键（Alt+Shift+NumLock 切换鼠标键），
+     * 被消费时不再翻转 NumLock 或产生字符。 */
+    if (code != 0x3A && a11y_key_down(code, net_now_ms())) return 0;
 
     if (code == 0x1D) {
         ctrl_pressed = 1;
@@ -604,14 +654,21 @@ char scancode_to_char(uint8_t sc) {
         return 0;
     }
 
+    /* 无障碍：粘滞键锁存的修饰键与物理按键等效。
+     * 两处字符解析（kb_read_char_raw 与 scancode_to_char）都要叠加，
+     * 否则编辑器/脚本路径与普通输入会出现不一致的 Shift 行为。 */
+    int shift_on = shift_pressed || a11y_shift_latched();
+    int ctrl_on = ctrl_pressed || a11y_ctrl_latched();
+    int alt_on = alt_pressed || a11y_alt_latched();
+
     /* Alt+F4：GUI 专用键码 0xFD（有焦点窗口则关闭，桌面则弹电源菜单） */
-    if (alt_pressed && code == 0x3E) {
+    if (alt_on && code == 0x3E) {
         return (char)0xFD;
     }
 
     /* Ctrl+Space 是输入法的标准切换键；空格不是字母，无法走下面的
      * Ctrl+字母映射，这里单独给出一个专用键码 0xFE。 */
-    if (ctrl_pressed && code == 0x39) {
+    if (ctrl_on && code == 0x39) {
         return (char)0xFE;
     }
 
@@ -619,7 +676,7 @@ char scancode_to_char(uint8_t sc) {
      * 编辑器依赖这套通用映射实现 Ctrl+S 保存 / Ctrl+X 退出等快捷键；
      * shell 的 readline 会把除 Ctrl+C 之外的控制字符当作不可打印输入忽略，
      * 因此扩充映射不会改变现有命令行行为。 */
-    if (ctrl_pressed) {
+    if (ctrl_on) {
         char base = normal_map[code];
         if (base >= 'a' && base <= 'z') {
             return (char)(base - 'a' + 1);
@@ -639,6 +696,10 @@ char scancode_to_char(uint8_t sc) {
     }
 
     if (code >= 0x47 && code <= 0x53) {
+        /* 鼠标键开启且 NumLock 关闭：小键盘交给无障碍层驱动指针，
+         * 不再产生方向键/数字（与 Windows 的默认行为一致）。 */
+        if (!num_lock && a11y_mousekeys_captured()) return 0;
+
         if (!num_lock) {
             switch (code) {
                 case 0x47: return (char)0xF3;
@@ -664,7 +725,7 @@ char scancode_to_char(uint8_t sc) {
         return apply_caps_state(code, lower);
     }
 
-    if (shift_pressed) {
+    if (shift_on) {
         return shift_map[code];
     }
     return normal_map[code];

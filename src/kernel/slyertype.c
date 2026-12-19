@@ -36,6 +36,12 @@
 #include "unicode.h"
 #include "debug.h"
 
+/* 串口诊断（shell.c 实现）。空格被画成随机符号时，用这里的输出
+ * 判定是字形缓存拿到了有墨迹的槽，还是整条平滑路径没走到。 */
+extern void kserial_puts(const char *s);
+extern void kserial_dec32(uint32_t v);
+static int g_diag_space;
+
 /* SlyzFS 桥接接口（与 auth.c / gui.c 相同的 C 入口） */
 struct StDirEntry {
     uint8_t  type;
@@ -478,7 +484,7 @@ static int st_load_variations(StFace *f) {
     uint32_t need = (uint32_t)axis_count * axis_size;
     if (axis_off > f->len_fvar || need > f->len_fvar - axis_off) return 0;
 
-    uint8_t *axes = (uint8_t *)kmalloc(need);
+    uint8_t *axes = (uint8_t *)kmalloc_tag(need, "font");
     if (!axes) return 0;
     if (!st_face_read(f, f->off_fvar + axis_off, axes, need)) {
         kfree(axes);
@@ -538,7 +544,7 @@ static int st_load_variations(StFace *f) {
                     if (pos + 2u + map_len > f->len_avar) break;
 
                     if (i == wght && segs > 0) {
-                        uint8_t *map = (uint8_t *)kmalloc(map_len);
+                        uint8_t *map = (uint8_t *)kmalloc_tag(map_len, "font");
                         if (map) {
                             if (st_face_read(f, f->off_avar + pos + 2u, map, map_len)) {
                                 for (uint16_t s = 0; s < segs; s++) {
@@ -583,8 +589,9 @@ static int st_load_variations(StFace *f) {
     if (20u + offs_len > f->len_gvar) return 0;
     if (data_off > f->len_gvar) return 0;
 
-    f->gvar_offsets = (uint8_t *)kmalloc(offs_len);
-    f->gvar_shared = (uint8_t *)kmalloc((uint32_t)shared * (uint32_t)ga * 2u + 2u);
+    f->gvar_offsets = (uint8_t *)kmalloc_tag(offs_len, "font");
+    f->gvar_shared = (uint8_t *)kmalloc_tag((uint32_t)shared * (uint32_t)ga * 2u + 2u,
+                                            "font");
     if (!f->gvar_offsets || !f->gvar_shared) return 0;
 
     f->gvar_offsets_len = offs_len;
@@ -620,7 +627,7 @@ static int st_parse_face_stream(StFace *f, const char *path) {
     uint32_t dir_len = 12u + (uint32_t)num_tables * 16u;
     if (dir_len > 1024u * 64u) return 0;
 
-    f->dir = (uint8_t *)kmalloc(dir_len);
+    f->dir = (uint8_t *)kmalloc_tag(dir_len, "font");
     if (!f->dir) return 0;
     f->dir_len = dir_len;
     if (!st_face_read(f, 0, f->dir, dir_len)) return 0;
@@ -684,11 +691,11 @@ static int st_parse_face_stream(StFace *f, const char *path) {
                          (f->index_to_loc ? 4u : 2u);
     if (f->loca_len < loca_need) return 0;
 
-    f->loca = (uint8_t *)kmalloc(f->loca_len);
+    f->loca = (uint8_t *)kmalloc_tag(f->loca_len, "font");
     if (!f->loca) return 0;
     if (!st_face_read(f, off_loca, f->loca, f->loca_len)) return 0;
 
-    f->cmap = (uint8_t *)kmalloc(len_cmap);
+    f->cmap = (uint8_t *)kmalloc_tag(len_cmap, "font");
     if (!f->cmap) return 0;
     f->cmap_len = len_cmap;
     if (!st_face_read(f, off_cmap, f->cmap, f->cmap_len)) return 0;
@@ -1971,6 +1978,148 @@ static int st_draw(int to_fb, int opaque,
     return 1;
 }
 
+/* ============================================================
+ * 布局引擎用的字形接口
+ * ------------------------------------------------------------
+ * 既有接口把字形居中塞进固定单元格，适合 16x32 网格；网页排版需要
+ * "任意字号 + 真实 advance + 左端对齐"，否则文字宽度会被网格量化，
+ * 整页误差会随字符数累积到几十像素。
+ * 下面两个函数共用 st_draw 的字号反推与字形缓存，只是不再把 pen_x
+ * 居中、也不再裁到单元格，边界交给 vbe 的裁剪栈。
+ * ============================================================ */
+
+static StCacheSlot *st_slot_for_layout(uint32_t cp, int line_h,
+                                       int *size_out, int *wide_out) {
+    if (!g_ready || !vbe_is_enabled() || line_h <= 0) return 0;
+
+    int face = st_face_for(cp);
+    if (face < 0) return 0;
+    StFace *f = &g_faces[face];
+    uint16_t gid = st_face_gid(f, cp);
+    if (gid == 0) return 0;
+
+    int wide = (utf32_width(cp) == 2);
+    int size;
+    if (wide) {
+        /* CJK 字形按 em 方框设计：字号直接等于行高 */
+        size = line_h;
+    } else {
+        int span = (int)f->ascender - (int)f->descender;
+        if (span <= 0) span = (int)f->units_per_em;
+        size = (line_h * (int)f->units_per_em + span / 2) / span;
+    }
+    if (size < 6) size = 6;
+    if (size > 160) size = 160;
+
+    if (size_out) *size_out = size;
+    if (wide_out) *wide_out = wide;
+
+    return st_cache_get(cp, size, size * 2, face, gid, wide);
+}
+
+/* 行高归一化后的垂直度量：布局引擎用它在行盒内计算基线。
+ * asc/desc 是字形在给定行高下实际占用的上/下高度（像素），
+ * 与 Chrome 的 leading 均分算法一致：baseline = 行顶 + (行高 - asc - desc)/2 + asc。 */
+void slyertype_metrics(int line_h, int *asc, int *desc) {
+    if (asc) *asc = 0;
+    if (desc) *desc = 0;
+    if (!g_ready || line_h <= 0) return;
+
+    /* 优先用覆盖拉丁字母的字体面；没有字体时按 0.8/0.2 的经验值兜底，
+     * 保证布局函数总能拿到一个可用的基线。 */
+    int face = st_face_for('A');
+    if (face < 0) face = (g_face_count > 0) ? 0 : -1;
+    if (face < 0) {
+        if (asc) *asc = (line_h * 4) / 5;
+        if (desc) *desc = line_h - (line_h * 4) / 5;
+        return;
+    }
+
+    StFace *f = &g_faces[face];
+    int span = (int)f->ascender - (int)f->descender;
+    if (span <= 0) span = (int)f->units_per_em;
+    int size = (line_h * (int)f->units_per_em + span / 2) / span;
+    if (size < 6) size = 6;
+    if (size > 160) size = 160;
+
+    int a = 0;
+    int d = 0;
+    st_vertical(f, size, &a, &d);
+    if (a <= 0 && d <= 0) {
+        a = (line_h * 4) / 5;
+        d = line_h - a;
+    }
+    if (asc) *asc = a;
+    if (desc) *desc = d;
+}
+
+/* 轻量步进测量：只查 cmap 与 hmtx，不生成字形掩码。
+ * 页面布局每帧要量几千个字符，如果每次都走 st_cache_get 的
+ * 栅格化路径，一页就要一秒以上；这里把测量与绘制彻底解耦。 */
+int slyertype_advance_cp(uint32_t cp, int line_h, int *advance) {
+    if (advance) *advance = 0;
+    if (!g_ready || line_h <= 0) return 0;
+
+    int face = st_face_for(cp);
+    if (face < 0) return 0;
+    StFace *f = &g_faces[face];
+    uint16_t gid = st_face_gid(f, cp);
+    if (gid == 0) return 0;
+
+    int wide = (utf32_width(cp) == 2);
+    int size;
+    if (wide) {
+        size = line_h;
+    } else {
+        int span = (int)f->ascender - (int)f->descender;
+        if (span <= 0) span = (int)f->units_per_em;
+        size = (line_h * (int)f->units_per_em + span / 2) / span;
+    }
+    if (size < 6) size = 6;
+    if (size > 160) size = 160;
+
+    uint32_t raw = 0;
+    uint32_t upem = (uint32_t)f->units_per_em;
+    if (!st_raw_advance(f, gid, &raw) || upem == 0 || raw == 0) {
+        if (advance) *advance = wide ? size : (size / 2 > 0 ? size / 2 : 1);
+        return 1;
+    }
+
+    int adv = (int)((uint64_t)raw * (uint64_t)(uint32_t)size / (uint64_t)upem);
+    if (adv <= 0) adv = wide ? size : (size / 2 > 0 ? size / 2 : 1);
+    if (advance) *advance = adv;
+    return 1;
+}
+
+int slyertype_measure_cp(uint32_t cp, int line_h, int *advance) {
+    int size = 0;
+    int wide = 0;
+    StCacheSlot *s = st_slot_for_layout(cp, line_h, &size, &wide);
+    if (!s) return 0;
+
+    int adv = s->advance;
+    if (adv <= 0) adv = wide ? size : size / 2;
+    if (advance) *advance = adv;
+    return 1;
+}
+
+int slyertype_draw_at_buf(int x, int baseline, int line_h,
+                          uint32_t cp, uint32_t fg) {
+    int size = 0;
+    int wide = 0;
+    StCacheSlot *s = st_slot_for_layout(cp, line_h, &size, &wide);
+    if (!s) return 0;
+
+    int adv = s->advance;
+    if (adv <= 0) adv = wide ? size : size / 2;
+
+    if (s->w > 0 && s->h > 0) {
+        vbe_draw_mask_buf(x + s->off_x, baseline + s->off_y,
+                          s->w, s->h, s->mask, s->w, fg);
+    }
+    return adv;
+}
+
 int slyertype_draw_cell_buf(int x, int y, int cw, int ch,
                             uint32_t cp, uint32_t fg) {
     return st_draw(0, 0, x, y, cw, ch, cp, fg, 0);
@@ -1984,6 +2133,121 @@ int slyertype_draw_cell_buf_opaque(int x, int y, int cw, int ch,
 int slyertype_draw_cell_fb(int x, int y, int cw, int ch,
                            uint32_t cp, uint32_t fg, uint32_t bg) {
     return st_draw(1, 1, x, y, cw, ch, cp, fg, bg);
+}
+
+/* ============================================================
+ * 任意 ARGB 缓冲上的字形绘制（应用离屏表面）
+ * ------------------------------------------------------------
+ * 与 st_draw 的唯一区别是输出目标：这里写调用方提供的
+ * 0xAARRGGBB 缓冲（应用窗口表面），不碰 backbuffer / LFB，
+ * 也不需要全局裁剪。
+ *
+ * 字形查找、字号反推、基线与缓存全部复用 st_draw 的规则，
+ * 保证同一个字符在应用窗口与桌面上字形完全一致——应用不再
+ * 自带点阵字模，文字统一由系统渲染（与 Windows 的 GDI
+ * TextOut 由系统代画是同一思路）。
+ * ============================================================ */
+
+/* 覆盖率掩码 alpha 混合到 ARGB 缓冲；clip 为缓冲尺寸。 */
+static void st_mask_blend_argb(uint32_t *dst, int stride, int clip_w, int clip_h,
+                               int x, int y, int w, int h,
+                               const uint8_t *mask, int mask_stride, uint32_t fg) {
+    uint32_t fr = (fg >> 16) & 0xFFu;
+    uint32_t fg_g = (fg >> 8) & 0xFFu;
+    uint32_t fb = fg & 0xFFu;
+
+    for (int row = 0; row < h; row++) {
+        int py = y + row;
+        if (py < 0 || py >= clip_h) continue;
+
+        uint32_t *d = dst + (uint32_t)py * (uint32_t)stride;
+        const uint8_t *m = mask + (uint32_t)row * (uint32_t)mask_stride;
+
+        for (int col = 0; col < w; col++) {
+            int px = x + col;
+            if (px < 0 || px >= clip_w) continue;
+
+            uint32_t a = m[col];
+            if (a == 0) continue;
+            if (a == 255u) {
+                d[px] = 0xFF000000u | (fg & 0x00FFFFFFu);
+                continue;
+            }
+
+            uint32_t old = d[px];
+            uint32_t ia = 255u - a;
+            uint32_t r = (fr * a + ((old >> 16) & 0xFFu) * ia) / 255u;
+            uint32_t g = (fg_g * a + ((old >> 8) & 0xFFu) * ia) / 255u;
+            uint32_t b = (fb * a + (old & 0xFFu) * ia) / 255u;
+            d[px] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
+int slyertype_draw_cell_argb(uint32_t *dst, int stride, int clip_w, int clip_h,
+                             int x, int y, int cw, int ch,
+                             uint32_t cp, uint32_t fg) {
+    if (!g_ready || !dst || cw <= 0 || ch <= 0) return 0;
+    if (clip_w <= 0 || clip_h <= 0 || stride < clip_w) return 0;
+
+    /* 空白字符没有墨迹，直接算"已处理"，避免调用方回退点阵。 */
+    if (cp == ' ' || cp == '\t') return 1;
+
+    int face = st_face_for(cp);
+    if (face < 0) return 0;
+
+    StFace *f = &g_faces[face];
+    uint16_t gid = st_face_gid(f, cp);
+    if (gid == 0) return 0;
+
+    int wide = (utf32_width(cp) == 2);
+    int size;
+    int baseline;
+
+    if (wide) {
+        /* CJK 字形按 em 方框设计：em 铺满单元格高度，基线 7/8 处。 */
+        size = ch;
+        if (size < 6) size = 6;
+        if (size > 160) size = 160;
+        baseline = y + (size * 7) / 8;
+    } else {
+        /* 拉丁字形按 hhea 行高反推字号，与 st_draw 完全一致。 */
+        int span = (int)f->ascender - (int)f->descender;
+        if (span <= 0) span = (int)f->units_per_em;
+        size = (ch * (int)f->units_per_em + span / 2) / span;
+        if (size < 6) size = 6;
+        if (size > 160) size = 160;
+
+        int asc, desc;
+        st_vertical(f, size, &asc, &desc);
+        baseline = y + (ch + asc - desc) / 2;
+    }
+
+    StCacheSlot *s = st_cache_get(cp, size, cw, face, gid, wide);
+    if (!s) return 0;
+
+    if (s->w <= 0 || s->h <= 0) return 0;
+
+    int pen_x = x + (cw - s->advance) / 2;
+    if (pen_x < x) pen_x = x;
+
+    int dx = pen_x + s->off_x;
+    int dy = baseline + s->off_y;
+
+    /* 裁到单元格，避免字形伸进相邻字符（与 st_draw 相同的规则）。 */
+    int mx0 = 0, my0 = 0, mx1 = s->w, my1 = s->h;
+    if (dx < x) mx0 = x - dx;
+    if (dy < y) my0 = y - dy;
+    if (dx + s->w > x + cw) mx1 = x + cw - dx;
+    if (dy + s->h > y + ch) my1 = y + ch - dy;
+    if (mx1 <= mx0 || my1 <= my0) return 0;
+
+    const uint8_t *mask = s->mask + (uint32_t)my0 * (uint32_t)s->w + (uint32_t)mx0;
+
+    st_mask_blend_argb(dst, stride, clip_w, clip_h,
+                       dx + mx0, dy + my0, mx1 - mx0, my1 - my0,
+                       mask, s->w, fg);
+    return 1;
 }
 
 /* ============================================================
@@ -2002,8 +2266,9 @@ static void st_set_status(const char *s) {
 static int st_alloc_work(void) {
     if (g_work_allocated) return 1;
 
-    g_cache_pool = (uint8_t *)kmalloc(ST_CACHE_SLOTS * ST_GLYPH_MAX * ST_GLYPH_MAX);
-    g_edges = (StEdge *)kmalloc(ST_MAX_EDGES * sizeof(StEdge));
+    g_cache_pool = (uint8_t *)kmalloc_tag(
+        ST_CACHE_SLOTS * ST_GLYPH_MAX * ST_GLYPH_MAX, "font");
+    g_edges = (StEdge *)kmalloc_tag(ST_MAX_EDGES * sizeof(StEdge), "font");
     if (!g_cache_pool || !g_edges) return 0;
 
     for (int i = 0; i < ST_MAX_DEPTH; i++) {

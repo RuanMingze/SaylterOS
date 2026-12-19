@@ -19,7 +19,7 @@
 
 #include <stdint.h>
 
-#define SLYZUI_MAX_NODES   192
+#define SLYZUI_MAX_NODES   384
 #define SLYZUI_MAX_RULES   96
 #define SLYZUI_ID_MAX      32
 #define SLYZUI_TEXT_MAX    192
@@ -57,6 +57,14 @@ const char *slyzui_error(struct SlyzUi *ui);
 /* 控件文本更新/读取。id 为空或不存在时返回 -1。 */
 int  slyzui_set_text(struct SlyzUi *ui, const char *id, const char *text, int len);
 int  slyzui_get_text(struct SlyzUi *ui, const char *id, char *out, int cap);
+
+/* 控件值：button 的 value > 0 渲染为选中态（侧边导航项）。
+ * 返回 0 成功，-1 表示 id 不存在。 */
+int  slyzui_set_value(struct SlyzUi *ui, const char *id, int value);
+
+/* 控件显隐：会触发重新布局（隐藏的控件不占空间）。
+ * 返回 0 成功，-1 表示 id 不存在。 */
+int  slyzui_set_visible(struct SlyzUi *ui, const char *id, int on);
 
 /* 输入转发：坐标是窗口内容区局部坐标。 */
 void slyzui_mouse(struct SlyzUi *ui, int x, int y, int down);

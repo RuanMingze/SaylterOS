@@ -130,6 +130,72 @@ int net_http_get(const char *url, char *out, int cap, int *status_out,
 int net_http_get_ex(const char *url, char *out, int cap, int *status_out,
                     char *ctype_out, int ctype_cap, int insecure);
 
+/* ============================================================
+ * 异步 HTTP 任务（GUI 浏览器专用）
+ * ------------------------------------------------------------
+ * 请求放在独立内核任务里执行，GUI 主循环每帧轮询状态，不再被
+ * DNS / TCP / TLS 的等待循环冻住。
+ *
+ *   net_http_job_start()  提交请求，返回 0 = 已启动，1 = 已排队
+ *                         （旧请求被取消，退出后自动接力），-1 = 失败
+ *   net_http_job_poll()   每帧调用；返回 RUNNING 继续等待，返回 DONE
+ *                         时 *code / *len / *err 有效并把状态复位为 IDLE
+ *   net_http_job_cancel() 主动取消当前请求
+ *   net_http_job_state()  只读当前状态，供标题栏显示"加载中"
+ *
+ * out 缓冲由调用方持有，必须一直有效到 poll 返回 DONE。
+ * 并发约束：网卡与 TCP/TLS 都是全局单实例，因此同一时刻只有一个
+ * 任务在跑；后到的请求覆盖 pending 槽并取消前一个。
+ * ============================================================ */
+enum {
+    NET_HTTP_JOB_IDLE    = 0,
+    NET_HTTP_JOB_RUNNING = 1,
+    NET_HTTP_JOB_DONE    = 2,
+    NET_HTTP_JOB_FAILED  = 3
+};
+
+int net_http_job_state(void);
+int net_http_job_start(const char *url, char *out, int cap, int insecure);
+int net_http_job_poll(int *code, int *len, int *err);
+void net_http_job_cancel(void);
+
+/* 等待循环内部使用：只有请求任务自己看得到取消位。 */
+int net_http_job_should_cancel(void);
+
+/* ============================================================
+ * 通用异步请求队列（外链脚本 / 图片 / 任意资源）
+ * ------------------------------------------------------------
+ * 与主页面共用同一个后台任务出口：网络栈只有一套 TCP/TLS 全局状态，
+ * 所有请求必须串行。ticket 是 0..NET_ASYNC_QUEUE-1 的槽位号，
+ * 提交后由调用方每帧 net_async_state() 轮询，完成时 net_async_take()
+ * 取走结果并释放槽位。
+ *
+ * 返回：submit 成功返回 ticket(>=0)，队列满或参数非法返回 -1。
+ * take 返回的状态是 NET_ASYNC_DONE / NET_ASYNC_FAILED。
+ * cancel_all 用于"新导航"：排队项直接作废，执行项尽快退出。
+ * ============================================================ */
+#define NET_ASYNC_QUEUE_MAX 8
+
+enum {
+    NET_ASYNC_FREE    = 0,
+    NET_ASYNC_PENDING = 1,
+    NET_ASYNC_RUNNING = 2,
+    NET_ASYNC_DONE    = 3,
+    NET_ASYNC_FAILED  = 4
+};
+
+enum {
+    NET_ASYNC_GET   = 0,
+    NET_ASYNC_RANGE = 1
+};
+
+int  net_async_submit(int kind, const char *url, uint32_t offset,
+                      uint32_t length, char *out, int cap, int insecure);
+int  net_async_state(int ticket);
+int  net_async_take(int ticket, int *code, int *len, uint32_t *total);
+void net_async_release(int ticket);
+void net_async_cancel_all(void);
+
 /* HTTP Range GET。
  *
  * 只请求 [offset, offset+len) 这一段，服务器必须返回 206 Partial
@@ -149,6 +215,36 @@ void netcmd_ip(const char *args);
 void netcmd_curl(const char *args);
 void netcmd_ping(const char *args);
 void netcmd_nslookup(const char *args);
+
+/* ============================================================
+ * SNTP 网络授时
+ * ------------------------------------------------------------
+ * 校时在独立的内核任务里执行（DNS + UDP 往返最长几秒），GUI 只
+ * 轮询状态，不参与等待，鼠标与动画不会被冻住。
+ *
+ * 失败时任务会自动按顺序尝试内置候选：
+ *   ntp.aliyun.com / time.cloud.tencent.com / ntp.tuna.tsinghua.edu.cn
+ * 主服务器由调用方给出（默认 ntp.ntsc.ac.cn，国家授时中心）。
+ *
+ *   net_ntp_start()  0 = 已启动；-1 = 正在运行；-2 = 网络未就绪；
+ *                    -3 = 无法创建后台任务
+ *   net_ntp_state()  0 = 进行中（或尚未启动）；1 = 成功；
+ *                    负值 = NET_NTP_ERR_*
+ *   net_ntp_unix()   成功时的 Unix 秒（UTC）
+ *   net_ntp_rtt_ms() 最近一次成功的往返毫秒数
+ *   net_ntp_server_used() 实际成功的服务器名（可能来自候选表）
+ * ============================================================ */
+#define NET_NTP_ERR_NET     (-1)
+#define NET_NTP_ERR_DNS     (-2)
+#define NET_NTP_ERR_SEND    (-3)
+#define NET_NTP_ERR_TIMEOUT (-4)
+#define NET_NTP_ERR_REPLY   (-5)
+
+int  net_ntp_start(const char *server);
+int  net_ntp_state(void);
+int64_t net_ntp_unix(void);
+int  net_ntp_rtt_ms(void);
+const char *net_ntp_server_used(void);
 
 /* ============================================================
  * 协议栈下沉（Track 01）

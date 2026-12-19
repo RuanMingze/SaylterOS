@@ -814,3 +814,404 @@ JetBrains 缓存与 Temp，未触碰任何用户数据与 TRAE 会话。
 
 下一步是 M1（格式库 + 编译器集成）：把 `slyzc`/`slyz3c` 的 `check` 结果接进问题面板，
 并给 `slyz3c` 补 `--json` 输出与 `slyzc` 对齐。
+
+**后续决定（2026-12-18）**：IntelliJ 插件到此冻结，不再继续 M1。要带编译 IDE 是不必要的重量，
+主机侧能力全部转到 VS Code 扩展承载。
+
+---
+
+## 18. VS Code 扩展 SlyzCormin-vscode（2026-12-18/19，已发布 1.0.2）
+
+仓库 <https://github.com/RuanMingze/SlyzCormin-vscode>，本地 `E:\work\SlyzCormin-vscode`。
+旧的 `SaylterOS\slyz-vscode-extension` 整目录已删除。
+
+### 18.1 形态
+
+为解决「开发者要在 Windows 上编辑 .slyz3、翻 SlyzFS 卷、跑 V3 应用」这一组需求，
+我们采用「一个扩展 + 两个 WebviewView 面板 + 随包发布的本机工具链」；当前实现可以完成
+源码编辑（LSP 全能力）、卷浏览与文件读写、应用编译与运行；这个方案适合当前单人维护的
+项目规模；它的边界是只覆盖 win32-x64，且带 `screen` 块的应用只能运行到界面循环入口；
+后续想要「面板内直接看到界面」，可以给宿主加 `ui` 子命令把布局导成 HTML 片段，增量扩展，
+不用推翻现有代码。
+
+| 面板 | 能力 |
+| --- | --- |
+| SlyzFS 浏览器 | 打开镜像/物理盘、C/R/D 切换、目录浏览、文本预览、导入导出（二进制安全）、新建/改名/删除、格式化（二次确认 + 输入 `FORMAT` 校验）、新建 32MB 卷 |
+| 本机运行 | 编译当前 `.slyz3` 后运行、或直接运行已有 `.slyz`、流式输出、stdin 交互、随时停止、退出码语义化 |
+
+语言侧：`.slyz3` / `.slyzcode` 各一套 TextMate 语法，LSP 客户端连 `slyz3c lsp`，
+15 项能力全接（诊断/补全/悬停/跳转/符号/折叠/高亮/引用/重命名/语义高亮）。
+
+### 18.2 最关键的一条纠正
+
+`slyzfs.cpp` 是废弃的 v0.1。真源是 `src/fs/slyzfs2.slyz3`（NTFS 风格、环形日志、64 位簇号），
+`--baremetal` 出 NASM、`mkslys` 打包成 `.slys`。扩展侧**不复制任何文件系统逻辑**：
+`slyzhost` 在自己的进程里把模块加载到 `0x04000000`，用 `slysfs.h` 的 `SlysFsApi` 驱动它。
+裸机内核与开发机跑的是同一份实现，因此不存在两套语义漂移的可能。
+
+两个只有真跑起来才会撞到的坑：`.slys` 是 System V ABI（要用 `sysv_abi` 给回调 / 入口 /
+返回结构三处同时打标）；MinGW 的 `main(argc,argv)` 会把 UTF-8 中文按 GBK 压短（必须
+`GetCommandLineW` + `CommandLineToArgvW`）。
+
+### 18.3 工具链随包，不依赖使用环境
+
+为解决「其它 Slyz3 开发者机器上没有 SaylterOS 源码树、更没有 `build/`」这一硬约束，
+我们采用「二进制进仓库 + 打包前能力探测」；当前实现可以在任意空目录下拉起全部功能；
+边界是只带 win32-x64；后续加平台只需往 `bin/` 放对应目录。
+
+- 查找顺序：设置项 > 源码主仓 `build/`（用 `src/kernel/slyzvm3.c` + `build.ps1` 双重确认，
+  普通项目里的同名文件不会被采用）> 自带 `bin/win32-x64/` > PATH。
+- `build/slyz3c.exe` 曾是 LSP 之前的旧产物（186KB，不认 `lsp`），名字与体积都正常，
+  装进包后语言服务毫无反应。根因是 `build.ps1` 的 `Need-BuildFile` 只比时间戳。
+  因此 `bundle-tools.mjs` 复制后必须做能力探测（`slyz3c` 无参输出含 `slyz3c lsp`；
+  `slyzhost version` 含 `"ok": true` 与 `SlyzFS v2`），`check-bundle.mjs` 在打包前再验一次。
+
+### 18.4 1.0.2 修的两个硬伤
+
+1. **fs 子命令被拼在选项之后**：`slyzhost fs --image X --module Y volumes`，而 `main.cpp`
+   取 `argv[2]` 当子命令，实际收到 `--image`，打开任何镜像立刻报「未知的 fs 子命令」。
+   现在统一 `runFs(command, options)`，顺序固定 `fs <子命令> --image ... --module ...`。
+2. **运行面板只认源代码**：手里有编好的 `.slyz` 反而选不出来。现在选源码则先编译、选镜像
+   则直接执行，资源管理器右键也支持。
+
+根因值得记住：冒烟测试只验证了 `slyzhost` 自己的 CLI 契约，从未验证**扩展真正拼出的
+那条命令行**。前端拼装与后端契约之间的空白，是事故高发区。
+
+### 18.5 架构边界（关系到以后要不要写 IFS）
+
+| 维度 | 现在的用户态宿主 | 内核 IFS |
+| --- | --- | --- |
+| 故障域 | 一个进程 | 整机 |
+| 越界写 | 进程崩 / 数据损坏 | 蓝屏 |
+| 磁盘数据 | 不必信任 | 必须完全不信任 |
+
+- Windows 不给第三方「完整 FSD」提供 WHQL 认证类别；技术上可行（WinBtrfs、Ext2Fsd 是先例），
+  但没有官方支持、没有认证路径、工作量以年计。所以 SlyzFS 不适合走 FSD。
+- 想要「真卷体验」的官方路径是 Cloud Filter API（`cldflt.sys`），WinFsp/Dokan 是通用折中。
+  用户态方案在 mmap、oplock、目录变更通知、系统索引上会一直有隔阂，这是架构必然要付的税。
+- HLK 可以当驱动漏洞检测工具用：它的价值在 **Kernel Mode Fault Injection + 强制
+  Driver Verifier（Special Pool）+ PnP/Power 遍历**。但它不构造恶意磁盘，所以
+  「解析不可信结构」这一层必须自己写 fuzzer 补。而这一层现在就能在 `slyzhost` 里跑
+  （崩了只是进程退出，调用栈完整），比在内核里撞蓝屏便宜两个数量级。
+
+### 18.6 验证
+
+`node scripts/smoke.mjs --repo <SaylterOS>`，25 项全绿（格式化 → 三卷挂载 → 增删改查 →
+中文往返 → 错误路径 → 编译运行）。安装后用包内二进制实测：`saylter-ide.img`（128MB）
+挂载三卷成功，根目录 `Programs / etc / system`。
+
+安装注意：`code --install-extension --force` 不会删除旧版本目录，两个版本会并存且宿主
+仍跑旧版内存镜像。升级必须「卸载 → 删残留目录 → 安装」。
+
+---
+
+## 19. SGDS：Saylter Graphics Display Subsystem（2026-12-19）
+
+### 19.1 命名定稿
+
+| 项 | 值 |
+| --- | --- |
+| 全称 | Saylter Graphics Display Subsystem |
+| 缩写 | SGDS |
+| 内核前缀 | `sgds_` |
+| 用户态库 | `libsgds`（未实现） |
+| ABI 版本 | `SGDS_ABI_VERSION = 0x00010000` |
+| 规格真源 | `docs/sgds.md` |
+
+- 原定名 SGDM（Saylter GPU Display Manager）**已弃用**：`SGDM` 与 GDM 家族只差一个字母，
+  若传闻中的 Super GNOME Display Manager 真的发布，缩写会被直接认领。
+  `SGDS` 同时避开 GDM 家族与联合国 SDGs。
+- 命名免责必须随定义发布：不是 GNOME Display Manager 加强版，不是 Super GNOME
+  Display Manager，与 SDDM/GDM 等登录管理器无关，也与 SDGs 无关。Display 指显示输出
+  管道（scanout / 模式集 / 翻转），不是登录界面。
+- 将来做图形登录管理器禁止叫 `*GDM` / `SGDM` / `SGDS`，用 `slyzgreet` 或 `slyz-session`。
+
+### 19.2 1.0 准入门槛（可证伪）
+
+| # | 判据 | 当前 |
+| --- | --- | --- |
+| C1 | 显存管理器报告分配/驻留/预算，超限 `ENOSPC` | 未满足 |
+| C2 | ≥2 条 DMA 队列 + 围栏回收 | 未满足 |
+| C3 | 提交非阻塞，`submit_us` 与 `flip_us` 分离 | 未满足 |
+| C4 | 超时复位且画面不花 | 满足（继承 `gpu.c`） |
+
+四条全满足才算 SGDS 1.0。现状称 **SGDS Preview**，不是 1.0。
+
+### 19.3 本轮落地的文件
+
+| 文件 | 内容 |
+| --- | --- |
+| `docs/sgds.md` | 规格：判据、对象模型、ABI 48–63、SCS 命令流、状态机、验收 |
+| `src/include/sgds.h` | ABI 头：结构体、枚举、标志位、命令流布局、内核接口声明 |
+| `src/kernel/sgds_core.c` | 骨架：状态镜像、QUERY/STATUS 快照、RESET 降级 |
+| `src/include/saylter_syscall.h` | 注册 `SYS_SGDS_*` 48–63（42–47 留给其它子系统） |
+| `src/kernel/process.c` | 分发 48/61/62；其余号段统一 `EIO` |
+| `src/kernel/shell.c` | `sgds` / `sgds stats` / `sgds reset` / `sgds off` |
+| `src/kernel/kernel.c` | 在 `gpu_start()` 之后调用 `sgds_core_init()` |
+| `build.ps1` | 编译、存在性检查、链接三处加入 `sgds_core` |
+
+骨架阶段只有 48（QUERY）、61（STATUS）、62（RESET）落到实处，其余 12 个调用返回
+`SAYLTER_EIO`。这是把 ABI 先冻结再填实现，不是留空号假装可用。
+
+### 19.4 证据：无 GPU 场景（QEMU 默认 bochs VGA）
+
+```
+[gpu] display device 12341111 (no 2D backend, using VBE framebuffer)
+[GPU] scanout=0 smooth=0
+[SGDS] core init: abi=1.0 backend=none state=absent
+[SGDS] no adapter, CPU rendering only
+[SGDS] submit path not implemented (skeleton), engine mask=0x0
+```
+
+```
+root@os:~# sgds
+SGDS - Saylter Graphics Display Subsystem
+  abi        : 1.0 (0x10000)
+  backend    : none (0)
+  state      : absent
+  adapters   : 0   engines: 0x0
+  scanout    : 1600x900, count 1, format 0
+  memory     : local 0, system 0, used 0
+  submit     : not implemented (skeleton)
+```
+
+### 19.5 证据：虚拟 GPU 场景（`run-ide.ps1 -Headless`，默认挂 virtio-vga）
+
+```
+[VIRTIO] gpu 1af4:00001050 at 00:00000200 bar2=FE800000
+[VIRTIO] common=FE801000 notify=FE803000 device=FE802000 isr=FE801800 mult=4
+[gpu] virtio-gpu selected (QEMU 2D backend)
+[GPU] scanout=0 smooth=0
+[SGDS] core init: abi=1.0 backend=VirtIO GPU 2D (QEMU) state=ready
+[SGDS] submit path not implemented (skeleton), engine mask=0x0
+[GPU] scanout taken, smooth text on
+```
+
+```
+root@os:~# sgds
+SGDS - Saylter Graphics Display Subsystem
+  abi        : 1.0 (0x10000)
+  backend    : VirtIO GPU 2D (QEMU) (2)
+  state      : ready
+  adapters   : 1   engines: 0x0
+  scanout    : 1600x900, count 1, format 0
+  memory     : local 0, system 0, used 0
+  submit     : not implemented (skeleton)
+```
+
+### 19.6 三个踩过的坑
+
+1. **`sgds_core_init()` 不能放在 `gpu_start()` 之前**。`gpu_start()` 在 `kernel.c:239`，
+   之前后端尚未自测，状态机只会读出 `disabled`，是假象。现固定在 GPU 诊断行之后调用。
+2. **`gpu_info_t.backend` 在 `present = 0` 时是脏的**。`gpu.c` 探测失败会清 `present`，
+   但 `backend` 字段仍留着 Intel 默认值，照抄会得到「absent 却号称 Intel Graphics」的
+   自相矛盾输出。`sgds_backend_of()` 现在先判 `present` 再读编号。
+3. **GPU 路径与 CPU 基线必须跑不同的显卡参数**。`run-ide.ps1` 现已默认挂 `virtio-vga`，
+   此时 virtio-gpu 驱动会被探测，SGDS 报 `ready`；要回归纯 CPU 基线（bochs VGA
+   `1234:1111`，SGDS 报 `absent`）必须显式加 `-NoVirtGpu`。此前默认不挂 virtio，
+   所以第一次验证时 `sgds` 永远 `absent`——那不叫「GPU 不可用」，叫测错对象。
+
+### 19.7 技术取舍说明
+
+为了解决【内核态 GUI 短期无法整体外移，但用户态 ABI 又不能事后重造】这个约束，我们采用
+【先冻结 `SYS_SGDS_*` 48–63 号段与结构体布局，内核内置客户端走 `sgds_kernel_submit()`
+共用同一份校验与提交逻辑】；当前实现可以完成【ABI 一次定稿、`sgds` 命令可查真实后端与
+状态机取值、无 GPU 与 virtio 两条路径都经实跑验证】；这个方案适合【GUI 仍在内核、团队
+只有一个人的当前规模】；它的边界是【提交路径尚未实现，`sgds_ready()` 恒 0，12 个系统调用
+返回 `EIO`】；后续想要【真正的非阻塞提交与页翻转】，可以按【VidMm 分配器 → 双队列 +
+围栏 → SUBMIT/FLIP → cmpd 改走 libsgds】增量扩展，不用推翻现有 ABI。
+
+### 19.8 下一步（按依赖顺序）
+
+| 序号 | 内容 | 验收 |
+| --- | --- | --- |
+| 1 | VidMm：4 KiB 粒度分配/释放 + 预算统计 + `ENOSPC` | C1 |
+| 2 | 双队列 + 围栏时间线 + `FENCE_WAIT` | C2 |
+| 3 | SCS 校验器 + `SUBMIT` 非阻塞提交 | C3（前半） |
+| 4 | `SCANOUT_BIND` + `FLIP` 与 vbe 互斥切换 | C3（后半） |
+| 5 | `sgds bench` 双路径对照 + 注入 hang 验证复位 | C4 回归 |
+
+### 19.9 降级阈值修复：一次超时不该判死刑（2026-12-19）`[已验证]`
+
+**现象**：`run-ide.ps1` 默认挂 virtio-vga 后，走到 `SaylterOS login:` 立即出现
+`[GPU] virtio backend disabled, CPU fallback`，整个 GPU 加速在登录界面就没了。
+
+**诊断过程（三步，全部有证据）**：
+
+1. 原降级分支只打一句 `virtio backend disabled`，把原因吞了。补上 reason 转存后得到
+   `reason: transfer/flush timeout, timeout=1 error=0`——是 fence 回收超时，不是设备报错。
+2. 但 `[GPU] scanout taken` 在它之前已经打印，说明 `SET_SCANOUT` 与首帧 transfer 都成功过，
+   队列本身是通的，失败发生在后续某一次。
+3. 加 streak 诊断后拿到决定性一行：
+
+   ```
+   [VGPU] timeout streak=1 fence=00000258 used=00000258 avail=00000258
+   ```
+
+   `used == avail == fence`，即超时判定成立的同时，设备已经把 used 补齐了。**设备没死，
+   只是慢了一拍**，guest 的 400M cycles 等待预算先到期。
+
+**根因**：`virtio_gpu_copy_rect()` 里任何一次 transfer/flush 超时都直接 `vgpu_fail()`
+永久禁用后端。而 [GPU-INTEGRATION.md](file:///d:/Desktop/Ruanftrix/SaylterOS/GPU-INTEGRATION.md)
+第 3.3 节与第 6 节第 7 条写的是"连续 3 次超时即禁用"——实现比设计文档激进，属于实现缺陷。
+
+**修复**：
+
+- `virtio_gpu_info_t` 新增 `timeout_streak`。
+- 单次超时：`timeouts++ / streak++`，返回 `-1`，vbe 用 CPU 重画这一帧，后端保持 ready。
+- 连续 3 次：才 `vgpu_fail("transfer/flush timeout x3")` 永久降级。
+- 任意一次成功即 `streak = 0`。
+- 超时时打印 `streak / fence / used / avail`，下次不必再从零排查。
+
+**验证**（同一次启动内连续压测）：
+
+```
+[VGPU] timeout streak=1 fence=000001E3 used=000001E2 avail=000001E3   <- 偶发，未降级
+gpu: traffic 280 blits, 103339008 bytes, 566 fences
+     errors : 1 timeouts, 0 device errors
+     last error: transfer/flush timeout (transient)
+gpu bench 30:
+  CPU path: avg 85150 us  min 54218 us  max 200276 us  0/30 on path
+  GPU path: avg  3045 us  min   898 us  max  29221 us  30/30 on path
+  verdict: GPU faster (3% of CPU time), keep backend
+```
+
+修复前：1 次超时 → 后端死亡 → 30 帧全部回落 CPU（85ms/帧）。
+修复后：1 次超时 → 单帧 CPU 补画 → 后续 30 帧 GPU 全命中（3ms/帧）。
+
+**顺带暴露的操作性问题**：调试期间出现"卡住"假象，真因是**上一个 QEMU 实例没退出**，
+占着 `tcp:127.0.0.1:4470` 与 `build\serial-run.log` 的独占句柄。新实例启动时 QEMU 报
+`Failed to find an available port` 后直接退出，而启动脚本运行在隐藏窗口里，错误没人看见；
+同时 `Get-Content` 读被独占的串口日志会失败，于是被误判为"QEMU 没起来"。
+读被 QEMU 占用的日志必须用共享模式：
+
+```powershell
+$fs = [System.IO.File]::Open((Resolve-Path 'build\serial-run.log'), 'Open', 'Read', 'ReadWrite')
+```
+
+**取舍说明**：为了解决【宿主一时繁忙会让 virtio 命令晚一拍完成，而原来的降级判定把"晚一拍"
+当成"设备失联"】这个约束，我们采用【连续 3 次超时才永久降级，单次超时只让这一帧走 CPU
+补画】；当前实现可以完成【偶发抖动不丢 GPU 加速，真实 hang 仍能在 3 帧内降级且画面不花】；
+这个方案适合【QEMU 单线程与构建任务并发的开发机】；它的边界是【设备真 hang 时会多付出
+最多 3 帧的等待时间，约 400ms 一次性开销】；后续想要【更精细的健康判定】，可以按
+【把等待预算改为自适应（按最近 N 帧完成时间中位数调整）→ 引入围栏超时后主动查询
+used 而非立即返回】增量扩展，不用推翻现有降级路径。
+
+### 19.10 run-ide.ps1 启动自检（2026-12-19）`[已验证]`
+
+**目的**：让 19.9 末尾那种"假卡死"不再需要靠猜。残留 QEMU 会占住 `tcp:4470` 与
+`build\serial-run.log` 的独占句柄，新实例被 QEMU 自己弹回，错误又落在隐藏窗口里。
+
+**实现**：
+
+| 项 | 行为 |
+| --- | --- |
+| 默认 | 检测到 `qemu-system*` 残留 → 列出 PID 与进程名 → `exit 1` |
+| `-KillStale` | 自动结束残留后继续启动 |
+| `-Headless` | 额外检查 `tcp:4470` 的监听者，报出占用 PID 与进程名 |
+| 位置 | 自检排在串口日志选择**之前**，避免"先换了个日志再退出"的二次困惑 |
+
+**验证**：
+
+- 制造残留后第二次启动：`[ERROR] 已有 QEMU 在运行，它会占用 monitor 4470 与串口日志：pid 15684 qemu-system-x86_64`，`exit=1`，无多余 WARN。
+- 端口占用分支：`[ERROR] tcp:4470 已被 pid 15684 (qemu-system-x86_64) 监听`，`exit=1`。
+- `-KillStale`：清理后正常启动，日志落回 `serial-run.log`，连续 3 次
+  `timeout streak=1` 均未降级，`sgds` 报 `state=ready`。
+
+**启动方式的坑**：自动化里不要用 `Start-Process -WindowStyle Hidden` 去拉 `run-ide.ps1`。
+父 pwsh 退出时会连带 QEMU 一起消失，表现为"启动成功但进程没了"。正确做法是用后台
+Shell 任务直接跑脚本，或前台运行；排查时先确认 `Get-Process -Name 'qemu-system*'`。
+
+---
+
+## 20. GUI 期间 TTY 输出顶飞画面（2026-12-19）`[已验证]`
+
+### 20.1 现象
+
+进入图形桌面后，后台任务（NTP 校时、挂载、错误日志）的 `printk` 仍然写进 TTY，
+触发整屏滚动。表现为：
+
+- 桌面每隔几秒整体上移一行，任务栏被顶走；
+- 鼠标能移动，但点击无响应，键盘按下去界面不理；
+- 串口里只有一句 `[NTP] sync ok`，看不出任何异常。
+
+这是**致命级**问题：用户不会报 bug，只会关掉窗口去装别的系统。
+
+### 20.2 根因
+
+`tty_putchar` 的屏幕输出只由 `g_screen_output` 一个开关控制：
+
+```c
+if (g_screen_output) tty_screen_putc(c);
+```
+
+而 GUI 启动分支（`shell.c` 的 `bootmode gui` 路径与 `cmd_gui`）**只调了 `tty_clear()`，
+从未关闭这个开关**。`kernel.c` 启动早期虽然 `tty_set_screen_output(0)`，但 shell 初始化时
+（`shell.c:5683`）又把它打开了，之后进入 GUI 没有任何一处再关。
+
+于是 GUI 运行期间任何一个 `printk` 都会落到屏幕上，`tty_screen_putc` 触发滚动，
+`gfx_present_with_mouse` 再直写上屏，把图形会话的帧顶掉。
+
+### 20.3 修复：GUI 独占锁（不是补丁式静音）
+
+只在进 GUI 时关一次是不够的——几分钟后的后台任务会把开关重新打开。因此改成**上锁**：
+
+| 位置 | 改动 |
+| --- | --- |
+| `tty.c` | 新增 `g_gui_exclusive`；`tty_set_screen_output(1)` 在独占期间直接返回；`tty_clear()` 在独占期间直接返回 |
+| `tty.h` | 声明 `tty_set_gui_exclusive()` / `tty_gui_exclusive()` |
+| `gui.c` | `gui_main()` 第一句 `tty_set_gui_exclusive(1)`，立即静音 |
+| `shell.c` | 两处 `gui_main()` 返回后先 `tty_set_gui_exclusive(0)` 再清屏 |
+
+`tty_set_gui_exclusive(1)` 同时把 `g_screen_output` 清零，保证最后一个字节也不会漏到画面上。
+`tty_clear()` 加锁是因为它会 `gfx_paint_all()` + `gfx_present_with_mouse()` 直接整屏重绘，
+GUI 期间执行等于擦掉当前帧。
+
+`tty_repaint()` 只在 shell 命令上下文调用（`shell.c:2089`、`shell.c:4556`），GUI 期间不会
+触发，因此未加锁——避免无意义改动。
+
+### 20.4 验证证据
+
+进入 GUI 后间隔 5 秒截两帧（QEMU screendump，1600×900）：
+
+```
+a_len=4320016  b_len=4320016
+diff_bytes=0   total=4320000   pct=0
+```
+
+**两帧逐字节完全一致**。若 TTY 仍在滚动，画面整体上移，diff 会是几十个百分点。
+
+同一次启动的串口还给出了批处理在真实渲染中生效的直接证据：
+
+```
+[GUI] compositor service online (cmpd)
+[VGPU] batch path active, first batch cmds=6
+```
+
+首帧批量提交 6 条命令（3 个脏矩形合成一批），不是基准命令里跑出来的数字。
+
+### 20.5 run-ide.ps1 的相应调整
+
+原"启动前自检"会在默认模式下检测所有 QEMU 并 `exit 1`，`-KillStale` 还会主动结束进程。
+这套机制会直接打断人工试水，已按下面方式收敛：
+
+| 项 | 现在行为 |
+| --- | --- |
+| 串口日志 | **默认关闭**，只有 `-Headless` 才写 `build\serial-run.log` |
+| 端口 4470 检查 | 只在 `-Headless` 下执行（只有它开 monitor） |
+| 残留 QEMU 检测 | **删除**；带窗口模式允许多实例并存 |
+| `-KillStale` | **删除**；工具不替使用者决定该杀哪个实例 |
+
+### 20.6 操作纪律（写给以后的我）
+
+调试期间曾通过 4470 向一个**不属于本次测试的** QEMU 实例注入按键（`root` / `bootmode gui` /
+`reboot`）。即使目的是验证，这也越界了：monitor 端口属于某个正在运行的会话，
+不是"谁连上谁做主"。
+
+规则：
+
+1. 启动前先看 4470 是否被占；被占就**换端口或停下**，不要接管别人的 monitor。
+2. 结束进程只按 PID，禁止 `Get-Process -Name 'qemu-system*' | Stop-Process` 这种一锅端。
+3. 验证用的截图、临时脚本用完即删，不留在 `build\` 里。
+
+

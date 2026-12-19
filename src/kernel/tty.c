@@ -24,6 +24,7 @@
 #include "mouse.h"
 #include "unicode.h"
 #include "debug.h"
+#include "clock.h"
 
 /* VGA 文本模式常量 */
 #define VGA_MEM   0xB8000
@@ -66,6 +67,10 @@ static uint16_t scroll_limit = 24;
 /* 屏幕输出开关：启动阶段关闭后，printk 只写串口，
  * 屏幕上只保留图形启动画面与登录界面。 */
 static int g_screen_output = 1;
+/* GUI 独占：进入图形会话后为 1。此时任何"打开屏幕输出"的请求都被
+ * 忽略，tty_clear/tty_repaint 也一律不执行——否则后台 printk（授时、
+ * 挂载、错误日志）会把图形画面往上顶一行，输入与重绘随之错位。 */
+static int g_gui_exclusive;
 
 /* 图形模式光标形态：1 = 方块（插入），0 = 下划线（覆盖） */
 static uint8_t gfx_cursor_block = 1;
@@ -78,8 +83,23 @@ static uint8_t gfx_cursor_block = 1;
 
 static uint32_t cells[TTY_MAX_ROWS][TTY_MAX_COLS];
 
-/* 批量绘制深度（保留 API；直写帧缓冲后不再需要脏矩形合并） */
+/* 批量绘制深度：tty_begin_batch / tty_end_batch 之间的所有字符输出
+ * 合并成一次上屏。光标闪烁、鼠标补画与脏区提交都在 tty_end_batch
+ * 收口，避免每个字符都发一条 GPU 呈现命令。 */
 static int batch_depth = 0;
+
+/* 批次内发生过绘制、等待批次结束时统一上屏。 */
+static int g_present_pending = 0;
+
+/* 两次真正上屏之间的最小间隔（毫秒）。
+ *
+ * 终端连续输出（help、cat 大文件）时，每一行都可能触发一次整屏滚动：
+ * CPU 搬移整块 backbuffer 之后再让 GPU transfer 整屏。实测 VirtGpu 下
+ * 一次整屏呈现约 10~14 ms，一屏 help 文本要滚几十次，输出就被拖到十几秒。
+ * 把呈现节流到 16 ms（约 60 Hz）后，中途的滚屏只累积脏区，由下一帧
+ * 合并提交；屏幕观感仍是"连续滚动"，命令耗时却下降一个数量级。 */
+#define TTY_PRESENT_MIN_MS 16u
+static uint32_t g_present_last_ms = 0;
 
 /* ============================================================
  * TTY 鼠标与回滚历史
@@ -142,10 +162,12 @@ static void gfx_scroll_up(void);
 static void gfx_draw_glyph(int x, int y);
 static void gfx_draw_cursor_overlay(void);
 static void gfx_present(void);
+static void gfx_present_with_mouse(void);
 static void gfx_paint_row(int y);
 static void tty_view_repaint(void);
 static void tty_mouse_paint(void);
 static void tty_mouse_erase(void);
+static void tty_mouse_poll(void);
 static void tty_snap_live(void);
 
 /* ============================================================
@@ -244,21 +266,18 @@ static void gfx_draw_glyph(int x, int y) {
     }
 }
 
-/* 光标闪烁计时：PIT 通道 0 的 16 位递减计数器（默认 1.193182MHz）。
- * 纯软件实现，不依赖任何图形硬件光标。 */
-#define PIT_INPUT_HZ   1193182u
-#define PIT_BLINK_HALF (PIT_INPUT_HZ / 2u)   /* 0.5 秒 */
+/* 光标闪烁计时：统一时钟（TSC 校准，毫秒精度）。
+ *
+ * 原先直接 latch PIT 通道 0 的 16 位递减计数器并累加"两次采样差值"，
+ * 前提是两次采样之间不会跨圈。抢占式调度把 PIT 改成 1 kHz 之后，
+ * 计数器每 1 ms 就回绕一次，而终端刷新间隔是十几毫秒，那种累加会
+ * 静默算错——光标会变成几百秒才闪一下。改用 clock 的毫秒计时后，
+ * 闪烁节奏与 PIT 分频、PIT 是否被重编程完全无关。 */
+#define CURSOR_BLINK_HALF_MS 500u
 
-static uint32_t pit_last_count = 0;
-static uint32_t pit_accum = 0;
+static uint32_t cursor_last_ms = 0;
+static uint32_t cursor_accum_ms = 0;
 static int cursor_on = 1;
-
-static uint16_t pit_read_count(void) {
-    outb(0x43, 0x00);                 /* latch channel 0 */
-    uint8_t lo = inb(0x40);
-    uint8_t hi = inb(0x40);
-    return (uint16_t)((uint16_t)lo | ((uint16_t)hi << 8));
-}
 
 static void gfx_draw_cursor_overlay(void) {
     if (cursor_x >= tty_cols || cursor_y >= tty_rows) return;
@@ -273,7 +292,7 @@ static void gfx_draw_cursor_overlay(void) {
 
     /* 任何一次显式重绘都视为"用户又在操作"，光标立即恢复可见并重新计时 */
     cursor_on = 1;
-    pit_accum = 0;
+    cursor_accum_ms = 0;
 
     if (gfx_cursor_block) {
         /* Ins 插入模式：底部半个字符高度的实心块 */
@@ -288,8 +307,61 @@ static void gfx_draw_cursor_overlay(void) {
     }
 }
 
-/* 保留 API：直写模式下没有待回写的脏区 */
+/* 终端刷新出口。
+ * 无 GPU 时 vbe_fb_* 直写 LFB，这里无事可做；virtio 扫描输出激活
+ * 后 vbe_fb_* 改为写 backbuffer 并累积脏区，这里把脏区一次性交给
+ * GPU 上屏。tty 的所有输出路径都在这一个点收敛，因此每个刷新周期
+ * （一行输出、一次滚动、一次清屏）只产生一次 GPU 命令。 */
 static void gfx_present(void) {
+    /* 批次内（一次 printk 的所有字符）只记录"待上屏"，由 tty_end_batch
+     * 合并提交。这是本文件 batch 机制原本的设计意图——此前 begin/end
+     * 只改了计数却没人读取，结果每个字符都触发一次完整上屏。
+     *
+     * VirtGpu 接管扫描输出后，每次上屏都是一条 virtio 2D 命令加等待；
+     * 一屏 help 文本要发上千条命令，输出能拖到十几秒。合并成"一行一次"
+     * 后，命令数下降两个数量级。 */
+    if (batch_depth > 0) {
+        g_present_pending = 1;
+        return;
+    }
+
+    /* 时间节流：距上次真正上屏不足 16 ms 就只保留脏区，
+     * 由下一个批次（或 tty_tick）合并提交。 */
+    uint32_t now = clock_ms();
+    if ((uint32_t)(now - g_present_last_ms) < TTY_PRESENT_MIN_MS) {
+        g_present_pending = 1;
+        return;
+    }
+
+    g_present_last_ms = now;
+    g_present_pending = 0;
+    vbe_fb_present();
+}
+
+/* 刷新批次的统一收口：先泵一次鼠标输入，再补画指针，最后上屏。
+ *
+ * 为什么必须在"上屏"这个位置泵输入：
+ *   终端输出（printk/help 列表）是一整段同步调用，主循环根本回不到
+ *   tty_tick()，期间鼠标事件无人消费——表现就是"输出多久，指针冻多久"。
+ *   把轮询挂到每个刷新批次上，输出多少行就更新多少次指针。
+ *
+ * 为什么先 poll 再 paint：poll 里会擦掉旧位置的指针、写入新位置；
+ * 随后 paint 再画一次，是为了盖在"刚刚输出、覆盖到指针区域"的文字之上。
+ * paint 是幂等的直接像素写，重复调用只多几百次写。
+ *
+ * 重入保护：滚轮翻历史会走到 tty_view_repaint → 这里，若再 poll 就会
+ * 递归。标志位只放行最外层一次输入泵。
+ */
+static int g_mouse_pump_active = 0;
+
+static void gfx_present_with_mouse(void) {
+    if (mouse_on && !g_mouse_pump_active) {
+        g_mouse_pump_active = 1;
+        tty_mouse_poll();
+        tty_mouse_paint();
+        g_mouse_pump_active = 0;
+    }
+    gfx_present();
 }
 
 /* ============================================================
@@ -363,14 +435,17 @@ static void tty_view_repaint(void) {
     mouse_shown = 0;
 }
 
+/* 单像素绘制必须走统一后端，不能直接写 vbe_current.framebuffer。
+ *
+ * 无 GPU 加速时 vbe_fb_* 就是直写 LFB，与手写等价；但 virtio GPU
+ * 扫描输出激活后，vbe_fb_* 改为写 backbuffer 并累积脏区，由
+ * gfx_present() 一次性上传。若这里仍然直写 LFB，鼠标像素既没进
+ * backbuffer（下一次 present 会用旧内容覆盖），也不会被脏区机制
+ * 上传——表现就是 VirtGpu 模式下执行 `mouse on` 完全看不到指针。 */
 static void tty_mouse_pixel(int x, int y, uint32_t color) {
     if (x < 0 || y < 0) return;
     if (x >= (int)vbe_current.width || y >= (int)vbe_current.height) return;
-    volatile uint32_t *p =
-        (volatile uint32_t *)((uint8_t *)(uintptr_t)vbe_current.framebuffer +
-                              (uint32_t)y * vbe_current.pitch +
-                              (uint32_t)x * 4u);
-    *p = color;
+    vbe_fb_fill_rect((uint16_t)x, (uint16_t)y, 1, 1, color);
 }
 
 static void tty_mouse_paint(void) {
@@ -432,7 +507,7 @@ static void tty_snap_live(void) {
     if (view_off == 0) return;
     view_off = 0;
     tty_view_repaint();
-    if (mouse_on) tty_mouse_paint();
+    gfx_present_with_mouse();
 }
 
 static void tty_mouse_set_view(int off) {
@@ -441,7 +516,7 @@ static void tty_mouse_set_view(int off) {
     if (off == view_off) return;
     view_off = off;
     tty_view_repaint();
-    if (mouse_on) tty_mouse_paint();
+    gfx_present_with_mouse();
 }
 
 static void tty_mouse_poll(void) {
@@ -497,7 +572,9 @@ int tty_mouse_set_enabled(int on) {
         mouse_x = (int)vbe_current.width / 2;
         mouse_y = (int)vbe_current.height / 2;
         mouse_shown = 0;
-        tty_mouse_paint();
+        /* 命令是独立入口，不像 tty_tick 有统一刷新收口，
+         * 这里必须自己画指针并上屏，否则 VirtGpu 下看不到。 */
+        gfx_present_with_mouse();
     }
     return 1;
 }
@@ -512,25 +589,22 @@ void tty_tick(void) {
 
     if (!tty_gfx) return;
 
-    /* 空闲时处理鼠标：移动光标、滚轮翻阅历史。 */
-    if (mouse_on) tty_mouse_poll();
+    uint32_t now = clock_ms();
+    uint32_t delta = now - cursor_last_ms;
+    cursor_last_ms = now;
+    if (delta) cursor_accum_ms += delta;
 
-    uint16_t now = pit_read_count();
-    int32_t delta = (int32_t)pit_last_count - (int32_t)now;
-    if (delta < 0) delta += 65536;    /* 16 位计数器回绕 */
-    pit_last_count = now;
-    if (delta <= 0) return;
+    if (cursor_accum_ms >= CURSOR_BLINK_HALF_MS) {
+        cursor_accum_ms -= CURSOR_BLINK_HALF_MS;
+        /* 擦除 → 等待 → 重绘，形成闪烁 */
+        gfx_draw_glyph(cursor_x, cursor_y);
+        cursor_on = !cursor_on;
+        if (cursor_on) gfx_draw_cursor_overlay();
+    }
 
-    pit_accum += (uint32_t)delta;
-    if (pit_accum < PIT_BLINK_HALF) return;
-    pit_accum -= PIT_BLINK_HALF;
-
-    /* 擦除 → 等待 → 重绘，形成闪烁 */
-    gfx_draw_glyph(cursor_x, cursor_y);
-    cursor_on = !cursor_on;
-    if (cursor_on) gfx_draw_cursor_overlay();
-    /* 光标重绘可能覆盖鼠标箭头的一部分，补画一次。 */
-    if (mouse_on) tty_mouse_paint();
+    /* 鼠标轮询、指针补画与上屏都收敛在统一出口里：
+     * 本函数每轮都要走到这里，否则光标闪烁和指针移动都上不了屏。 */
+    gfx_present_with_mouse();
 }
 
 static void gfx_paint_row(int y) {
@@ -543,7 +617,7 @@ static void gfx_paint_row(int y) {
 static void gfx_paint_row_with_cursor(int y) {
     gfx_paint_row(y);
     if ((int)cursor_y == y) gfx_draw_cursor_overlay();
-    gfx_present();
+    gfx_present_with_mouse();
 }
 
 /* 整屏重绘：先整屏填背景，再只画非空字符。
@@ -571,6 +645,9 @@ static void gfx_paint_all(void) {
         }
     }
     gfx_draw_cursor_overlay();
+    /* 整屏重绘是一个完整刷新批次，脏区在这里一次性上屏。
+     * GPU 后端下缺少这一步会导致清屏/重绘只改了 backbuffer。 */
+    gfx_present_with_mouse();
 }
 
 /* 从影子字符矩阵强制重绘整个屏幕。
@@ -578,7 +655,7 @@ static void gfx_paint_all(void) {
 void tty_repaint(void) {
     if (!tty_gfx) return;
     tty_view_repaint();
-    if (mouse_on) tty_mouse_paint();
+    gfx_present_with_mouse();
 }
 
 /* ============================================================
@@ -643,7 +720,9 @@ static void gfx_scroll_up(void) {
         gfx_paint_row(oy);
     }
     gfx_draw_cursor_overlay();
-    if (mouse_was) tty_mouse_paint();
+    /* 滚动同样是一个完整刷新批次：搬移结果与鼠标层要一起上屏。
+     * VirtGpu 下缺少这一步，滚动只改 backbuffer，屏幕看起来"卡住"。 */
+    gfx_present_with_mouse();
 }
 
 /* ============================================================
@@ -678,8 +757,8 @@ void tty_init(void) {
     cursor_x = 0;
     cursor_y = 0;
     scroll_limit = (uint16_t)(tty_rows - 1);
-    pit_last_count = pit_read_count();
-    pit_accum = 0;
+    cursor_last_ms = clock_ms();
+    cursor_accum_ms = 0;
     cursor_on = 1;
     tty_clear();
 }
@@ -689,6 +768,9 @@ void tty_init(void) {
  * ============================================================ */
 
 void tty_clear(void) {
+    /* GUI 独占期间禁止清屏：tty_clear 会整屏重绘并直接上屏，等于把
+     * 图形会话的帧擦掉。退出 GUI 时调用方会先解除独占。 */
+    if (g_gui_exclusive) return;
     if (tty_gfx) {
         for (int y = 0; y < (int)tty_rows; y++) {
             for (int x = 0; x < (int)tty_cols; x++) {
@@ -704,7 +786,7 @@ void tty_clear(void) {
         view_off = 0;
         mouse_shown = 0;
         gfx_paint_all();
-        if (mouse_on) tty_mouse_paint();
+        gfx_present_with_mouse();
         return;
     }
 
@@ -739,7 +821,7 @@ void tty_set_cursor(uint16_t x, uint16_t y) {
     /* 擦掉旧光标：重画旧格字符，再叠加新光标 */
     gfx_draw_glyph(ox, oy);
     gfx_draw_cursor_overlay();
-    gfx_present();
+    gfx_present_with_mouse();
 }
 
 void tty_set_cursor_shape(uint8_t start_scanline, uint8_t end_scanline) {
@@ -758,7 +840,7 @@ void tty_set_cursor_shape(uint8_t start_scanline, uint8_t end_scanline) {
     gfx_cursor_block = block;
     gfx_draw_glyph(cursor_x, cursor_y);
     gfx_draw_cursor_overlay();
-    gfx_present();
+    gfx_present_with_mouse();
 }
 
 void tty_set_scroll_limit(uint16_t row) {
@@ -779,7 +861,7 @@ void tty_set_scroll_limit(uint16_t row) {
     if (oy != (int)cursor_y) {
         gfx_draw_glyph(ox, oy);
         gfx_draw_cursor_overlay();
-        gfx_present();
+        gfx_present_with_mouse();
     }
 }
 
@@ -814,7 +896,7 @@ void tty_commit_reserved(void) {
         cursor_x = 0;
         cursor_y = scroll_limit;
         gfx_paint_all();
-        if (mouse_on) tty_mouse_paint();
+        gfx_present_with_mouse();
         return;
     }
 
@@ -855,7 +937,7 @@ void tty_clear_row(uint16_t row, uint8_t attr) {
         cells[row][col] = blank_cell(attr);
     }
     gfx_paint_row_with_cursor(row);
-    if (mouse_on) tty_mouse_paint();
+    gfx_present_with_mouse();
 }
 
 void tty_clear_from(uint16_t x, uint16_t y) {
@@ -877,8 +959,7 @@ void tty_clear_from(uint16_t x, uint16_t y) {
         gfx_draw_glyph(col, y);
     }
     if ((int)cursor_y == y && cursor_x >= x) gfx_draw_cursor_overlay();
-    gfx_present();
-    if (mouse_on) tty_mouse_paint();
+    gfx_present_with_mouse();
 }
 
 void tty_put_at(uint16_t x, uint16_t y, char c, uint8_t attr) {
@@ -892,8 +973,7 @@ void tty_put_at(uint16_t x, uint16_t y, char c, uint8_t attr) {
     cells[y][x] = cell_value(c, attr);
     gfx_draw_glyph(x, y);
     if (cursor_x == x && cursor_y == y) gfx_draw_cursor_overlay();
-    gfx_present();
-    if (mouse_on) tty_mouse_paint();
+    gfx_present_with_mouse();
 }
 
 int tty_put_at_cp(uint16_t x, uint16_t y, uint16_t cp, uint8_t attr) {
@@ -921,8 +1001,7 @@ int tty_put_at_cp(uint16_t x, uint16_t y, uint16_t cp, uint8_t attr) {
     cells[y][x + 1] = cell_make(CELL_CONT, attr);
     gfx_draw_glyph(x, y);
     if (cursor_x == x && cursor_y == y) gfx_draw_cursor_overlay();
-    gfx_present();
-    if (mouse_on) tty_mouse_paint();
+    gfx_present_with_mouse();
     return 2;
 }
 
@@ -952,6 +1031,11 @@ void tty_begin_batch(void) {
 void tty_end_batch(void) {
     if (batch_depth <= 0) return;
     batch_depth--;
+    if (batch_depth == 0 && g_present_pending) {
+        /* 批次结束：把攒下的脏区一次性推上屏（此时 depth 已归零，
+         * gfx_present 会真正执行，而不是继续转成 pending）。 */
+        gfx_present_with_mouse();
+    }
 }
 
 /* ============================================================
@@ -970,7 +1054,7 @@ static void tty_newline(void) {
             gfx_scroll_up();
         } else {
             gfx_draw_cursor_overlay();
-            gfx_present();
+            gfx_present_with_mouse();
         }
         return;
     }
@@ -1015,7 +1099,7 @@ static void tty_backspace(void) {
     gfx_draw_glyph(nx + 1, cursor_y);
     gfx_draw_glyph(nx + 2, cursor_y);
     gfx_draw_cursor_overlay();
-    gfx_present();
+    gfx_present_with_mouse();
 }
 
 /* 输出一个已解码的码位：负责换行、双格占用与光标推进 */
@@ -1051,7 +1135,7 @@ static void tty_put_cp(uint32_t cp) {
     cursor_x = (uint16_t)(cursor_x + w);
     /* 旧格去掉光标，新格补上光标 */
     gfx_draw_cursor_overlay();
-    gfx_present();
+    gfx_present_with_mouse();
 }
 
 /* 只写屏幕（图形或文本），不回显串口 */
@@ -1156,7 +1240,22 @@ void tty_putchar(char c) {
     if (g_screen_output) tty_screen_putc(c);
 }
 
+void tty_set_gui_exclusive(int on) {
+    g_gui_exclusive = on ? 1 : 0;
+    if (g_gui_exclusive) {
+        /* 进入独占立刻静音，不让最后一个字节漏到画面上 */
+        g_screen_output = 0;
+    }
+}
+
+int tty_gui_exclusive(void) {
+    return g_gui_exclusive;
+}
+
 void tty_set_screen_output(int on) {
+    /* GUI 独占期间"打开屏幕输出"一律无效：调用方可能是几分钟后的某个
+     * 后台任务，它没有能力判断自己正在污染图形会话。 */
+    if (on && g_gui_exclusive) return;
     g_screen_output = on ? 1 : 0;
 }
 

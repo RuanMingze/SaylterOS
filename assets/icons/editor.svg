@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 文本编辑器：纸张 + 三条镂空文字线 + 右下角的笔。
+     白色线条叠在白色纸张上等于看不见，必须把三条线作为纸张的子路径
+     用 evenodd 挖空，换任何背景色都能看出"写字的纸"。
+     彩色：纸张浅灰白，笔用强调蓝。 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M3 2 L16 2 L16 22 L3 22 Z
+           M6 7 L13 7 L13 8.6 L6 8.6 Z
+           M6 11 L13 11 L13 12.6 L6 12.6 Z
+           M6 15 L11 15 L11 16.6 L6 16.6 Z"
+        fill-rule="evenodd" fill="#E8E8E8"/>
+  <polygon points="15,17 22,10 22,17" fill="#4CC2FF"/>
+</svg>

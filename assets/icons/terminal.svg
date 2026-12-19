@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 终端：四条边拼成的边框 + 提示符三角 + 光标横线。
+     彩色：边框与提示符用终端绿，光标用浅灰，在深色任务栏上可辨。 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <rect x="2" y="3" width="20" height="2" fill="#3DDC84"/>
+  <rect x="2" y="19" width="20" height="2" fill="#3DDC84"/>
+  <rect x="2" y="3" width="2" height="18" fill="#3DDC84"/>
+  <rect x="20" y="3" width="2" height="18" fill="#3DDC84"/>
+  <polygon points="7,8 12,12 7,16" fill="#3DDC84"/>
+  <rect x="13" y="14" width="6" height="2" fill="#E8E8E8"/>
+</svg>

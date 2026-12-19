@@ -229,6 +229,19 @@ int main(int argc, char **argv) {
         *eq = '\0';
         const char *src_path = spec;
 
+        /* 目标路径可以带可选的权限后缀：<src>=<dst>|<八进制 mode>。
+         * 预置文件默认权限由文件系统给出，但许可证这类文件必须只读，
+         * 否则用户一条普通的重定向命令就能把它改掉。Windows 路径不允许
+         * '|'，用它与路径分隔不会产生歧义。 */
+        int preset_mode = 0;
+        {
+            char *bar = std::strchr(eq + 1, '|');
+            if (bar) {
+                *bar = '\0';
+                preset_mode = (int)std::strtol(bar + 1, nullptr, 8);
+            }
+        }
+
         int drive = 0;
         const char *rel = nullptr;
         drive_and_path(eq + 1, &drive, &rel);
@@ -256,6 +269,12 @@ int main(int argc, char **argv) {
         int64_t written = fs(SFS_OP_WRITE, h, (int64_t)(uintptr_t)data, size, 0);
         fs(SFS_OP_CLOSE, h, 0, 0, 0);
         std::free(data);
+
+        /* 权限必须在关闭写入句柄之后设置：打开可写句柄会顺带刷新
+         * 访问时间与 size，覆盖掉提前设好的只读位。 */
+        if (preset_mode > 0) {
+            fs(SFS_OP_CHMOD, drive, (int64_t)(uintptr_t)dest_utf8, preset_mode, 0);
+        }
 
         if (written != (int64_t)size) {
             std::fprintf(stderr, "mkfs2: short write for '%s' (%lld of %u)\n",

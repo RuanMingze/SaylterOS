@@ -26,6 +26,7 @@
 #include "mem.h"
 #include "net.h"
 #include "system_cfg.h"
+#include "auth.h"
 #include "task.h"
 #include "image.h"
 #include "audio.h"
@@ -33,7 +34,9 @@
 #include "faultlab.h"
 #include "slyz3.h"
 #include "slyzui.h"
+#include "sched.h"
 #include "slyzfs_part.h"
+#include "icon.h"
 
 /* gui.c 每帧统计的 CPU 占用（千分比），由 gui.c 提供的访问器读取 */
 extern uint32_t gui_system_cpu_permille(void);
@@ -41,7 +44,22 @@ extern uint32_t gui_system_cpu_permille(void);
 extern void gui_theme_apply(int id);
 extern uint32_t gui_theme_color(int slot);
 extern int  gui_tb_pos(void);
+
+/* gui_core.c 的 RTC 写入与本地时间换算。gui_internal.h 是内核私有头，
+ * 应用宿主只声明用到的两个入口。 */
+extern int rtc_set_unix(int64_t unix_sec);
+extern int gui_time_local(int *year, int *month, int *day,
+                          int *hour, int *minute, int *second, int *weekday);
+extern void gui_time_stamp(char *out, int cap);
+
+/* 授时结果只落地一次：sync_poll 每帧都会被脚本调用，写 CMOS 与
+ * 落盘必须幂等，否则会把 RTC 与配置文件反复重写。 */
+static int g_ntp_sync_applied;
 extern void gui_taskbar_set_pos(int pos);
+
+/* gui_icon.c：ICON 段注册与注销（gui_internal.h 不向应用宿主暴露） */
+extern int  gui_icon_register_embedded(int win, const uint8_t *data, int len, int format);
+extern void gui_icon_unregister(int win);
 
 /* shell.c 的命令行执行入口：v3 的 os.exec 复用同一套命令解析 */
 extern int shell_exec_line(char *line);
@@ -50,6 +68,13 @@ extern int shell_exec_line(char *line);
 extern void kserial_putchar(char c);
 extern void kserial_puts(const char *s);
 extern void kserial_dec32(uint32_t v);
+
+/* 版本信息取值（slyz3_tty.c 实现）：TTY 与 GUI 共用同一份文案，
+ * 避免两边各写一份导致换工作树变种时漏改。 */
+extern int slyz_ver_info_text(int key, char *out, int cap);
+
+/* gui_dwm.c：固定尺寸窗口标志（winver 式对话框，禁缩放禁最大化）。 */
+extern void gui_set_window_fixed(int id, int on);
 
 /* ============================================================
  * SlyzFS 接口（与 shell.c 保持同一份 71 字节目录项定义）
@@ -166,6 +191,61 @@ static struct GuiSlyzApp *app_for_win(int win) {
     return 0;
 }
 
+/* 镜像路径：图标查找需要"同名文件"时使用。 */
+const char *gui_app_path(int win) {
+    struct GuiSlyzApp *a = app_for_win(win);
+    if (!a || !a->path[0]) return 0;
+    return a->path;
+}
+
+/* ============================================================
+ * ICON 段
+ * ------------------------------------------------------------
+ * slyz3c --icon 把图标原始字节追加在 code 之后，头部 offset 44 保存
+ * 段偏移。这里只做边界与魔数校验，然后把载荷交给图标层；不做任何
+ * 格式转换，保证"容器里的字节就是打包时的字节"。
+ *
+ * 旧镜像该字段恒为 0，直接跳过；损坏的段同样跳过而不是让整个应用
+ * 加载失败——图标比应用本身次要。
+ * ============================================================ */
+
+static uint16_t slz_rd16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t slz_rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void slyz_icon_load(struct GuiSlyzApp *a) {
+    if (!a || !a->image || a->image_size < SLYZ3_HEADER_SIZE) return;
+
+    uint32_t off = slz_rd32(a->image + SLYZ3_HDR_ICON);
+    if (off == 0) return;
+    if (off + SLYZ3_ICON_HEADER > (uint32_t)a->image_size) return;
+
+    const uint8_t *p = a->image + off;
+    if (p[0] != SLYZ3_ICON_MAGIC0 || p[1] != SLYZ3_ICON_MAGIC1 ||
+        p[2] != SLYZ3_ICON_MAGIC2 || p[3] != SLYZ3_ICON_MAGIC3) {
+        return;
+    }
+    if (slz_rd16(p + 4) != SLYZ3_ICON_VERSION) return;
+
+    uint16_t fmt = slz_rd16(p + 6);
+    uint32_t len = slz_rd32(p + 8);
+    if (len == 0 || len > SLYZ3_ICON_MAX) return;
+    if (off + SLYZ3_ICON_HEADER + len > (uint32_t)a->image_size) return;
+
+    int icon_fmt = ICON_FMT_AUTO;
+    if (fmt == SLYZ3_ICON_FMT_SLYO) icon_fmt = ICON_FMT_SLYO;
+    else if (fmt == SLYZ3_ICON_FMT_PNG) icon_fmt = ICON_FMT_PNG;
+    else if (fmt == SLYZ3_ICON_FMT_ICO) icon_fmt = ICON_FMT_ICO;
+    else if (fmt == SLYZ3_ICON_FMT_SVG) icon_fmt = ICON_FMT_SVG;
+
+    gui_icon_register_embedded(a->win, p + SLYZ3_ICON_HEADER, (int)len, icon_fmt);
+}
+
 static struct GuiSlyzApp *app_for_vm(struct SlyzVm *vm) {
     for (int i = 0; i < GUI_SLYZ_MAX; i++) {
         if (g_slyz_apps[i].used && g_slyz_apps[i].vm == vm) return &g_slyz_apps[i];
@@ -205,7 +285,7 @@ static int evt_pop(struct GuiSlyzApp *a, struct SlyzEvent *out) {
  * ============================================================ */
 
 static void *slyz_gui_alloc(uint32_t bytes) {
-    return kmalloc(bytes);
+    return kmalloc_tag(bytes, "slyz-vm");
 }
 
 static void slyz_gui_free(void *ptr) {
@@ -443,6 +523,23 @@ static int cfg_get_value(const char *key, char *out, int cap) {
         slz_copy(out, pos == 1 ? "top" : (pos == 2 ? "left" : "bottom"), cap);
         return 1;
     }
+    /* 网络授时：设置页"日期与时间"读写这四个键。 */
+    if (slz_strlen(key) == 8 && key[0] == 'n' && key[4] == 'a') {   /* ntp.auto */
+        slz_copy(out, system_cfg_ntp_auto() ? "1" : "0", cap);
+        return 1;
+    }
+    if (slz_strlen(key) == 10 && key[0] == 'n' && key[4] == 's') {  /* ntp.server */
+        slz_copy(out, system_cfg_ntp_server(), cap);
+        return 1;
+    }
+    if (slz_strlen(key) == 15 && key[0] == 'n') {   /* ntp.last_status */
+        slz_copy(out, system_cfg_ntp_last_status(), cap);
+        return 1;
+    }
+    if (slz_strlen(key) == 13 && key[0] == 'n') {   /* ntp.last_time */
+        slz_copy(out, system_cfg_ntp_last_time(), cap);
+        return 1;
+    }
     return 0;
 }
 
@@ -496,6 +593,15 @@ static int cfg_set_value(const char *key, const char *value) {
         else if (value[0] == 'l') pos = 2;
         gui_taskbar_set_pos(pos);
         return 0;
+    }
+    /* 网络授时：设置页"日期与时间"用同一套 cfg.get/cfg.set 读写，
+     * 与 system.cfg 的落盘逻辑共用 system_cfg，避免两套配置源。 */
+    if (slz_strlen(key) == 8 && key[0] == 'n' && key[4] == 'a') {   /* ntp.auto */
+        return system_cfg_set_ntp_auto(value[0] == '1' ||
+                                       (value[0] == 'o' && value[1] == 'n')) ? 0 : -1;
+    }
+    if (slz_strlen(key) == 10 && key[0] == 'n' && key[4] == 's') {  /* ntp.server */
+        return system_cfg_set_ntp_server(value) ? 0 : -1;
     }
     return -1;
 }
@@ -1159,6 +1265,20 @@ static int slyz3_gui_sys(struct Slyz3Vm *vm, uint16_t id,
         return 0;
     }
 
+    {
+        /* 诊断：只关心新增的授时调用（130~132）是否真的到达宿主，
+         * 其余高频调用不打印，避免刷屏。 */
+        if (id >= 130 && id <= 132) {
+            static int sys_log_budget = 12;
+            if (sys_log_budget > 0) {
+                sys_log_budget--;
+                kserial_puts("[SYS3] id=");
+                kserial_dec32((uint32_t)id);
+                kserial_puts("\r\n");
+            }
+        }
+    }
+
     switch (id) {
         case SLE_SYS_PRINT:
             if (argc >= 1) v3_print_val(&args[0], 0);
@@ -1247,6 +1367,86 @@ static int slyz3_gui_sys(struct Slyz3Vm *vm, uint16_t id,
         case SLE_SYS_PART_UNMOUNT:
             slyz3_ret_int(ret, (int64_t)slyzfs_part_unmount((int)arg_i(args, argc, 0)));
             return 0;
+
+        case SLE_SYS_WIN_FIXED:
+            gui_set_window_fixed(a->win, (int)arg_i(args, argc, 0) != 0);
+            slyz_ret_int(ret, 0);
+            return 0;
+
+        case SLE_SYS_TIME_SYNC_START: {
+            /* 只负责发起：真正的 DNS + UDP 往返在 net.c 的后台任务里，
+             * 脚本随后用 sync_poll 轮询，界面不会卡住。 */
+            const char *server = arg_s(args, argc, 0, 0);
+            g_ntp_sync_applied = 0;
+            slyz3_ret_int(ret, (int64_t)net_ntp_start(server));
+            return 0;
+        }
+
+        case SLE_SYS_TIME_SYNC_POLL: {
+            int st = net_ntp_state();
+            if (st == 1) {
+                if (!g_ntp_sync_applied) {
+                    int ok = rtc_set_unix(net_ntp_unix());
+
+                    char text[48];
+                    gui_time_stamp(text, (int)sizeof(text));
+                    system_cfg_set_ntp_last(ok ? "ok" : "fail", text);
+
+                    g_ntp_sync_applied = 1;
+                    slyz3_ret_int(ret, ok ? 1 : -6);
+                    return 0;
+                }
+                slyz3_ret_int(ret, 1);
+                return 0;
+            }
+            slyz3_ret_int(ret, (int64_t)st);
+            return 0;
+        }
+
+        case SLE_SYS_TIME_LOCAL: {
+            int y = 0;
+            int mo = 0;
+            int d = 0;
+            int h = 0;
+            int mi = 0;
+            int s = 0;
+            int wd = 0;
+
+            if (!gui_time_local(&y, &mo, &d, &h, &mi, &s, &wd)) {
+                /* RTC 日期或时间读不出来时返回 nil，脚本会保留上一次
+                 * 显示的文本；串口留一条记录便于区分"没调用"与"读失败"。 */
+                kserial_puts("[TIME] time.local read failed\r\n");
+                slyz3_ret_nil(ret);
+                return 0;
+            }
+            if (!slyz3_ret_arr(vm, ret, 7)) return -1;
+
+            {
+                static int local_log_budget = 3;
+                if (local_log_budget > 0) {
+                    local_log_budget--;
+                    kserial_puts("[TIME] local ok\r\n");
+                }
+            }
+
+            int values[7] = { y, mo, d, h, mi, s, wd };
+            for (int i = 0; i < 7; i++) {
+                struct SlyzVal item;
+                item.type = SLYZ_T_INT;
+                item.aux = 0;
+                item.u.i = (int64_t)values[i];
+                slyz3_arr_set(vm, ret, i, item);
+            }
+            return 0;
+        }
+
+        case SLE_SYS_VER_INFO: {
+            char text[256];
+            int n = slyz_ver_info_text((int)arg_i(args, argc, 0),
+                                       text, (int)sizeof(text));
+            if (!slyz3_ret_str(vm, ret, text, n)) return -1;
+            return 0;
+        }
 
         case SLE_SYS_CFG_GET: {
             char value[128];
@@ -1628,7 +1828,15 @@ static int slyz3_gui_sys(struct Slyz3Vm *vm, uint16_t id,
         case SLE_SYS_UI_MARKUP: {
             int len = 0;
             const char *text = arg_s(args, argc, 0, &len);
+
             int rc = a->ui ? slyzui_set_markup(a->ui, text, len) : -1;
+            if (rc != 0 && a->ui) {
+                /* 解析失败时把错误文本打进串口：脚本拼错标签或节点超限
+                 * 都会走到这里，没有这条日志就只能看到空白窗口。 */
+                kserial_puts("[UI] markup failed: ");
+                kserial_puts(slyzui_error(a->ui));
+                kserial_puts("\r\n");
+            }
             if (a->ui) {
                 slyzui_set_view(a->ui, a->content.x, a->content.y,
                                 a->content.w, a->content.h);
@@ -1701,6 +1909,26 @@ static int slyz3_gui_sys(struct Slyz3Vm *vm, uint16_t id,
             return 0;
         }
 
+        case SLE_SYS_UI_SHOW: {
+            int on = (int)arg_i(args, argc, 1);
+            slyz3_ret_int(ret, a->ui ? slyzui_set_visible(a->ui,
+                arg_s(args, argc, 0, 0), on ? 1 : 0) : -1);
+            return 0;
+        }
+
+        case SLE_SYS_UI_VALUE: {
+            int v = (int)arg_i(args, argc, 1);
+            slyz3_ret_int(ret, a->ui ? slyzui_set_value(a->ui,
+                arg_s(args, argc, 0, 0), v) : -1);
+            return 0;
+        }
+
+        case SLE_SYS_UID: {
+            const struct AuthUser *u = auth_current();
+            slyz_ret_int(ret, u ? (int64_t)u->uid : 0);
+            return 0;
+        }
+
         case SLE_SYS_INPUT:
             if (!slyz3_ret_str(vm, ret, "", 0)) return -1;
             return 0;
@@ -1712,7 +1940,7 @@ static int slyz3_gui_sys(struct Slyz3Vm *vm, uint16_t id,
 }
 
 static void *slyz3_gui_alloc(uint32_t bytes) {
-    return kmalloc(bytes);
+    return kmalloc_tag(bytes, "slyz3-vm");
 }
 
 static void slyz3_gui_free(void *ptr) {
@@ -1723,11 +1951,23 @@ static void slyz3_gui_log(const char *text) {
     (void)text;
 }
 
+/* ============================================================
+ * 虚拟机抢占钩子（每 1024 条指令调用一次）
+ * ------------------------------------------------------------
+ * slyzvm3.c 刻意不依赖内核（Windows 端宿主链接同一份解释器），
+ * 所以抢占不能写进 VM 里，而是通过宿主注入的 tick 钩子实现：
+ * 时间片用完就让出 CPU，下一轮从同一条指令继续，脚本完全无感知。
+ * 没有这一步时，脚本里的长循环会让整个桌面会话卡住。
+ * ============================================================ */
+static void slyz3_gui_tick(void) {
+    if (sched_need_resched()) sched_yield_now();
+}
+
 static const struct Slyz3Ops g_slyz3_gui_ops = {
     slyz3_gui_sys,
     slyz3_gui_alloc,
     slyz3_gui_free,
-    0,
+    slyz3_gui_tick,
     slyz3_gui_log
 };
 
@@ -1782,6 +2022,7 @@ void gui_app_stop(int win) {
         kfree(a->image);
         a->image = 0;
     }
+    gui_icon_unregister(win);
     a->used = 0;
     a->state = 0;
     a->win = -1;
@@ -1799,6 +2040,10 @@ int gui_app_active(int win) {
 int gui_app_start(int win, const char *path) {
     if (!path || !path[0]) return 0;
 
+    /* 加载失败时必须留痕：窗口空白 + 标题沿用旧值是最难诊断的形态，
+     * 串口里至少能看到卡在哪一步。 */
+    kserial_puts("[APP] start\r\n");
+
     gui_app_stop(win);
 
     struct GuiSlyzApp *a = 0;
@@ -1808,22 +2053,25 @@ int gui_app_start(int win, const char *path) {
             break;
         }
     }
-    if (!a) return 0;
+    if (!a) { kserial_puts("[APP] fail: no slot\r\n"); return 0; }
 
     struct GuiSlyzDirEntry ent;
     if (!slyzfs_stat(path, &ent) || ent.type == GUI_SLYZ_DIR_DIR || ent.size == 0) {
+        kserial_puts("[APP] fail: stat/size\r\n");
         return 0;
     }
     if (ent.size > SLYZ_MAX_FILE) {
+        kserial_puts("[APP] fail: too big\r\n");
         return 0;
     }
 
-    uint8_t *image = (uint8_t *)kmalloc(ent.size + 1);
-    if (!image) return 0;
+    uint8_t *image = (uint8_t *)kmalloc_tag(ent.size + 1, "slyz-image");
+    if (!image) { kserial_puts("[APP] fail: alloc\r\n"); return 0; }
 
     void *fh = slyzfs_open(path, "r");
     if (!fh) {
         kfree(image);
+        kserial_puts("[APP] fail: open\r\n");
         return 0;
     }
 
@@ -1838,6 +2086,7 @@ int gui_app_start(int win, const char *path) {
 
     if (total <= 0) {
         kfree(image);
+        kserial_puts("[APP] fail: read\r\n");
         return 0;
     }
 
@@ -1863,9 +2112,12 @@ int gui_app_start(int win, const char *path) {
             a->state = 2;
             slz_copy(a->error, "cannot load v3 image (format or memory)",
                      (int)sizeof(a->error));
+            kserial_puts("[APP] fail: vm3 create\r\n");
             return 0;
         }
         a->state = 1;
+        slyz_icon_load(a);
+        kserial_puts("[APP] loaded v3\r\n");
         return 1;
     }
 
@@ -1878,6 +2130,7 @@ int gui_app_start(int win, const char *path) {
     }
 
     a->state = 1;
+    slyz_icon_load(a);
     return 1;
 }
 
@@ -1976,7 +2229,13 @@ int gui_app_render(int win, ui_rect content) {
             slyzui_set_view(a->ui, content.x, content.y, content.w, content.h);
         }
         if (a->vm3) {
+            /* v2 与 v3 的裁剪必须对称：v2 用 vbe_push_clip 把绘制范围
+             * 钉在内容区，v3 此前漏了这一步。桌面局部脏矩形重绘时外层
+             * 裁剪只覆盖脏矩形，纯 gfx.* 的 v3 应用（About、gui-window）
+             * 会把内容画到脏矩形之外而永远上不了屏，表现成窗口空白。 */
+            vbe_push_clip(content.x, content.y, content.w, content.h);
             int st = slyz3vm_step(a->vm3, 6000);
+            vbe_pop_clip();
             if (st < 0) {
                 a->state = 2;
                 const char *err = slyz3vm_error(a->vm3);

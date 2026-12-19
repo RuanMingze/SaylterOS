@@ -23,11 +23,13 @@
 #include "io.h"
 #include "mem.h"
 #include "task.h"
+#include "sched.h"
 #include "net.h"
 #include "system_cfg.h"
 #include "faultlab.h"
 #include "audio.h"
 #include "slyzfs_part.h"
+#include "saylter_version.h"
 
 #define TTY3_PATH_MAX   512
 #define TTY3_READ_MAX   (1024 * 1024)
@@ -204,7 +206,7 @@ static int t3_fs_read(struct Slyz3Vm *vm, const char *path, struct SlyzVal *ret)
         return 0;
     }
 
-    uint8_t *buf = (uint8_t *)kmalloc(ent.size + 1);
+    uint8_t *buf = (uint8_t *)kmalloc_tag(ent.size + 1, "slyz3-tty");
     if (!buf) {
         slyzfs_close(fh);
         slyz_ret_nil(ret);
@@ -380,6 +382,45 @@ static int t3_part_list(struct Slyz3Vm *vm, struct SlyzVal *ret) {
         slyz3_arr_set(vm, ret, i, row);
     }
     return 0;
+}
+
+/* ============================================================
+ * 版本信息取值（winver / slyzver / GUI 宿主共用同一份文案）
+ * ------------------------------------------------------------
+ * 内核 TTY 命令与 Slyz3 应用都走这条路径：应用侧通过
+ * SLE_SYS_VER_INFO(128) 读取，内核侧的 slyzver 命令直接调用。
+ * 文案只在这里维护，换工作树变种时改 saylter_version.h 的
+ * SAYLTER_EDITION_NAME 即可，应用脚本不用动。
+ * 返回写入 out 的字节数（不含结尾 NUL）；未知 key 返回 0。
+ * ============================================================ */
+int slyz_ver_info_text(int key, char *out, int cap) {
+    const char *s;
+    switch (key) {
+    case SLE_VER_PRODUCT:      s = "SaylterOS"; break;
+    case SLE_VER_VERSION:      s = SAYLTER_VERSION; break;
+    case SLE_VER_BUILD_NUMBER: s = SAYLTER_BUILD_NUMBER; break;
+    case SLE_VER_ARCH:         s = SAYLTER_VERSION_ARCH; break;
+    case SLE_VER_EDITION:      s = SAYLTER_EDITION_NAME; break;
+    case SLE_VER_COPYRIGHT:    s = "© 2026 Ruanftrix。保留所有权利。"; break;
+    case SLE_VER_LICENSE_NOTE:
+        s = "SaylterOS " SAYLTER_EDITION_NAME
+            " 操作系统及其用户界面受《中华人民共和国著作权法》"
+            "及其他适用法律保护。";
+        break;
+    default:
+        s = "";
+        break;
+    }
+
+    if (!out || cap <= 0) return 0;
+
+    int n = 0;
+    while (s[n] != '\0' && n < cap - 1) {
+        out[n] = s[n];
+        n++;
+    }
+    out[n] = '\0';
+    return n;
 }
 
 /* ============================================================
@@ -763,6 +804,23 @@ static int tty3_sys(struct Slyz3Vm *vm, uint16_t id,
             slyz_ret_int(ret, -1);
             return 0;
 
+        case SLE_SYS_UI_SHOW:
+        case SLE_SYS_UI_VALUE:
+            slyz_ret_int(ret, -1);
+            return 0;
+
+        case SLE_SYS_VER_INFO: {
+            char text[256];
+            int n = slyz_ver_info_text((int)arg_int(args, argc, 0),
+                                       text, (int)sizeof(text));
+            if (!slyz3_ret_str(vm, ret, text, n)) return -1;
+            return 0;
+        }
+
+        case SLE_SYS_UID:
+            slyz_ret_int(ret, 0);
+            return 0;
+
         case SLE_SYS_UI_GET:
         case SLE_SYS_EVT_POLL:
         case SLE_SYS_EVT_WAIT:
@@ -792,7 +850,7 @@ static int tty3_sys(struct Slyz3Vm *vm, uint16_t id,
 }
 
 static void *tty3_alloc(uint32_t bytes) {
-    return kmalloc(bytes);
+    return kmalloc_tag(bytes, "slyz3-tty");
 }
 
 static void tty3_free(void *ptr) {
@@ -803,11 +861,18 @@ static void tty3_log(const char *text) {
     if (text) printk("[SLYZ3] %s\n", text);
 }
 
+/* 每 1024 条指令调用一次：时间片用尽就让出 CPU。
+ * VM 本身不依赖内核，抢占统一走这个宿主钩子；否则 TTY 下跑一个
+ * 长循环脚本会独占 CPU，键盘与鼠标都失去响应。 */
+static void tty3_tick(void) {
+    if (sched_need_resched()) sched_yield_now();
+}
+
 static const struct Slyz3Ops g_slyz3_tty_ops = {
     tty3_sys,
     tty3_alloc,
     tty3_free,
-    0,
+    tty3_tick,
     tty3_log
 };
 

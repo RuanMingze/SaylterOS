@@ -96,7 +96,8 @@ static int be_list(const char *path, struct VfsDirEntry *out, int max) {
     if (!out || max <= 0) return -1;
 
     struct SlysDirEntry *ents =
-        (struct SlysDirEntry *)kmalloc((uint32_t)(sizeof(struct SlysDirEntry) * max));
+        (struct SlysDirEntry *)kmalloc_tag((uint32_t)(sizeof(struct SlysDirEntry) * max),
+                                           "vfs");
     if (!ents) return -1;
 
     int n = slyzfs_list_dir(path, ents, max);
@@ -766,7 +767,7 @@ int vfs_init(void) {
     g_backend = &g_slyzfs_backend;
 
     /* 缓存是可选项：堆内存不足时降级为直通，功能不受影响。 */
-    g_cache = (uint8_t *)kmalloc(VFS_CACHE_BYTES);
+    g_cache = (uint8_t *)kmalloc_tag(VFS_CACHE_BYTES, "vfs-cache");
     if (g_cache) {
         vfs_strcpy(g_status, "ready (slyzfs + 1MB cache)", (uint32_t)sizeof(g_status));
     } else {

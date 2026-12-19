@@ -1,0 +1,69 @@
+{
+  "name": "@ruanmingze/slyo2svg",
+  "version": "1.0.1",
+  "description": "SLYO (Saylter Icon Object) 读写与 SVG 提取工具：SaylterOS 自研的多尺寸 SVG 图标容器，可无损回吐原版 SVG。",
+  "license": "GPL-3.0-only",
+  "author": {
+    "name": "RuanMingze",
+    "url": "https://github.com/RuanMingze"
+  },
+  "homepage": "https://github.com/RuanMingze/SaylterOS",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RuanMingze/SaylterOS.git",
+    "directory": "tools/slyo2svg"
+  },
+  "bugs": {
+    "url": "https://github.com/RuanMingze/SaylterOS/issues"
+  },
+  "keywords": [
+    "slyo",
+    "svg",
+    "icon",
+    "icon-format",
+    "svg-container",
+    "multi-size",
+    "saylter",
+    "saylteros",
+    "favicon",
+    "themed-icon"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "type": "commonjs",
+  "main": "./dist/cjs/src/index.js",
+  "module": "./dist/esm/src/index.js",
+  "types": "./dist/cjs/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/cjs/src/index.d.ts",
+      "import": "./dist/esm/src/index.js",
+      "require": "./dist/cjs/src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "slyo2svg": "dist/cjs/src/cli.js"
+  },
+  "files": [
+    "dist",
+    "!dist/**/test",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "clean": "node scripts/clean.mjs",
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/build.mjs && node --test \"dist/cjs/test/*.test.js\"",
+    "prepack": "node scripts/build.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.12",
+    "typescript": "^5.5.4"
+  }
+}

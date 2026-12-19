@@ -7,6 +7,11 @@ void kb_set_leds(uint8_t mask);
 void kb_set_led_state(uint8_t caps_lock, uint8_t num_lock, uint8_t scroll_lock);
 char kb_read_char(void);
 char scancode_to_char(uint8_t sc);
+
+/* GUI 独占键盘时的 USB 兜底路径：只做"取码 + 字符转换"，不做
+ * 筛选键延迟。GUI 的 gui_keyboard_poll 会在最外层统一做过滤，
+ * 这里再过滤一次会让同一字符被挂起两次（表现为丢字/重字）。 */
+char kb_read_char_plain(void);
 uint8_t kb_caps_locked(void);
 uint8_t kb_num_locked(void);
 

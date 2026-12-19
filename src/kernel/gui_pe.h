@@ -42,4 +42,16 @@ int64_t gui_pe_sys_state(struct Process *p, uint64_t state_va);
 int64_t gui_pe_sys_close(struct Process *p);
 int64_t gui_pe_sys_cursor(struct Process *p, uint64_t shape);
 
+/* 离屏表面（DX 式渲染）：
+ *   surface 为窗口内容区申请一块物理内存并映射进应用地址空间，
+ *   返回 0 表示成功；之后应用直接写像素，用 commit 提交脏区。
+ *   与 SYS_GUI_DRAW 指令流互斥：启用表面后桌面不再投递 PAINT。 */
+int64_t gui_pe_sys_surface(struct Process *p, uint64_t info_va);
+int64_t gui_pe_sys_commit(struct Process *p, uint64_t x, uint64_t y,
+                          uint64_t w, uint64_t h);
+
+/* 系统文本渲染：用桌面同一套矢量字体把字符串画进应用表面或
+ * 内容区，宽度不足时内核负责截断并补省略号。 */
+int64_t gui_pe_sys_text(struct Process *p, uint64_t desc_va);
+
 #endif /* GUI_PE_H */

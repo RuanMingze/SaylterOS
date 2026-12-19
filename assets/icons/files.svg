@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 文件管理器：标签页 + 主体，两块不重叠，单色填充即可正确镂空。
+     彩色：页签深黄、主体亮黄，任务栏上不需要再叠底色。 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <rect x="3" y="5" width="8" height="4" rx="1" fill="#E0A03A"/>
+  <rect x="3" y="9" width="18" height="11" rx="2" fill="#FFC24B"/>
+</svg>

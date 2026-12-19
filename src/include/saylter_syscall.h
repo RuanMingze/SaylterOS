@@ -106,8 +106,79 @@ enum {
 
     /* 光标形状：rdi = SAYLTER_CURSOR_*。应用只能选形状，
      * 像素与热区由桌面统一负责（越界值退回箭头）。 */
-    SYS_GUI_CURSOR    = 38
+    SYS_GUI_CURSOR    = 38,
+
+    /* ---- 离屏表面（Track 03：DX 式渲染） ----
+     * 窗口内容区由内核分配一块物理内存表面，映射进应用地址空间；
+     * 应用直接写像素，再用 SYS_WIN_COMMIT 提交脏区。桌面只把表面
+     * 合成到 backbuffer，不再逐指令重放。
+     *
+     *   SYS_WIN_SURFACE  rdi = struct SaylterSurface *，返回 0 = 成功
+     *   SYS_WIN_COMMIT   rdi = x, rsi = y, rdx = w, r10 = h，返回 0 = 成功
+     *
+     * 表面尺寸跟随窗口内容区：窗口被缩放或最大化后，应用需要重新
+     * 调用 SYS_WIN_SURFACE 取得新尺寸的表面（旧表面由内核回收）。
+     * 调用过 SYS_WIN_SURFACE 的进程不再收到 SAYLTER_GUI_EV_PAINT
+     * 指令流，两种渲染模式互斥，避免同一块区域被画两遍。 */
+    SYS_WIN_SURFACE   = 39,
+    SYS_WIN_COMMIT    = 40,
+
+    /* ---- 系统文本渲染（Track 03：应用不自带字模） ----
+     * 应用的文字由内核用桌面同一套矢量字体渲染，避免"应用点阵
+     * 字体 vs 桌面矢量字体"两套观感。语义对应 Windows 的
+     * GDI TextOut：应用只给字符串、位置、字号与对齐方式。
+     *
+     *   SYS_TEXT_DRAW  rdi = struct SaylterTextDraw *，返回 0 = 成功
+     *
+     * 有离屏表面（DX 式）时直接渲染进表面；仍走指令流时渲染到
+     * 桌面 backbuffer 的窗口内容区，两种模式都能用。 */
+    SYS_TEXT_DRAW     = 41,
+
+    /* ------------------------------------------------------------
+     * SGDS：Saylter Graphics Display Subsystem
+     * ------------------------------------------------------------
+     * 规格与结构体见 src/include/sgds.h 与 docs/sgds.md。
+     * 号段 48-63 归 SGDS 所有，42-47 预留给其它子系统，不得挪用。
+     *
+     *   SYS_SGDS_QUERY          rdi = struct sgds_query *     返回 0
+     *   SYS_SGDS_DEVICE_OPEN    rdi = struct sgds_device_open *
+     *   SYS_SGDS_DEVICE_CLOSE   rdi = device 句柄
+     *   SYS_SGDS_CONTEXT_CREATE rdi = struct sgds_context_desc *
+     *   SYS_SGDS_CONTEXT_DESTROY rdi = context 句柄
+     *   SYS_SGDS_ALLOC          rdi = struct sgds_alloc_desc *
+     *   SYS_SGDS_FREE           rdi = allocation 句柄
+     *   SYS_SGDS_QUEUE_CREATE   rdi = struct sgds_queue_desc *
+     *   SYS_SGDS_QUEUE_DESTROY  rdi = queue 句柄
+     *   SYS_SGDS_SUBMIT         rdi = struct sgds_submit *     返回围栏值
+     *   SYS_SGDS_FENCE_WAIT     rdi = struct sgds_fence_wait *
+     *   SYS_SGDS_SCANOUT_BIND   rdi = struct sgds_scanout_bind *
+     *   SYS_SGDS_FLIP           rdi = struct sgds_flip *
+     *   SYS_SGDS_STATUS         rdi = struct sgds_status *     返回 0
+     *   SYS_SGDS_RESET          rdi = 引擎掩码, rsi = 标志
+     *
+     * 能力要求：提交与资源类要 CAP_GPU；SCANOUT_BIND 与 RESET
+     * 额外要 CAP_ADMIN（改扫描输出等于抢屏幕，属于权限问题）。
+     *
+     * 当前实现状态：只有 48 / 61 / 62 可用，其余返回 SAYLTER_EIO。
+     * 这不是"预留号"，而是先把 ABI 冻结，再逐步填实现。 */
+    SYS_SGDS_QUERY           = 48,
+    SYS_SGDS_DEVICE_OPEN     = 49,
+    SYS_SGDS_DEVICE_CLOSE    = 50,
+    SYS_SGDS_CONTEXT_CREATE  = 51,
+    SYS_SGDS_CONTEXT_DESTROY = 52,
+    SYS_SGDS_ALLOC           = 53,
+    SYS_SGDS_FREE            = 54,
+    SYS_SGDS_QUEUE_CREATE    = 55,
+    SYS_SGDS_QUEUE_DESTROY   = 56,
+    SYS_SGDS_SUBMIT          = 57,
+    SYS_SGDS_FENCE_WAIT      = 58,
+    SYS_SGDS_SCANOUT_BIND    = 59,
+    SYS_SGDS_FLIP            = 60,
+    SYS_SGDS_STATUS          = 61,
+    SYS_SGDS_RESET           = 62,
+    SYS_SGDS_RESERVED        = 63
 };
+
 
 #define SAYLTER_FB_RECT_MAX 64
 
@@ -312,6 +383,44 @@ struct SaylterGuiEvent {
     int32_t  a;
     int32_t  b;
     int32_t  c;
+};
+
+/* ============================================================
+ * 离屏表面（SYS_WIN_SURFACE）
+ * ------------------------------------------------------------
+ * 表面像素格式固定 0xAARRGGBB（与 backbuffer 一致），alpha 字节
+ * 当前不参与合成（表面被视为不透明），保留给后续圆角/阴影窗口。
+ * pitch 恒等于 width * 4，应用按行步进写即可。
+ * ============================================================ */
+
+struct SaylterSurface {
+    uint64_t va;        /* 表面在当前进程中的虚拟地址（写入起点） */
+    uint32_t width;     /* 像素宽 */
+    uint32_t height;    /* 像素高 */
+    uint32_t pitch;     /* 每行字节数 = width * 4 */
+    uint32_t flags;     /* 保留，必须为 0 */
+};
+
+/* ============================================================
+ * 系统文本渲染（SYS_TEXT_DRAW）
+ * ------------------------------------------------------------
+ * 单元格语义与桌面一致：cell_w x cell_h 是一个字符的排版格，
+ * 字形在格内居中。cell_w/cell_h 为 0 时用桌面默认的 16x32。
+ * align：0 左对齐 / 1 居中 / 2 右对齐；max_w <= 0 表示一直排到
+ * 表面右边界。文本超宽时内核按字符截断并以 "..." 结尾，
+ * 应用不需要自己算宽度。
+ * ============================================================ */
+
+struct SaylterTextDraw {
+    int32_t  x;          /* 相对内容区左上角 */
+    int32_t  y;
+    uint32_t color;      /* 0x00RRGGBB */
+    uint32_t cell_w;     /* 字符格宽，0 = 16 */
+    uint32_t cell_h;     /* 字符格高，0 = 32 */
+    int32_t  align;      /* 0 左 / 1 中 / 2 右 */
+    int32_t  max_w;      /* 排版宽度，<= 0 = 到表面右边界 */
+    uint32_t text_len;   /* 有效字节数（不含结尾 NUL） */
+    char     text[SAYLTER_GUI_TEXT_MAX];
 };
 
 /* SYS_FB_MAP 的返回结构。内核写入用户地址空间，用户程序只读。 */

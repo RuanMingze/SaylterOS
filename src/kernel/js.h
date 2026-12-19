@@ -44,8 +44,14 @@ void js_dom_free(struct JsDom *dom);
 /* 把 DOM 绑定成 window/document（会清空旧的绑定）。 */
 void js_bind_dom(struct JsRuntime *rt, struct JsDom *dom, const char *url);
 
-/* 执行 DOM 中的全部 <script>，然后触发 DOMContentLoaded / load。 */
+/* 执行 DOM 中的全部 <script>，然后触发 DOMContentLoaded / load。
+ * 外链脚本走异步队列：没有外链时事件在本调用内派发，有外链时推迟到
+ * js_dom_script_tick() 把队列跑完之后。 */
 void js_run_scripts(struct JsRuntime *rt, struct JsDom *dom);
+
+/* 每帧推进外链脚本队列（后台下载 -> 主循环执行）。
+ * 返回 1 表示状态有推进，调用方应重新序列化 DOM 并重绘；0 表示无事。 */
+int js_dom_script_tick(struct JsRuntime *rt, struct JsDom *dom);
 
 /* 由 DOM 生成 HTML 文本（带 data-js-id，供 html.c 记录点击区域）。
  * 返回写入字节数；cap 不足时截断并返回 -1。 */

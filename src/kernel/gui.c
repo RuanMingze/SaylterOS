@@ -32,8 +32,10 @@
 #include "debug.h"
 #include "shell.h"
 #include "html.h"
+#include "html_layout.h"
 #include "mem.h"
 #include "task.h"
+#include "sched.h"
 #include "smp.h"
 #include "vm.h"
 #include "process.h"
@@ -41,6 +43,7 @@
 #include "ime.h"
 #include "unicode.h"
 #include "slyertype.h"
+#include "font_cjk.h"
 #include "lang.h"
 #include "gui_slyz.h"
 #include "image.h"
@@ -49,9 +52,13 @@
 #include "install_core.h"
 #include "tls.h"
 #include "js.h"
+#include "js_internal.h"
 #include "gui_internal.h"
 #include "gui_pe.h"
+#include "shortcut.h"
 #include "saylter_version.h"
+#include "a11y.h"
+#include "fwcfg.h"
 
 /* 界面文案统一走语言包：LTR("Files") 在当前语言为中文时返回"文件"，
  * 未收录的条目自动回退英文，新增语言不需要改任何调用点。 */
@@ -341,6 +348,43 @@ static int gui_login_screen(void) {
 
     /* 登录页已经上屏，之后的登录/注销不再显示开机画面。 */
     g_boot_start = 0;
+
+    /* 自动化：宿主通过 fw_cfg 传入
+     *   -fw_cfg name=opt/saylter/autologin,string=root
+     * 登录页渲染完成后立即以该账户登录（要求该账户无密码）。
+     * 参数缺失或账户需要密码时保持正常登录界面，不影响手动使用。 */
+    {
+        char who[64];
+        int cfg = fwcfg_get_string("opt/saylter/autologin", who,
+                                   (int)sizeof(who));
+        if (cfg <= 0) {
+            kserial_puts("[GUI] autologin cfg none\r\n");
+        }
+        if (cfg > 0) {
+            int idx = -1;
+            if (who[0] == '1' && who[1] == '\0') {
+                idx = 0;
+            } else {
+                for (int i = 0; i < g_user_count; i++) {
+                    if (g_strcasecmp(g_users[i].name, who) == 0) {
+                        idx = i;
+                        break;
+                    }
+                }
+            }
+            if (idx >= 0 && idx < g_user_count) {
+                st.sel = idx;
+                st.pw_len = 0;
+                st.password[0] = '\0';
+                kserial_puts("[GUI] autologin ");
+                kserial_puts(g_users[idx].name);
+                kserial_puts("\r\n");
+                login_try(&st, &logged_in);
+            } else {
+                kserial_puts("[GUI] autologin user not found\r\n");
+            }
+        }
+    }
 
     while (!logged_in) {
         int need_full = 0;
@@ -2066,258 +2110,17 @@ static int set_clock_shift(int delta_minutes) {
     return rtc_set_utc(utc / 60, utc % 60);
 }
 
+/* 设置界面完全由 Slyz3 应用提供（system\apps\settings.slyz）。
+ * 内核不再绘制任何设置控件：旧内嵌页的硬编码英文界面已删除，
+ * 避免与 Slyz 版同时存在造成"两个设置"。 */
 static void gui_settings_render(const ui_theme *t, ui_rect c) {
     (void)t;
-
-    if (gui_app_render(WIN_SETTINGS, c)) return;
-
-    if (g_set_msg[0] && net_now_ms() > g_set_msg_until) {
-        g_set_msg[0] = '\0';
-    }
-
-    int gui = system_cfg_boot_gui();
-
-    ui_text_transparent(c.x + 24, c.y + 8, LTR("BOOT MODE"), C_DIM);
-    ui_text_big(c.x + 24, c.y + 44, gui ? "GRAPHICAL" : "TEXT", C_TEXT);
-
-    /* 语言切换放在标题行右侧的空白处，不额外占用垂直空间 */
-    ui_text_transparent(c.x + c.w - 292, c.y + 8, LTR("LANGUAGE"), C_DIM);
-    ui_rect lang_en = { c.x + c.w - 292, c.y + 38, 130, 40 };
-    ui_rect lang_zh = { c.x + c.w - 150, c.y + 38, 130, 40 };
-    gui_button(lang_en, "English", g_point_in(&lang_en, g_mx, g_my),
-               lang_current() == LANG_EN);
-    gui_button(lang_zh, "中文", g_point_in(&lang_zh, g_mx, g_my),
-               lang_current() == LANG_ZH);
-
-    ui_rect b1 = { c.x + 24,  c.y + 118, 280, 52 };
-    ui_rect b2 = { c.x + 320, c.y + 118, 280, 52 };
-
-    gui_button(b1, LTR("GRAPHICAL DESKTOP"), g_point_in(&b1, g_mx, g_my), gui);
-    gui_button(b2, LTR("TEXT TERMINAL"), g_point_in(&b2, g_mx, g_my), !gui);
-
-    ui_hline(c.x + 24, c.y + 190, c.w - 48, C_BORDER);
-
-    ui_text_transparent(c.x + 24, c.y + 196, LTR("DATE & TIME"), C_DIM);
-
-    int hour = 0;
-    int minute = 0;
-    gui_clock_local(&hour, &minute);
-
-    /* 左列：时区偏移。CMOS 按 UTC 保存，这里决定本地时间的换算量。 */
-    ui_text_transparent(c.x + 24, c.y + 236, LTR("TIMEZONE"), C_DIM);
-
-    char tz_text[12];
-    gui_tz_text(tz_text, (int)sizeof(tz_text));
-
-    ui_rect tz_minus = { c.x + 24,  c.y + 272, 48, 40 };
-    ui_rect tz_plus  = { c.x + 232, c.y + 272, 48, 40 };
-
-    gui_button(tz_minus, "-", g_point_in(&tz_minus, g_mx, g_my), 0);
-    gui_button(tz_plus, "+", g_point_in(&tz_plus, g_mx, g_my), 0);
-    ui_text_transparent(c.x + 80, c.y + 276, tz_text, C_TEXT);
-
-    int utc_hour = 0;
-    int utc_minute = 0;
-    rtc_get_utc(&utc_hour, &utc_minute, 0);
-
-    char utc_line[24];
-    int p = 0;
-    utc_line[p++] = 'U';
-    utc_line[p++] = 'T';
-    utc_line[p++] = 'C';
-    utc_line[p++] = ' ';
-    utc_line[p++] = (char)('0' + (utc_hour / 10) % 10);
-    utc_line[p++] = (char)('0' + utc_hour % 10);
-    utc_line[p++] = ':';
-    utc_line[p++] = (char)('0' + (utc_minute / 10) % 10);
-    utc_line[p++] = (char)('0' + utc_minute % 10);
-    utc_line[p] = '\0';
-
-    ui_text_transparent(c.x + 24, c.y + 328, utc_line, C_DIM);
-
-    /* 右列：本地时钟与手动调整。按钮作用于本地时间，回写时折算成 UTC。 */
-    ui_text_transparent(c.x + 330, c.y + 236, LTR("CLOCK"), C_DIM);
-
-    char clock_text[8];
-    clock_text[0] = (char)('0' + (hour / 10) % 10);
-    clock_text[1] = (char)('0' + hour % 10);
-    clock_text[2] = ':';
-    clock_text[3] = (char)('0' + (minute / 10) % 10);
-    clock_text[4] = (char)('0' + minute % 10);
-    clock_text[5] = '\0';
-
-    ui_text_transparent(c.x + 330, c.y + 272, clock_text, C_TEXT);
-
-    char hour_text[4];
-    char minute_text[4];
-    set_num2(hour_text, hour);
-    set_num2(minute_text, minute);
-
-    ui_rect h_minus = { c.x + 402, c.y + 308, 48, 40 };
-    ui_rect h_plus  = { c.x + 458, c.y + 308, 48, 40 };
-    ui_rect m_minus = { c.x + 402, c.y + 358, 48, 40 };
-    ui_rect m_plus  = { c.x + 458, c.y + 358, 48, 40 };
-
-    ui_text_transparent(c.x + 330, c.y + 312, LTR("HOUR"), C_DIM);
-    gui_button(h_minus, "-", g_point_in(&h_minus, g_mx, g_my), 0);
-    gui_button(h_plus, "+", g_point_in(&h_plus, g_mx, g_my), 0);
-    ui_text_transparent(c.x + 518, c.y + 312, hour_text, C_TEXT);
-
-    ui_text_transparent(c.x + 330, c.y + 362, LTR("MIN"), C_DIM);
-    gui_button(m_minus, "-", g_point_in(&m_minus, g_mx, g_my), 0);
-    gui_button(m_plus, "+", g_point_in(&m_plus, g_mx, g_my), 0);
-    ui_text_transparent(c.x + 518, c.y + 362, minute_text, C_TEXT);
-
-    /* 任务栏位置（Windows 11 默认底部） */
-    ui_text_transparent(c.x + 24, c.y + 360, "TASKBAR POSITION", C_DIM);
-    ui_rect tbb = { c.x + 24,  c.y + 386, 90, 32 };
-    ui_rect tbt = { c.x + 120, c.y + 386, 90, 32 };
-    ui_rect tbl = { c.x + 216, c.y + 386, 90, 32 };
-    gui_button(tbb, "Bottom", g_point_in(&tbb, g_mx, g_my),
-               gui_tb_pos() == GUI_TB_BOTTOM);
-    gui_button(tbt, "Top", g_point_in(&tbt, g_mx, g_my),
-               gui_tb_pos() == GUI_TB_TOP);
-    gui_button(tbl, "Left", g_point_in(&tbl, g_mx, g_my),
-               gui_tb_pos() == GUI_TB_LEFT);
-
-    ui_hline(c.x + 24, c.y + 420, c.w - 48, C_BORDER);
-
-    ui_text_transparent(c.x + 24, c.y + 434, LTR("Config: etc\\system.cfg"), C_DIM);
-
-    const struct AuthUser *u = auth_current();
-    char user_line[160];
-    p = 0;
-    const char *sess = LTR("Session: ");
-    g_copy(user_line, sess, 40); p += g_strlen(sess);
-    g_copy(user_line + p, u ? u->name : "?", 24); p += g_strlen(u ? u->name : "?");
-    const char *home_tag = LTR("   Home: ");
-    g_copy(user_line + p, home_tag, 40); p += g_strlen(home_tag);
-    g_copy(user_line + p, (u && u->home[0]) ? u->home : "\\", 40);
-
-    gui_text_n(c.x + 24, c.y + 466, user_line, (c.w - 48) / 16, C_DIM);
-
-    ui_text_transparent(c.x + 24, c.y + 498,
-                        LTR("Edit: nano etc\\system.cfg   (TTY)"), C_DIM);
-
-    if (g_set_msg[0]) {
-        gui_text_n(c.x + 24, c.y + 530, g_set_msg, (c.w - 48) / 16, C_OK);
-    } else {
-        ui_text_transparent(c.x + 24, c.y + 530,
-                            LTR("Reboot to apply boot mode."), C_WARN);
-    }
+    (void)gui_app_render(WIN_SETTINGS, c);
 }
 
 static void gui_settings_click(ui_rect c, int x, int y) {
     if (gui_app_active(WIN_SETTINGS)) {
         gui_app_click(WIN_SETTINGS, x - c.x, y - c.y, 1);
-        return;
-    }
-
-    int gui = system_cfg_boot_gui();
-
-    ui_rect b1 = { c.x + 24,  c.y + 118, 280, 52 };
-    ui_rect b2 = { c.x + 320, c.y + 118, 280, 52 };
-
-    ui_rect lang_en = { c.x + c.w - 292, c.y + 38, 130, 40 };
-    ui_rect lang_zh = { c.x + c.w - 150, c.y + 38, 130, 40 };
-
-    ui_rect tz_minus = { c.x + 24,  c.y + 272, 48, 40 };
-    ui_rect tz_plus  = { c.x + 232, c.y + 272, 48, 40 };
-
-    ui_rect h_minus = { c.x + 402, c.y + 308, 48, 40 };
-    ui_rect h_plus  = { c.x + 458, c.y + 308, 48, 40 };
-    ui_rect m_minus = { c.x + 402, c.y + 358, 48, 40 };
-    ui_rect m_plus  = { c.x + 458, c.y + 358, 48, 40 };
-
-    ui_rect tbb = { c.x + 24,  c.y + 386, 90, 32 };
-    ui_rect tbt = { c.x + 120, c.y + 386, 90, 32 };
-    ui_rect tbl = { c.x + 216, c.y + 386, 90, 32 };
-
-    if (g_point_in(&tbb, x, y)) {
-        gui_taskbar_set_pos(GUI_TB_BOTTOM);
-        g_copy(g_set_msg, "Taskbar moved to bottom.", 60);
-        g_set_msg_until = net_now_ms() + 3200;
-        return;
-    } else if (g_point_in(&tbt, x, y)) {
-        gui_taskbar_set_pos(GUI_TB_TOP);
-        g_copy(g_set_msg, "Taskbar moved to top.", 60);
-        g_set_msg_until = net_now_ms() + 3200;
-        return;
-    } else if (g_point_in(&tbl, x, y)) {
-        gui_taskbar_set_pos(GUI_TB_LEFT);
-        g_copy(g_set_msg, "Taskbar moved to left.", 60);
-        g_set_msg_until = net_now_ms() + 3200;
-        return;
-    }
-
-    if (g_point_in(&lang_en, x, y) && lang_current() != LANG_EN) {
-        lang_set(LANG_EN);
-        if (!system_cfg_set_lang(LANG_EN)) {
-            g_copy(g_set_msg, "Cannot write etc\\system.cfg", 60);
-        } else {
-            g_copy(g_set_msg, LTR("Language switched."), 60);
-        }
-        g_set_msg_until = net_now_ms() + 3200;
-        dirty_window(WIN_SETTINGS);
-        return;
-    } else if (g_point_in(&lang_zh, x, y) && lang_current() != LANG_ZH) {
-        lang_set(LANG_ZH);
-        if (!system_cfg_set_lang(LANG_ZH)) {
-            g_copy(g_set_msg, "Cannot write etc\\system.cfg", 60);
-        } else {
-            g_copy(g_set_msg, LTR("Language switched."), 60);
-        }
-        g_set_msg_until = net_now_ms() + 3200;
-        dirty_window(WIN_SETTINGS);
-        return;
-    }
-
-    if (g_point_in(&b1, x, y) && !gui) {
-        if (system_cfg_set_boot_gui(1)) {
-            g_copy(g_set_msg, "Saved. Reboot to apply.", 60);
-        } else {
-            g_copy(g_set_msg, "Cannot write etc\\system.cfg", 60);
-        }
-        g_set_msg_until = net_now_ms() + 3200;
-    } else if (g_point_in(&b2, x, y) && gui) {
-        if (system_cfg_set_boot_gui(0)) {
-            g_copy(g_set_msg, "Saved. Reboot to apply.", 60);
-        } else {
-            g_copy(g_set_msg, "Cannot write etc\\system.cfg", 60);
-        }
-        g_set_msg_until = net_now_ms() + 3200;
-    } else if (g_point_in(&tz_minus, x, y)) {
-        int tz = system_cfg_timezone();
-        if (tz <= -12) {
-            g_copy(g_set_msg, "Timezone at minimum (-12).", 60);
-        } else if (system_cfg_set_timezone(tz - 1)) {
-            g_copy(g_set_msg, "Timezone updated.", 60);
-        } else {
-            g_copy(g_set_msg, "Cannot write etc\\system.cfg", 60);
-        }
-        g_set_msg_until = net_now_ms() + 3200;
-    } else if (g_point_in(&tz_plus, x, y)) {
-        int tz = system_cfg_timezone();
-        if (tz >= 14) {
-            g_copy(g_set_msg, "Timezone at maximum (+14).", 60);
-        } else if (system_cfg_set_timezone(tz + 1)) {
-            g_copy(g_set_msg, "Timezone updated.", 60);
-        } else {
-            g_copy(g_set_msg, "Cannot write etc\\system.cfg", 60);
-        }
-        g_set_msg_until = net_now_ms() + 3200;
-    } else if (g_point_in(&h_minus, x, y)) {
-        g_copy(g_set_msg, set_clock_shift(-60) ? "Clock updated." : "Cannot write CMOS clock", 60);
-        g_set_msg_until = net_now_ms() + 3200;
-    } else if (g_point_in(&h_plus, x, y)) {
-        g_copy(g_set_msg, set_clock_shift(60) ? "Clock updated." : "Cannot write CMOS clock", 60);
-        g_set_msg_until = net_now_ms() + 3200;
-    } else if (g_point_in(&m_minus, x, y)) {
-        g_copy(g_set_msg, set_clock_shift(-1) ? "Clock updated." : "Cannot write CMOS clock", 60);
-        g_set_msg_until = net_now_ms() + 3200;
-    } else if (g_point_in(&m_plus, x, y)) {
-        g_copy(g_set_msg, set_clock_shift(1) ? "Clock updated." : "Cannot write CMOS clock", 60);
-        g_set_msg_until = net_now_ms() + 3200;
     }
 }
 
@@ -2560,6 +2363,7 @@ int gui_tm_sample(void) {
 static const char *tm_state_name(int state) {
     if (state == TASK_RUNNING) return "running";
     if (state == TASK_READY) return "ready";
+    if (state == TASK_BLOCKED) return "blocked";
     if (state == TASK_DEAD) return "dead";
     return "free";
 }
@@ -4660,6 +4464,13 @@ static void term_execute(void) {
 }
 
 void gui_term_reset(void) {
+    kserial_puts("[TERM] reset ready=");
+    kserial_dec32((uint32_t)g_term_ready);
+    kserial_puts(" te=");
+    kserial_dec32((uint32_t)g_te_active);
+    kserial_puts(" row=");
+    kserial_dec32((uint32_t)g_term_row);
+    kserial_puts("\r\n");
     if (g_term_ready) return;
 
     term_clear();
@@ -4959,6 +4770,253 @@ static int  g_br_status = 0;        /* 0 空, 1 完成, 2 错误 */
 static int  g_br_code = 0;
 static char g_br_msg[96];
 
+/* ============================================================
+ * 浏览器诊断日志
+ * ------------------------------------------------------------
+ * 只写串口，不进入 UI。导航、请求、DOM、样式表、布局这几个阶段
+ * 各打一行，出问题时能直接看出卡在哪一步，而不用靠截图猜。
+ * 日志量按"每次导航一次 + 每份样式表一次"控制，不会刷屏。
+ * ============================================================ */
+static void br_log_str(const char *tag, const char *text) {
+    kserial_puts("[BR] ");
+    kserial_puts(tag);
+    if (text && text[0]) {
+        kserial_puts(" ");
+        kserial_puts(text);
+    }
+    kserial_puts("\r\n");
+}
+
+static void br_log_num(const char *tag, const char *name, int v) {
+    kserial_puts("[BR] ");
+    kserial_puts(tag);
+    kserial_puts(" ");
+    kserial_puts(name);
+    kserial_puts("=");
+    kserial_dec32((uint32_t)(v < 0 ? 0 : v));
+    kserial_puts("\r\n");
+}
+
+static void br_log_two(const char *tag, const char *n1, int v1,
+                       const char *n2, int v2) {
+    kserial_puts("[BR] ");
+    kserial_puts(tag);
+    kserial_puts(" ");
+    kserial_puts(n1);
+    kserial_puts("=");
+    kserial_dec32((uint32_t)(v1 < 0 ? 0 : v1));
+    kserial_puts(" ");
+    kserial_puts(n2);
+    kserial_puts("=");
+    kserial_dec32((uint32_t)(v2 < 0 ? 0 : v2));
+    kserial_puts("\r\n");
+}
+
+/* 请求在后台任务里跑，这里只记录"是否有请求在飞"。
+ * 主循环每帧调 br_job_tick()，请求期间鼠标/窗口完全正常响应。 */
+static int  g_br_loading = 0;
+static int  g_br_autoretry = 0;     /* 网络未就绪时的自动重试计数 */
+
+static void br_load_ex(const char *url, int add_history, int insecure);
+
+/* ============================================================
+ * 外链样式表（异步）
+ * ------------------------------------------------------------
+ * <link rel="stylesheet"> 的 CSS 决定整页布局：没有它，Tailwind
+ * 站点会被排成一堆无样式的文字块。下载必须走后台队列，一次只
+ * 处理一份（网络栈单连接，串行反而更快），完成后并入布局引擎
+ * 的规则表并重绘。
+ * ============================================================ */
+
+#define GUI_BR_CSS_MAX   4
+#define GUI_BR_CSS_BYTES (192 * 1024)
+
+static char g_br_css_url[GUI_BR_CSS_MAX][512];
+static int  g_br_css_count = 0;
+static int  g_br_css_next = 0;
+static int  g_br_css_ticket = -1;
+static char g_br_css_buf[GUI_BR_CSS_BYTES];
+static int  g_br_css_try = 0;
+
+static int br_tag_is(const char *tag, const char *want) {
+    int i = 0;
+    if (!tag) return 0;
+    while (tag[i] && want[i]) {
+        char a = tag[i];
+        char b = want[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+        if (a != b) return 0;
+        i++;
+    }
+    return tag[i] == '\0' && want[i] == '\0';
+}
+
+static int br_attr_eq(const char *name, const char *want) {
+    return br_tag_is(name, want);
+}
+
+static int br_str_has(const char *hay, const char *needle) {
+    if (!hay || !needle) return 0;
+    int n = g_strlen(needle);
+    for (int i = 0; hay[i]; i++) {
+        int k = 0;
+        while (k < n && hay[i + k] == needle[k]) k++;
+        if (k == n) return 1;
+    }
+    return 0;
+}
+
+/* 把站点相对 URL 拼成绝对 URL（页面 URL 在 g_br_url）。 */
+static void br_abs_url(const char *rel, char *out, int cap) {
+    int pos = 0;
+    out[0] = '\0';
+    if (!rel || !rel[0] || cap < 16) return;
+
+    int has_scheme = 0;
+    for (int i = 0; rel[i] && rel[i] != '/' && rel[i] != ':'; i++) {
+        if (rel[i] == ':') has_scheme = 1;
+    }
+    if (has_scheme) {
+        g_copy(out, rel, cap);
+        return;
+    }
+
+    if (rel[0] == '/' && rel[1] == '/') {
+        const char *scheme = "https:";
+        if (g_br_url[0] == 'h' && g_br_url[1] == 't' && g_br_url[2] == 't' &&
+            g_br_url[3] == 'p' && g_br_url[4] == ':' && g_br_url[5] == '/' &&
+            g_br_url[6] == '/') {
+            scheme = "http:";
+        }
+        for (int i = 0; scheme[i] && pos < cap - 1; i++) out[pos++] = scheme[i];
+        for (int i = 0; rel[i] && pos < cap - 1; i++) out[pos++] = rel[i];
+        out[pos] = '\0';
+        return;
+    }
+
+    int base_end = 0;
+    for (int i = 0; g_br_url[i]; i++) {
+        if (g_br_url[i] == ':' && g_br_url[i + 1] == '/' &&
+            g_br_url[i + 2] == '/') {
+            base_end = i + 3;
+            while (g_br_url[base_end] && g_br_url[base_end] != '/') base_end++;
+            break;
+        }
+    }
+
+    if (rel[0] == '/') {
+        for (int i = 0; i < base_end && pos < cap - 1; i++) out[pos++] = g_br_url[i];
+        for (int i = 0; rel[i] && pos < cap - 1; i++) out[pos++] = rel[i];
+        out[pos] = '\0';
+        return;
+    }
+
+    int cut = 0;
+    for (int i = 0; g_br_url[i]; i++) {
+        if (g_br_url[i] == '/') cut = i + 1;
+    }
+    if (cut == 0) cut = base_end;
+    for (int i = 0; i < cut && pos < cap - 1; i++) out[pos++] = g_br_url[i];
+    for (int i = 0; rel[i] && pos < cap - 1; i++) out[pos++] = rel[i];
+    out[pos] = '\0';
+}
+
+static void br_css_reset(void) {
+    for (int i = 0; i < GUI_BR_CSS_MAX; i++) g_br_css_url[i][0] = '\0';
+    g_br_css_count = 0;
+    g_br_css_next = 0;
+    if (g_br_css_ticket >= 0) {
+        net_async_release(g_br_css_ticket);
+        g_br_css_ticket = -1;
+    }
+    g_br_css_try = 0;
+}
+
+static void br_collect_css(struct JsDomNode *n) {
+    if (!n) return;
+
+    if (n->type == JS_NODE_ELEMENT && n->tag) {
+        if (br_tag_is(n->tag, "style")) {
+            for (struct JsDomNode *t = n->first; t; t = t->next) {
+                if (t->type == JS_NODE_TEXT && t->text) {
+                    int slen = g_strlen(t->text);
+                    html_layout_add_css(t->text, slen);
+                    br_log_num("css inline", "bytes", slen);
+                }
+            }
+            return;
+        }
+        if (br_tag_is(n->tag, "link")) {
+            const char *rel = 0;
+            const char *href = 0;
+            for (struct JsDomAttr *a = n->attrs; a; a = a->next) {
+                if (br_attr_eq(a->name, "rel")) rel = a->value;
+                else if (br_attr_eq(a->name, "href")) href = a->value;
+            }
+            if (rel && href && br_str_has(rel, "stylesheet") &&
+                g_br_css_count < GUI_BR_CSS_MAX) {
+                char abs[512];
+                br_abs_url(href, abs, (int)sizeof(abs));
+                if (abs[0]) {
+                    g_copy(g_br_css_url[g_br_css_count], abs, 512);
+                    g_br_css_count++;
+                }
+            }
+            return;
+        }
+    }
+
+    for (struct JsDomNode *c = n->first; c; c = c->next) br_collect_css(c);
+}
+
+/* 每帧推进一份样式表。返回 1 表示规则表变了，需要重绘。 */
+static int br_css_tick(void) {
+    if (g_br_css_next >= g_br_css_count) return 0;
+
+    if (g_br_css_ticket < 0) {
+        g_br_css_ticket = net_async_submit(NET_ASYNC_GET,
+                                           g_br_css_url[g_br_css_next],
+                                           0, 0, g_br_css_buf,
+                                           (int)sizeof(g_br_css_buf) - 1, 0);
+        if (g_br_css_ticket < 0) {
+            br_log_str("css submit failed", g_br_css_url[g_br_css_next]);
+            g_br_css_next++;
+            return 1;
+        }
+        br_log_str("css get", g_br_css_url[g_br_css_next]);
+        return 0;
+    }
+
+    int st = net_async_state(g_br_css_ticket);
+    if (st == NET_ASYNC_PENDING || st == NET_ASYNC_RUNNING) return 0;
+
+    int code = 0;
+    int len = 0;
+    uint32_t total = 0;
+    net_async_take(g_br_css_ticket, &code, &len, &total);
+    g_br_css_ticket = -1;
+
+    br_log_two("css done", "code", code, "len", len);
+
+    if (len > 0 && len < GUI_BR_CSS_BYTES) {
+        g_br_css_buf[len] = '\0';
+        html_layout_add_css(g_br_css_buf, len);
+        g_br_css_next++;
+        g_br_css_try = 0;
+    } else {
+        /* 下载失败（云边缘偶发丢连接）时不能直接跳过样式表：
+         * 没有 CSS 的页面等于纯文本。重试三次再放弃。 */
+        g_br_css_try++;
+        br_log_num("css retry", "attempt", g_br_css_try);
+        if (g_br_css_try >= 3) {
+            g_br_css_try = 0;
+            g_br_css_next++;
+        }
+    }
+    return 1;
+}
+
 static char g_br_hist[GUI_BR_HIST][GUI_BR_URL];
 static int  g_br_hist_count = 0;
 static int  g_br_hist_pos = 0;
@@ -5085,46 +5143,51 @@ static void br_build_page(const char *html, int len, const char *url) {
     br_free_page();
 
     g_br_js = js_create();
-    if (!g_br_js) return;
+    if (!g_br_js) {
+        br_log_str("dom", "js_create failed");
+        return;
+    }
 
     g_br_dom = js_dom_parse(html, len);
-    if (!g_br_dom) return;
+    if (!g_br_dom) {
+        br_log_two("dom", "parse=failed", 1, "html_len", len);
+        return;
+    }
 
     js_bind_dom(g_br_js, g_br_dom, url);
+
+    /* 关键顺序：先把样式表收集好并把第一份塞进后台队列，再让外链
+     * 脚本入队。后台队列是串行 FIFO，如果先入队十几个脚本，
+     * CSS 会排在它们后面，页面会长时间停在"无样式纯文本"状态。 */
+    br_collect_css(g_br_dom->root);
+    (void)br_css_tick();
+
     js_run_scripts(g_br_js, g_br_dom);
-    br_refresh_html();
+    int render_len = br_refresh_html();
     g_br_tick_ms = net_now_ms();
+
+    br_log_two("dom", "html_len", len, "render_len", render_len);
+    br_log_num("dom", "js_errors", js_error_count(g_br_js));
+    br_log_num("css", "links", g_br_css_count);
 }
 
-static void br_load_ex(const char *url, int add_history, int insecure) {
-    char full[GUI_BR_URL];
-    br_normalize(url, full, (int)sizeof(full));
-    if (!full[0]) return;
-
-    g_copy(g_br_url, full, GUI_BR_URL);
-    g_copy(g_br_input, full, GUI_BR_URL);
-    g_br_input_len = g_strlen(g_br_input);
-    g_br_addr_focus = 0;
-    g_br_scroll = 0;
-    g_br_content_h = 0;
-    g_br_warn = 0;
-    g_br_cert_open = 0;
-    g_br_insecure = insecure;
-
-    g_br_is_tls = br_has_prefix(full, "https://");
-
-    if (add_history) br_hist_add(full);
-
-    br_set_msg("Loading...");
-    g_br_status = 0;
-    br_free_page();
-    g_br_len = 0;
-
-    char ctype[64];
-    int code = 0;
-    int n = net_http_get_ex(full, g_br_src, GUI_BR_MAX, &code, ctype,
-                            (int)sizeof(ctype), insecure);
+/* 请求结果落地的唯一入口：只在主循环里、DONE 之后调用一次。
+ * 网络层不再直接写 UI；TLS 状态也在这时才读取，避免与后台任务
+ * 争用 g_tls。 */
+static void br_apply_result(int code, int n) {
     g_br_code = code;
+
+    br_log_two("http result", "code", code, "len", n);
+
+    /* 网络尚未就绪（例如开机自动化立刻导航）时后台请求会直接失败。
+     * 这里自动重试几次，而不是把"网络没起来"显示成页面错误。 */
+    if (n <= 0 && g_br_autoretry < 3) {
+        g_br_autoretry++;
+        br_log_num("retry", "attempt", g_br_autoretry);
+        br_load_ex(g_br_url, 0, g_br_insecure);
+        return;
+    }
+    if (n > 0) g_br_autoretry = 0;
 
     if (g_br_is_tls) br_capture_tls();
     else g_br_tls_valid = 0;
@@ -5159,7 +5222,8 @@ static void br_load_ex(const char *url, int add_history, int insecure) {
     g_br_len = n;
     g_br_status = 1;
 
-    br_build_page(g_br_src, n, full);
+    br_build_page(g_br_src, n, g_br_url);
+    br_log_num("status", "state", g_br_status);
 
     if (code >= 300 && code < 400) {
         br_set_msg("Redirect (not followed)");
@@ -5183,11 +5247,105 @@ static void br_load_ex(const char *url, int add_history, int insecure) {
     }
 }
 
+/* 提交导航：只切换 UI 状态并投递后台任务，立刻返回。
+ * DNS/TCP/TLS/HTTP 全部在独立任务里跑，主循环继续响应输入。 */
+static void br_load_ex(const char *url, int add_history, int insecure) {
+    char full[GUI_BR_URL];
+    br_normalize(url, full, (int)sizeof(full));
+    if (!full[0]) return;
+
+    g_copy(g_br_url, full, GUI_BR_URL);
+    g_copy(g_br_input, full, GUI_BR_URL);
+    g_br_input_len = g_strlen(g_br_input);
+    g_br_addr_focus = 0;
+    g_br_scroll = 0;
+    g_br_content_h = 0;
+    g_br_warn = 0;
+    g_br_cert_open = 0;
+    g_br_insecure = insecure;
+
+    /* 新页面：上一页还没下载完的图片请求作废，并把 base URL 交给
+     * html 的 <img src> 相对路径解析。 */
+    html_img_reset();
+    html_set_base_url(full);
+
+    /* 布局引擎同样要清空：CSS 规则表、外链样式表队列、图片槽位。 */
+    html_layout_reset();
+    html_layout_set_viewport(gW, gH);
+    html_layout_set_url(full);
+    br_css_reset();
+
+    g_br_is_tls = br_has_prefix(full, "https://");
+
+    if (add_history) {
+        br_hist_add(full);
+        g_br_autoretry = 0;
+    }
+
+    br_set_msg("Loading...");
+    g_br_status = 0;
+    br_free_page();
+    g_br_len = 0;
+    g_br_code = 0;
+
+    br_log_str("nav", full);
+
+    int rc = net_http_job_start(full, g_br_src, GUI_BR_MAX, insecure);
+    if (rc < 0) {
+        br_log_num("nav failed", "rc", rc);
+        g_br_loading = 0;
+        g_br_status = 2;
+        br_set_msg("Cannot start request (no free task)");
+        return;
+    }
+    g_br_loading = 1;
+    /* 标题栏与内容区都要立刻切到 Loading，不能等下一次局部脏矩形 */
+    gui_request_redraw_all();
+}
+
+/* 每帧推进一次：DONE 时把结果搬进 UI，并整屏重绘一次。
+ * 之所以整屏：页面替换会让所有文本/图片行号都变，局部脏矩形
+ * 拆得再细也只是把一次全屏拆成几十块，没有收益。 */
+static void br_job_tick(void) {
+    if (!g_br_loading) return;
+
+    int code = 0, len = 0, err = 0;
+    int st = net_http_job_poll(&code, &len, &err);
+
+    if (st == NET_HTTP_JOB_RUNNING) return;
+
+    if (st == NET_HTTP_JOB_IDLE) {
+        /* 被新导航取代或用户主动取消：没有结果可落地 */
+        g_br_loading = 0;
+        if (g_br_status == 0) {
+            g_br_status = 2;
+            br_set_msg("Navigation cancelled");
+        }
+        return;
+    }
+
+    g_br_loading = 0;
+    br_apply_result(code, err);
+    g_br_tick_ms = net_now_ms();
+    gui_request_redraw_all();
+}
+
 static void br_load(const char *url, int add_history) {
     br_load_ex(url, add_history, 0);
 }
 
+/* 窗口标题栏用的动态标题：加载中/出错时给出状态，其余时间返回 0，
+ * 让 DWM 继续用内置名称。这样标题栏就是"加载态"的指示器，
+ * 不需要再在内容区堆进度条。 */
+const char *gui_browser_title(void) {
+    if (!g_br_ready) return 0;
+    if (g_br_loading) return "Browser - Loading...";
+    if (g_br_status == 2) return "Browser - Error";
+    return 0;
+}
+
 void gui_browser_reset(void) {
+    br_log_num("window reset", "ready", g_br_ready);
     if (g_br_ready) return;
 
     g_copy(g_br_input, "https://example.com/", GUI_BR_URL);
@@ -5199,6 +5357,7 @@ void gui_browser_reset(void) {
     g_br_tls_valid = 0;
     g_br_warn = 0;
     g_br_cert_open = 0;
+    g_br_loading = 0;
     br_set_msg("Enter an address and press Enter");
 
     g_br_ready = 1;
@@ -5373,6 +5532,37 @@ static ui_rect br_warn_go_rect(ui_rect view) {
 static void gui_browser_render(const ui_theme *t, ui_rect c) {
     (void)t;
 
+    /* 后台请求每帧推进一次：完成时落地结果并请求整屏重绘。
+     * 请求在飞的时候这里什么都不做，窗口保持 Loading 状态但输入不受影响。 */
+    br_job_tick();
+
+    /* 外链样式表最先推进：样式决定版面，脚本与图片都可以等。
+     * 后台队列是单连接串行的，如果先跑十几个外链 JS，CSS 要排在
+     * 它们后面，页面会长时间停在"无样式"状态。 */
+    int css_pending = 0;
+    if (g_br_status == 1) {
+        if (br_css_tick()) gui_request_redraw_all();
+        if (g_br_css_next < g_br_css_count) css_pending = 1;
+    }
+
+    /* 外链脚本：后台下载完成后在主循环里执行，执行完重新序列化 DOM。 */
+    if (!css_pending && g_br_js && g_br_dom && g_br_status == 1) {
+        if (js_dom_script_tick(g_br_js, g_br_dom)) {
+            br_refresh_html();
+            gui_request_redraw_all();
+        }
+    }
+
+    /* 远程图片：下载完成 -> 解码入缓存 -> 下次重绘直接贴图 */
+    if (!css_pending && g_br_status == 1 && html_img_tick()) {
+        gui_request_redraw_all();
+    }
+
+    /* 布局引擎的图片：同一套后台队列，完成后重绘 */
+    if (!css_pending && g_br_status == 1) {
+        if (html_layout_img_tick()) gui_request_redraw_all();
+    }
+
     /* 定时器与微任务：每帧推进一次 */
     if (g_br_js) {
         uint32_t now = net_now_ms();
@@ -5441,17 +5631,39 @@ static void gui_browser_render(const ui_theme *t, ui_rect c) {
         const char *page = (g_br_js && g_br_dom) ? g_br_render : g_br_src;
         int page_len = (g_br_js && g_br_dom) ? g_br_render_len : g_br_len;
 
-        uint32_t pbg = 0, pfg = 0;
-        int pfg_set = 0;
-        if (html_page_background(page, page_len, &pbg, &pfg, &pfg_set)) {
-            ui_rect_fill(view, pbg);
-        }
-        (void)pfg;
-        (void)pfg_set;
-
         vbe_push_clip(view.x, view.y, view.w, view.h);
-        html_render(page, page_len, view.x + 18, view.y + 14,
-                    view.w - 36, g_br_scroll, &g_br_content_h);
+        if (g_br_js && g_br_dom) {
+            /* 盒模型布局引擎：CSS 规则 + DOM 结构，坐标按真实字体度量
+             * 计算；旧的字符网格渲染器保留给无 DOM 的纯文本响应。 */
+            struct LxResult lxr;
+            uint32_t t0 = net_now_us();
+            int rc = html_layout_render(g_br_dom, view.x, view.y,
+                                        view.w, view.h, g_br_scroll, 1, &lxr);
+            uint32_t t1 = net_now_us();
+            g_br_content_h = lxr.content_h;
+
+            /* 每次内容高度变化打一行：布局耗时、视口、总高。
+             * 页面稳定后不再输出，避免每帧刷屏。 */
+            static int last_h = -1;
+            if (lxr.content_h != last_h) {
+                last_h = lxr.content_h;
+                br_log_two("layout", "view_w", view.w, "view_h", view.h);
+                br_log_two("layout", "content_h", lxr.content_h,
+                           "us", (int)(t1 - t0));
+                br_log_num("layout", "rc", rc);
+            }
+        } else {
+            uint32_t pbg = 0, pfg = 0;
+            int pfg_set = 0;
+            if (html_page_background(page, page_len, &pbg, &pfg, &pfg_set)) {
+                ui_rect_fill(view, pbg);
+            }
+            (void)pfg;
+            (void)pfg_set;
+            br_log_num("layout", "fallback_text_render", page_len);
+            html_render(page, page_len, view.x + 18, view.y + 14,
+                        view.w - 36, g_br_scroll, &g_br_content_h);
+        }
         vbe_pop_clip();
 
         /* 滚动条：内容高于视口时画一个比例指示 */
@@ -5530,6 +5742,8 @@ static void gui_browser_click(ui_rect c, int x, int y) {
     ui_rect go = br_go_rect(c);
     ui_rect view = br_view_rect(c);
 
+    br_log_two("click chrome", "x", x, "y", y);
+
     if (g_br_cert_open) {
         ui_rect close = br_cert_close_rect(view);
         g_br_cert_open = 0;
@@ -5585,14 +5799,19 @@ static void gui_browser_click(ui_rect c, int x, int y) {
     if (g_point_in(&view, x, y)) {
         int hid = html_hot_at(x, y);
         if (hid > 0 && g_br_js) {
+            br_log_num("click hot", "id", hid);
             js_click(g_br_js, hid);
             br_refresh_html();
             return;
         }
 
         char href[128];
-        if (html_link_at(x, y, href, (int)sizeof(href))) {
+        if (html_layout_link_at(x, y, href, (int)sizeof(href)) ||
+            html_link_at(x, y, href, (int)sizeof(href))) {
+            br_log_str("click link", href);
             br_load(href, 1);
+        } else {
+            br_log_two("click view", "x", x, "y", y);
         }
     }
 }
@@ -5652,14 +5871,25 @@ static void gui_browser_key(char key) {
  * ============================================================ */
 
 #define GUI_DESK_MAX      24
-#define GUI_DESK_CELL_W   120
-#define GUI_DESK_CELL_H   104
+#define GUI_DESK_CELL_W   168
+#define GUI_DESK_CELL_H   128
 #define GUI_DESK_ICON     40
+#define GUI_DESK_LABEL_H  34
+#define GUI_DESK_LABEL_LINES 2
+#define GUI_DESK_INI      "desktop.ini"
+#define GUI_DESK_DRAG_PX  6
 
 struct GuiDeskEntry {
-    char     name[52];
-    uint8_t  type;
+    char     name[52];       /* 显示名（快捷方式可能是 Name 字段） */
+    char     file[52];       /* 真实文件名，排序与 desktop.ini 匹配用 */
+    uint8_t  type;           /* GUI_DIR_DIR / GUI_DIR_FILE */
     ui_rect  r;
+    uint8_t  is_link;        /* 0 普通, 1 = .slyk, 2 = .lnk */
+    int      order;          /* desktop.ini 里的位置，-1 = 未登记 */
+    char     link_target[256];
+    char     link_icon[128];
+    char     link_args[160];
+    char     link_workdir[160];
 };
 
 static struct GuiDeskEntry g_desk[GUI_DESK_MAX];
@@ -5673,6 +5903,25 @@ static char     g_desk_input[64];
 static int      g_desk_input_len = 0;
 static uint32_t g_desk_click_ms = 0;
 int      g_desk_click_idx = -1;
+
+/* 拖动排序：按下图标后移动超过阈值才进入拖动，松开时按目标槽位重排。 */
+static int g_desk_drag_idx = -1;
+static int g_desk_drag_active = 0;
+static int g_desk_drag_x = 0;
+static int g_desk_drag_y = 0;
+static int g_desk_drag_start_x = 0;
+static int g_desk_drag_start_y = 0;
+
+/* 桌面短提示（快捷方式目标不存在等），绘制在网格下方。 */
+static char     g_desk_msg[96];
+static uint32_t g_desk_msg_until = 0;
+
+/* 被选中且标题超过两行的条目：展开显示完整名称（Windows 桌面行为）。 */
+static int g_desk_expanded_idx = -1;
+
+/* 桌面上一次悬停的图标下标。桌面图标不注册进控件 hunt 系统，
+ * 悬停变化必须显式整屏重绘，否则只擦到鼠标附近一小块。 */
+static int g_desk_hover_idx = -1;
 
 /* ============================================================
  * 内核电源菜单（桌面按 Alt+F4 触发）
@@ -5786,27 +6035,421 @@ void gui_kpower_menu_open(void) {
     dirty_all();
 }
 
+/* ============================================================
+ * 桌面标题排版
+ * ------------------------------------------------------------
+ * 字宽按像素算：ASCII 16px、汉字 32px（与 gui_text_n 一致）。
+ * 按像素宽度断行，中文可以在任意字之间断；被行数上限截断时，
+ * 最后一行预留 48px 补 "..."，避免文字压到格子外。
+ * 选中项会以 max_lines=0 调用，展开显示完整名称。
+ * ============================================================ */
+
+#define DESK_WRAP_MAX_LINES 16
+
+struct DeskWrap {
+    int start[DESK_WRAP_MAX_LINES];
+    int len[DESK_WRAP_MAX_LINES];
+    int width[DESK_WRAP_MAX_LINES];
+    int count;
+    int truncated;
+};
+
+static int desk_glyph_w(uint32_t cp) {
+    int w = utf32_width(cp);
+    if (w <= 0) return 0;
+    return w * 16;
+}
+
+static void desk_wrap(const char *s, int max_px, int max_lines, struct DeskWrap *out) {
+    out->count = 0;
+    out->truncated = 0;
+    if (!s || !s[0] || max_px <= 0) return;
+
+    int len = 0;
+    while (s[len]) len++;
+
+    int i = 0;
+    while (i < len && out->count < DESK_WRAP_MAX_LINES) {
+        int start = i;
+        int width = 0;
+        int j = i;
+        int word_end = -1;      /* 最后一个空格之后的位置 */
+        int word_width = 0;
+
+        while (j < len) {
+            uint32_t cp = 0;
+            int used = utf8_decode((const uint8_t *)s + j, len - j, &cp);
+            if (used <= 0) { j++; continue; }
+            int w = desk_glyph_w(cp);
+            if (w == 0) { j += used; continue; }
+            if (width + w > max_px) break;
+            width += w;
+            j += used;
+            if (cp == ' ') {
+                word_end = j;
+                word_width = width;
+            }
+        }
+
+        /* 行尾还压着下一个词时，优先退回最后一个空格处断行，
+         * 避免把单词从中间劈开（"Saylter OS" 不该拆成 "Saylter O"/"S"）。
+         * 单词本身比整行还宽（如 "Terminal" 在窄格里）时无空格可退，
+         * 仍按字符切分，由调用方在最后一行补省略号。 */
+        if (j < len && j > start && s[j - 1] != ' ' &&
+            word_end > start) {
+            j = word_end;
+            width = word_width;
+        }
+
+        /* 单个字比整行还宽时也要吃掉它，避免死循环。 */
+        if (j == start) {
+            uint32_t cp = 0;
+            int used = utf8_decode((const uint8_t *)s + start, len - start, &cp);
+            if (used <= 0) j = start + 1;
+            else { j = start + used; width = desk_glyph_w(cp); }
+        }
+
+        out->start[out->count] = start;
+        out->len[out->count] = j - start;
+        out->width[out->count] = width;
+        out->count++;
+        i = j;
+
+        if (max_lines > 0 && out->count >= max_lines) {
+            if (i < len) out->truncated = 1;
+            break;
+        }
+    }
+}
+
+static void desk_draw_line(const char *s, int start, int len, int x, int y,
+                           uint32_t color) {
+    int i = start;
+    int end = start + len;
+    int px = x;
+
+    while (i < end) {
+        uint32_t cp = 0;
+        int used = utf8_decode((const uint8_t *)s + i, end - i, &cp);
+        if (used <= 0) { i++; continue; }
+        int w = utf32_width(cp);
+        if (w <= 0) { i += used; continue; }
+
+        if (w == 2) {
+            vbe_draw_cjk_transparent((uint16_t)px, (uint16_t)y, cp, color);
+            px += 32;
+        } else {
+            char one[2];
+            one[0] = (char)cp;
+            one[1] = '\0';
+            ui_text_transparent(px, y, one, color);
+            px += 16;
+        }
+        i += used;
+    }
+}
+
+/* 居中折行绘制；返回占用高度（像素）。max_lines <= 0 表示不限制。 */
+static int desk_draw_label(const char *s, int cx, int y, int max_px,
+                           int max_lines, uint32_t color) {
+    struct DeskWrap wrap;
+    desk_wrap(s, max_px, max_lines, &wrap);
+    if (wrap.count == 0) return 0;
+
+    for (int line = 0; line < wrap.count; line++) {
+        int start = wrap.start[line];
+        int len = wrap.len[line];
+        int width = wrap.width[line];
+        int is_last = (line == wrap.count - 1);
+
+        if (is_last && wrap.truncated) {
+            /* 为 "..." 留出 48px：从尾部回退整字符。 */
+            while (len > 0 && width + 48 > max_px) {
+                int cut = len - 1;
+                while (cut > 0 && ((unsigned char)s[start + cut] & 0xC0) == 0x80) cut--;
+                len = cut;
+                width = 0;
+                int k = 0;
+                while (k < len) {
+                    uint32_t cp = 0;
+                    int used = utf8_decode((const uint8_t *)s + start + k, len - k, &cp);
+                    if (used <= 0) { k++; continue; }
+                    width += desk_glyph_w(cp);
+                    k += used;
+                }
+            }
+        }
+
+        int line_w = width + ((is_last && wrap.truncated) ? 48 : 0);
+        int lx = cx - line_w / 2;
+
+        desk_draw_line(s, start, len, lx, y + line * GUI_DESK_LABEL_H, color);
+
+        if (is_last && wrap.truncated) {
+            ui_text_transparent(lx + width, y + line * GUI_DESK_LABEL_H, "...", color);
+        }
+    }
+
+    return wrap.count * GUI_DESK_LABEL_H;
+}
+
 static int desk_is_dir(const struct GuiDeskEntry *e) {
     return e->type == GUI_DIR_DIR;
 }
 
+/* 排序：desktop.ini 登记的条目按 Order 升序排最前；未登记项目录优先，
+ * 再按文件名。这样自动生成的 Files 永远第一，拖动后的顺序也能保持。 */
 static int desk_less(const struct GuiDeskEntry *a, const struct GuiDeskEntry *b) {
+    int ao = a->order >= 0 ? a->order : 1000;
+    int bo = b->order >= 0 ? b->order : 1000;
+    if (ao != bo) return ao < bo;
+
     int ad = desk_is_dir(a);
     int bd = desk_is_dir(b);
     if (ad != bd) return ad > bd;
-    return g_strcasecmp(a->name, b->name) < 0;
+    return g_strcasecmp(a->file, b->file) < 0;
+}
+
+/* ============================================================
+ * desktop.ini：桌面顺序
+ * ------------------------------------------------------------
+ * 这是我们自己的隐藏配置文件（Windows 上的 desktop.ini 不记录位置）：
+ *   [Desktop]
+ *   Version=1
+ *   Order=files.slyk,terminal.slyk,browser.slyk,settings.slyk
+ *
+ * 只记录顺序，不碰快捷方式内容；.lnk 是外来文件，不可能安全改写，
+ * 所以顺序统一放在这里。以后要加壁纸、分组、栅格密度，继续往这个
+ * 文件里加键即可，不用改快捷方式格式。
+ * ============================================================ */
+
+#define DESK_INI_MAX 1024
+
+static int desk_ci_prefix(const char *s, const char *prefix) {
+    while (*prefix) {
+        char a = *s;
+        char b = *prefix;
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+        s++;
+        prefix++;
+    }
+    return 1;
+}
+
+static int desk_ci_eq_n(const char *s, const char *t, int n) {
+    for (int i = 0; i < n; i++) {
+        char a = s[i];
+        char b = t[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+        if (a == '\0') return 1;
+    }
+    return s[n] == '\0';
+}
+
+static int desk_ini_read(char *buf, int cap) {
+    char path[512];
+    fm_join(path, (int)sizeof(path), g_desk_path, GUI_DESK_INI);
+
+    void *fh = slyzfs_open(path, "r");
+    if (!fh) return 0;
+
+    int n = 0;
+    while (n < cap - 1) {
+        int got = slyzfs_read(fh, (uint8_t *)buf + n, cap - 1 - n);
+        if (got <= 0) break;
+        n += got;
+    }
+    slyzfs_close(fh);
+    buf[n] = '\0';
+    return n;
+}
+
+static void desk_ini_load_ranks(void) {
+    char buf[DESK_INI_MAX];
+    if (desk_ini_read(buf, (int)sizeof(buf)) <= 0) return;
+
+    int rank = 0;
+    char *line = buf;
+
+    while (*line) {
+        char *end = line;
+        while (*end && *end != '\n' && *end != '\r') end++;
+        char saved = *end;
+        *end = '\0';
+
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+
+        if (desk_ci_prefix(s, "Order=")) {
+            char *p = s + 6;
+            while (*p) {
+                while (*p == ' ' || *p == '\t' || *p == ',') p++;
+
+                char *start = p;
+                while (*p && *p != ',') p++;
+                char *stop = p;
+                while (stop > start && (stop[-1] == ' ' || stop[-1] == '\t')) stop--;
+
+                int len = (int)(stop - start);
+                if (len > 0) {
+                    for (int i = 0; i < g_desk_count; i++) {
+                        if (g_desk[i].order >= 0) continue;
+                        if (desk_ci_eq_n(g_desk[i].file, start, len)) {
+                            g_desk[i].order = rank++;
+                            break;
+                        }
+                    }
+                }
+
+                if (*p == ',') p++;
+                else break;
+            }
+        }
+
+        *end = saved;
+        line = saved ? end + 1 : end;
+        while (*line == '\r' || *line == '\n') line++;
+    }
+}
+
+static void desk_ini_save(void) {
+    char out[768];
+    int p = 0;
+
+    const char *head = "[Desktop]\nVersion=1\nOrder=";
+    while (*head && p < 600) out[p++] = *head++;
+
+    int first = 1;
+    for (int i = 0; i < g_desk_count && p < 700; i++) {
+        /* 目录也记录：拖动排序不应该在下次刷新时把目录甩到末尾。 */
+        if (!first && p < 700) out[p++] = ',';
+        first = 0;
+        for (const char *q = g_desk[i].file; *q && p < 700; q++) out[p++] = *q;
+    }
+    out[p++] = '\n';
+
+    char path[512];
+    fm_join(path, (int)sizeof(path), g_desk_path, GUI_DESK_INI);
+
+    void *fh = slyzfs_open(path, "w");
+    if (!fh) return;
+    slyzfs_write(fh, (const uint8_t *)out, p);
+    slyzfs_close(fh);
+}
+
+/* ============================================================
+ * 首启动自动生成桌面快捷方式
+ * ------------------------------------------------------------
+ * 只在 desktop.ini 不存在时生成一次。用户后来删掉的快捷方式不会被
+ * 复活——配置文件的"已初始化"语义比"每次缺啥补啥"更重要。
+ * ============================================================ */
+
+struct DeskSeed {
+    const char *file;
+    const char *target;
+    const char *name;
+    const char *icon;
+};
+
+static const struct DeskSeed g_desk_seed[4] = {
+    { "files.slyk",    "app:files",    "Files",    "files"    },
+    { "terminal.slyk", "app:terminal", "Terminal", "terminal" },
+    { "browser.slyk",  "app:browser",  "Browser",  "browser"  },
+    { "settings.slyk", "app:settings", "Settings", "settings" }
+};
+
+static int desk_cat(char *dst, int cap, int *pos, const char *s) {
+    int p = *pos;
+    while (s && *s && p < cap - 1) dst[p++] = *s++;
+    dst[p] = '\0';
+    *pos = p;
+    return p;
+}
+
+static void desk_write_seed(const char *home, int idx) {
+    char path[512];
+    fm_join(path, (int)sizeof(path), home, g_desk_seed[idx].file);
+
+    struct GuiDirEntry ent;
+    if (slyzfs_stat(path, &ent)) return;   /* 已存在：不覆盖用户改动 */
+
+    char body[512];
+    int p = 0;
+    body[0] = '\0';
+
+    desk_cat(body, (int)sizeof(body), &p, "[SLYK]\nVersion=1\n\n[Shortcut]\nTarget=");
+    desk_cat(body, (int)sizeof(body), &p, g_desk_seed[idx].target);
+    desk_cat(body, (int)sizeof(body), &p, "\nName=");
+    desk_cat(body, (int)sizeof(body), &p, g_desk_seed[idx].name);
+    desk_cat(body, (int)sizeof(body), &p, "\nIcon=");
+    desk_cat(body, (int)sizeof(body), &p, g_desk_seed[idx].icon);
+    desk_cat(body, (int)sizeof(body), &p, "\nArgs=\nWorkDir=\nOrder=");
+
+    char num[4];
+    int n = 0;
+    int v = idx;
+    if (v == 0) {
+        num[n++] = '0';
+    } else {
+        char rev[4];
+        int r = 0;
+        while (v > 0 && r < 3) { rev[r++] = (char)('0' + v % 10); v /= 10; }
+        while (r > 0) num[n++] = rev[--r];
+    }
+    num[n] = '\0';
+    desk_cat(body, (int)sizeof(body), &p, num);
+    desk_cat(body, (int)sizeof(body), &p, "\n");
+
+    void *fh = slyzfs_open(path, "w");
+    if (!fh) return;
+    slyzfs_write(fh, (const uint8_t *)body, p);
+    slyzfs_close(fh);
+}
+
+static void desk_ensure_shortcuts(void) {
+    const struct AuthUser *u = auth_current();
+    const char *home = (u && u->home[0]) ? u->home : "home\\root";
+
+    char ini[512];
+    fm_join(ini, (int)sizeof(ini), home, GUI_DESK_INI);
+
+    struct GuiDirEntry ent;
+    if (slyzfs_stat(ini, &ent)) return;
+
+    for (int i = 0; i < 4; i++) desk_write_seed(home, i);
+
+    char out[512];
+    int p = 0;
+    out[0] = '\0';
+    desk_cat(out, (int)sizeof(out), &p, "[Desktop]\nVersion=1\nOrder=");
+    for (int i = 0; i < 4; i++) {
+        if (i > 0) desk_cat(out, (int)sizeof(out), &p, ",");
+        desk_cat(out, (int)sizeof(out), &p, g_desk_seed[i].file);
+    }
+    desk_cat(out, (int)sizeof(out), &p, "\n");
+
+    void *fh = slyzfs_open(ini, "w");
+    if (!fh) return;
+    slyzfs_write(fh, (const uint8_t *)out, p);
+    slyzfs_close(fh);
 }
 
 static void desk_layout(void) {
     int x0 = gui_work_left() + 24;
     int y0 = gui_work_top() + 24;
-    int avail = gui_work_right() - gui_work_left() - 48;
-    int cols = avail / GUI_DESK_CELL_W;
-    if (cols < 1) cols = 1;
+    int avail_h = gui_work_bottom() - gui_work_top() - 48;
+
+    /* 竖排、列优先：先向下排满一列，再开下一列（Windows 桌面习惯）。 */
+    int rows = avail_h / GUI_DESK_CELL_H;
+    if (rows < 1) rows = 1;
 
     for (int i = 0; i < g_desk_count; i++) {
-        int c = i % cols;
-        int r = i / cols;
+        int c = i / rows;
+        int r = i % rows;
         g_desk[i].r.x = x0 + c * GUI_DESK_CELL_W;
         g_desk[i].r.y = y0 + r * GUI_DESK_CELL_H;
         g_desk[i].r.w = GUI_DESK_CELL_W - 8;
@@ -5824,11 +6467,46 @@ void gui_desk_refresh(void) {
     if (n < 0) n = 0;
     if (n > GUI_DESK_MAX) n = GUI_DESK_MAX;
 
-    g_desk_count = n;
+    g_desk_count = 0;
     for (int i = 0; i < n; i++) {
-        g_copy(g_desk[i].name, (const char *)tmp[i].name, (int)sizeof(g_desk[i].name));
-        g_desk[i].type = tmp[i].type;
+        /* desktop.ini 是桌面自己的配置文件，不作为图标显示。 */
+        if (g_strcasecmp((const char *)tmp[i].name, GUI_DESK_INI) == 0) continue;
+
+        struct GuiDeskEntry *e = &g_desk[g_desk_count];
+        e->name[0] = '\0';
+        e->file[0] = '\0';
+        e->is_link = 0;
+        e->order = -1;
+        e->link_target[0] = '\0';
+        e->link_icon[0] = '\0';
+        e->link_args[0] = '\0';
+        e->link_workdir[0] = '\0';
+
+        g_copy(e->file, (const char *)tmp[i].name, (int)sizeof(e->file));
+        g_copy(e->name, (const char *)tmp[i].name, (int)sizeof(e->name));
+        e->type = tmp[i].type;
+
+        if (shortcut_is(e->file)) {
+            char full[512];
+            fm_join(full, (int)sizeof(full), g_desk_path, e->file);
+
+            struct ShortcutInfo info;
+            if (shortcut_load(full, &info)) {
+                e->is_link = (info.kind == SHORTCUT_KIND_LNK) ? 2 : 1;
+                if (info.name[0]) g_copy(e->name, info.name, (int)sizeof(e->name));
+                g_copy(e->link_target, info.target, (int)sizeof(e->link_target));
+                g_copy(e->link_icon, info.icon, (int)sizeof(e->link_icon));
+                g_copy(e->link_args, info.args, (int)sizeof(e->link_args));
+                g_copy(e->link_workdir, info.workdir, (int)sizeof(e->link_workdir));
+                e->order = info.order;
+            }
+        }
+
+        g_desk_count++;
     }
+
+    /* desktop.ini 的顺序优先于快捷方式自带的 Order。 */
+    desk_ini_load_ranks();
 
     for (int i = 1; i < g_desk_count; i++) {
         struct GuiDeskEntry key = g_desk[i];
@@ -5842,6 +6520,8 @@ void gui_desk_refresh(void) {
 
     desk_layout();
     g_desk_click_idx = -1;
+    g_desk_expanded_idx = -1;
+    g_desk_hover_idx = -1;
 }
 
 static void gui_desk_reset(void) {
@@ -5849,6 +6529,11 @@ static void gui_desk_reset(void) {
     g_desk_prompt = 0;
     g_desk_input[0] = '\0';
     g_desk_input_len = 0;
+    g_desk_drag_idx = -1;
+    g_desk_drag_active = 0;
+    g_desk_msg[0] = '\0';
+    /* 首启动生成桌面快捷方式；已有 desktop.ini 时是空操作。 */
+    desk_ensure_shortcuts();
     gui_desk_refresh();
 }
 
@@ -5959,6 +6644,166 @@ static void desk_prompt_commit(void) {
     gui_desk_refresh();
 }
 
+/* ============================================================
+ * 快捷方式启动
+ * ------------------------------------------------------------
+ * Target 支持三种写法：
+ *   app:<slug>          内置应用；
+ *   system\apps\x.slyz  SlyzFS 路径；
+ *   C:\...              Windows 路径，去掉盘符后在 SlyzFS 里找。
+ * 找不到目标时只在桌面底部提示，不弹系统级错误框。
+ * ============================================================ */
+
+struct DeskAppMap {
+    const char *slug;
+    int         win;
+};
+
+static const struct DeskAppMap g_desk_apps[] = {
+    { "files",      WIN_FILES    },
+    { "terminal",   WIN_TERM     },
+    { "editor",     WIN_EDITOR   },
+    { "browser",    WIN_BROWSER  },
+    { "settings",   WIN_SETTINGS },
+    { "taskmgr",    WIN_TASKMGR  },
+    { "calculator", WIN_CALC     },
+    { "sylfault",   WIN_SLYZ     }
+};
+
+static void desk_notice(const char *text, uint32_t ms) {
+    g_copy(g_desk_msg, text, (int)sizeof(g_desk_msg));
+    g_desk_msg_until = net_now_ms() + ms;
+}
+
+static void desk_launch_shortcut(const struct GuiDeskEntry *e) {
+    const char *t = e->link_target;
+    if (!t[0]) {
+        desk_notice("Shortcut has no target", 2500);
+        return;
+    }
+
+    if (t[0] == 'a' && t[1] == 'p' && t[2] == 'p' && t[3] == ':') {
+        const char *slug = t + 4;
+        for (int i = 0; i < (int)(sizeof(g_desk_apps) / sizeof(g_desk_apps[0])); i++) {
+            if (g_strcasecmp(slug, g_desk_apps[i].slug) != 0) continue;
+            win_open(g_desk_apps[i].win);
+            g_focus = g_desk_apps[i].win;
+            return;
+        }
+        desk_notice("Unknown built-in application", 2500);
+        return;
+    }
+
+    char path[256];
+    g_copy(path, t, (int)sizeof(path));
+
+    /* C:\system\apps\calc.exe → system\apps\calc.exe */
+    if (path[0] && path[1] == ':' && (path[2] == '\\' || path[2] == '/')) {
+        char stripped[256];
+        g_copy(stripped, path + 3, (int)sizeof(stripped));
+        g_copy(path, stripped, (int)sizeof(path));
+    }
+    for (int i = 0; path[i]; i++) {
+        if (path[i] == '/') path[i] = '\\';
+    }
+
+    struct GuiDirEntry ent;
+    if (!slyzfs_stat(path, &ent) || ent.type == GUI_DIR_DIR) {
+        desk_notice("Shortcut target not found", 3000);
+        return;
+    }
+
+    if (gui_ext_is(path, ".slyz")) {
+        int win = gui_app_open_path(path);
+        if (win >= 0) {
+            win_open(win);
+            g_focus = win;
+        } else {
+            desk_notice("Cannot start application", 3000);
+        }
+    } else if (gui_ext_is(path, ".mp3")) {
+        gui_open_media(path);
+    } else if (gui_ext_is(path, ".exe")) {
+        if (!gui_pe_launch(path)) desk_notice("Cannot start executable", 3000);
+    } else {
+        gui_editor_open(path);
+        win_open(WIN_EDITOR);
+    }
+}
+
+/* ============================================================
+ * 桌面拖动排序
+ * ------------------------------------------------------------
+ * 按下只记录候选，移动超过 6px 才进入拖动；松手时按指针所在格子
+ * 重排，并把新顺序写进 desktop.ini。单击（未移动）不影响顺序。
+ * ============================================================ */
+
+static void gui_desk_drag_begin(int idx, int x, int y) {
+    g_desk_drag_idx = idx;
+    g_desk_drag_active = 0;
+    g_desk_drag_x = x;
+    g_desk_drag_y = y;
+    g_desk_drag_start_x = x;
+    g_desk_drag_start_y = y;
+}
+
+static void gui_desk_drag_update(int x, int y) {
+    if (g_desk_drag_idx < 0) return;
+
+    g_desk_drag_x = x;
+    g_desk_drag_y = y;
+
+    if (!g_desk_drag_active) {
+        int dx = x - g_desk_drag_start_x;
+        int dy = y - g_desk_drag_start_y;
+        if (dx < 0) dx = -dx;
+        if (dy < 0) dy = -dy;
+        if (dx >= GUI_DESK_DRAG_PX || dy >= GUI_DESK_DRAG_PX) {
+            g_desk_drag_active = 1;
+        }
+    }
+
+    if (g_desk_drag_active) dirty_all();
+}
+
+static int desk_slot_at(int x, int y) {
+    for (int i = 0; i < g_desk_count; i++) {
+        if (g_point_in(&g_desk[i].r, x, y)) return i;
+    }
+    return -1;
+}
+
+static void gui_desk_drag_end(void) {
+    int idx = g_desk_drag_idx;
+    int active = g_desk_drag_active;
+
+    g_desk_drag_idx = -1;
+    g_desk_drag_active = 0;
+
+    if (idx < 0 || idx >= g_desk_count) return;
+    if (!active) return;
+
+    int target = desk_slot_at(g_desk_drag_x, g_desk_drag_y);
+    if (target < 0 || target == idx) {
+        dirty_all();
+        return;
+    }
+
+    struct GuiDeskEntry moved = g_desk[idx];
+    if (target > idx) {
+        for (int i = idx; i < target; i++) g_desk[i] = g_desk[i + 1];
+    } else {
+        for (int i = idx; i > target; i--) g_desk[i] = g_desk[i - 1];
+    }
+    g_desk[target] = moved;
+
+    /* 拖动结果就是新顺序，写回 desktop.ini 后重新布局。 */
+    for (int i = 0; i < g_desk_count; i++) g_desk[i].order = i;
+    desk_ini_save();
+    gui_desk_refresh();
+    dirty_all();
+}
+
 static void gui_desk_click(int x, int y) {
     if (g_desk_prompt) {
         ui_rect c = desk_prompt_card();
@@ -6000,22 +6845,36 @@ static void gui_desk_click(int x, int y) {
     }
 
     /* 图标：单击选中，双击打开；空白处右键弹出菜单 */
+    br_log_num("desk", "count", g_desk_count);
+    if (g_desk_count > 0) {
+        br_log_two("desk r0", "x", g_desk[0].r.x, "y", g_desk[0].r.y);
+        br_log_two("desk r0", "w", g_desk[0].r.w, "h", g_desk[0].r.h);
+    }
+
     for (int i = 0; i < g_desk_count; i++) {
         if (!g_point_in(&g_desk[i].r, x, y)) continue;
 
         uint32_t now = net_now_ms();
         int dbl = (g_desk_click_idx == i) && (now - g_desk_click_ms < 420u);
+        br_log_two("desk hit", "idx", i, "dbl", dbl);
         g_desk_click_idx = i;
         g_desk_click_ms = now;
 
-        if (!dbl) return;
+        if (!dbl) {
+            /* 单击选中：标题超过两行时展开显示全文（Windows 行为）。 */
+            g_desk_expanded_idx = i;
+            gui_desk_drag_begin(i, x, y);
+            return;
+        }
 
         char full[512];
-        fm_join(full, (int)sizeof(full), g_desk_path, g_desk[i].name);
+        fm_join(full, (int)sizeof(full), g_desk_path, g_desk[i].file);
 
         if (desk_is_dir(&g_desk[i])) {
             gui_files_open(full);
             win_open(WIN_FILES);
+        } else if (g_desk[i].is_link) {
+            desk_launch_shortcut(&g_desk[i]);
         } else if (gui_ext_is(full, ".mp3")) {
             gui_open_media(full);
         } else if (gui_slyz_is_program(full)) {
@@ -6032,6 +6891,7 @@ static void gui_desk_click(int x, int y) {
     }
 
     g_desk_click_idx = -1;
+    g_desk_expanded_idx = -1;
 
     /* 左键点桌面空白处只关闭已打开的菜单。
      * 右键菜单必须由右键上升沿触发，见 gui_desktop_rclick。 */
@@ -6152,40 +7012,127 @@ static int gui_desk_key(char key) {
     return 1;
 }
 
-void gui_desk_render(void) {
-    for (int i = 0; i < g_desk_count; i++) {
-        ui_rect r = g_desk[i].r;
-        int selected = (g_desk_click_idx == i);
-        int hover = g_point_in(&r, g_mx, g_my);
+/* 计算标题占用尺寸：高亮框跟随内容收缩，而不是固定格子大小。 */
+static void desk_measure_label(const struct GuiDeskEntry *e, int expanded,
+                               int *box_w, int *label_h) {
+    int max_px = GUI_DESK_CELL_W - 16;
+    int max_lines = expanded ? 0 : GUI_DESK_LABEL_LINES;
 
-        if (selected) {
-            ui_round_fill(r, 10, C_SEL);
-        } else if (hover) {
-            ui_round_fill(r, 10, C_HOVER);
+    struct DeskWrap wrap;
+    desk_wrap(e->name, max_px, max_lines, &wrap);
+
+    int w = GUI_DESK_ICON;
+    for (int i = 0; i < wrap.count; i++) {
+        int lw = wrap.width[i] +
+                 ((i == wrap.count - 1 && wrap.truncated) ? 48 : 0);
+        if (lw > w) w = lw;
+    }
+
+    /* 高亮框 = 内容宽 + 16px 内边距，必须留在格子内，否则居中会把
+     * 背景推到相邻格上（表现为"只覆盖左边"）。 */
+    if (w > GUI_DESK_CELL_W - 8 - 16) w = GUI_DESK_CELL_W - 8 - 16;
+
+    *box_w = w + 16;
+    *label_h = wrap.count * GUI_DESK_LABEL_H;
+}
+
+static void desk_draw_entry(int i, int expanded) {
+    struct GuiDeskEntry *e = &g_desk[i];
+    ui_rect r = e->r;
+
+    int box_w = 0;
+    int label_h = 0;
+    desk_measure_label(e, expanded, &box_w, &label_h);
+
+    int box_h = 8 + GUI_DESK_ICON + 8 + label_h + 8;
+    ui_rect hl = { r.x + (r.w - box_w) / 2, r.y, box_w, box_h };
+
+    int selected = (g_desk_click_idx == i);
+    int hover = g_point_in(&r, g_mx, g_my);
+
+    if (selected) {
+        ui_round_fill(hl, 10, C_SEL);
+    } else if (hover) {
+        ui_round_fill(hl, 10, C_HOVER);
+    }
+
+    int ix = r.x + (r.w - GUI_DESK_ICON) / 2;
+    int iy = r.y + 8;
+
+    if (desk_is_dir(e)) {
+        icon_folder(ix, iy, GUI_DESK_ICON, C_WARN);
+    } else if (e->is_link) {
+        const char *ic = e->link_icon[0] ? e->link_icon : e->file;
+        if (!gui_icon_draw_named(ic, ix, iy, GUI_DESK_ICON, C_ACCENT3)) {
+            icon_file(ix, iy, GUI_DESK_ICON, C_ACCENT3);
         }
+    } else {
+        icon_file(ix, iy, GUI_DESK_ICON, C_DIM);
+    }
 
+    desk_draw_label(e->name, r.x + r.w / 2, iy + GUI_DESK_ICON + 8,
+                    GUI_DESK_CELL_W - 16,
+                    expanded ? 0 : GUI_DESK_LABEL_LINES,
+                    selected ? 0xFFFFFF : C_TEXT);
+}
+
+/* 条目的实际绘制范围（图标 + 标题 + 内边距）。悬停脏矩形用它，
+ * 只重绘受影响的图标，不动整屏。 */
+static void desk_entry_box(int i, ui_rect *out) {
+    struct GuiDeskEntry *e = &g_desk[i];
+    int expanded = (g_desk_expanded_idx == i) ? 1 : 0;
+
+    int box_w = 0;
+    int label_h = 0;
+    desk_measure_label(e, expanded, &box_w, &label_h);
+
+    out->x = e->r.x + (e->r.w - box_w) / 2 - 2;
+    out->y = e->r.y - 2;
+    out->w = box_w + 4;
+    out->h = 8 + GUI_DESK_ICON + 8 + label_h + 8 + 4;
+}
+
+void gui_desk_render(void) {
+    /* 普通条目先画；拖动中的与被展开的留到最后，保证压在最上层。 */
+    for (int i = 0; i < g_desk_count; i++) {
+        if (g_desk_drag_active && i == g_desk_drag_idx) continue;
+        if (i == g_desk_expanded_idx) continue;
+        desk_draw_entry(i, 0);
+    }
+
+    if (g_desk_expanded_idx >= 0 && g_desk_expanded_idx < g_desk_count &&
+        !(g_desk_drag_active && g_desk_expanded_idx == g_desk_drag_idx)) {
+        desk_draw_entry(g_desk_expanded_idx, 1);
+    }
+
+    /* 拖动中的图标跟随指针。 */
+    if (g_desk_drag_active && g_desk_drag_idx >= 0 &&
+        g_desk_drag_idx < g_desk_count) {
+        struct GuiDeskEntry *e = &g_desk[g_desk_drag_idx];
         int icon = GUI_DESK_ICON;
-        int ix = r.x + (r.w - icon) / 2;
-        int iy = r.y + 8;
+        int ix = g_desk_drag_x - icon / 2;
+        int iy = g_desk_drag_y - icon / 2;
 
-        if (desk_is_dir(&g_desk[i])) {
+        if (desk_is_dir(e)) {
             icon_folder(ix, iy, icon, C_WARN);
+        } else if (e->is_link) {
+            const char *ic = e->link_icon[0] ? e->link_icon : e->file;
+            if (!gui_icon_draw_named(ic, ix, iy, icon, C_ACCENT3)) {
+                icon_file(ix, iy, icon, C_ACCENT3);
+            }
         } else {
             icon_file(ix, iy, icon, C_DIM);
         }
 
-        int chars = (r.w - 12) / 16;
-        if (chars < 1) chars = 1;
-        gui_text_n(r.x + 6, r.y + icon + 16, g_desk[i].name, chars,
-                   selected ? 0xFFFFFF : C_TEXT);
+        desk_draw_label(e->name, g_desk_drag_x, iy + icon + 4,
+                        GUI_DESK_CELL_W - 16, 1, 0xFFFFFF);
     }
 
-    if (g_desk_count == 0) {
-        int cx = gui_work_left() +
-                 (gui_work_right() - gui_work_left()) / 2;
-        int cy = gui_work_top() +
-                 (gui_work_bottom() - gui_work_top()) / 2 - 40;
-        gui_text_center("Empty home directory", cx, cy, C_DIM);
+    /* 快捷方式目标缺失等短提示。 */
+    if (g_desk_msg[0] && net_now_ms() < g_desk_msg_until) {
+        int cx = gui_work_left() + (gui_work_right() - gui_work_left()) / 2;
+        int cy = gui_work_bottom() - 48;
+        gui_text_center(g_desk_msg, cx, cy, C_WARN);
     }
 
     if (g_desk_menu) gui_desk_menu_render();
@@ -7115,12 +8062,14 @@ static void gui_desktop_click(int x, int y) {
     if (gui_kpower_menu_click(x, y)) return;
 
     if (gui_in_taskbar(x, y)) {
+        br_log_two("taskbar click", "x", x, "y", y);
         gui_taskbar_click(x, y);
         return;
     }
 
     int id = win_topmost_at(x, y);
     if (id >= 0) {
+        br_log_num("window click", "id", id);
         gui_window_click(id, x, y);
         return;
     }
@@ -7239,6 +8188,79 @@ void gui_window_request_close(int id) {
     win_close(id);
 }
 
+/* ============================================================
+ * 网络授时（开机自动校时）
+ * ------------------------------------------------------------
+ * 授时不能放在 GUI 主循环里同步跑：DNS 解析与 UDP 往返最长要几秒，
+ * 同步等待会让鼠标和动画完全冻住（历史上浏览器同步请求就是这个
+ * 症状）。这里用 task_spawn 起抢占式后台任务，主循环每帧照常出图，
+ * 任务自己等待网络、等服务器，然后一次性写 RTC。
+ * ============================================================ */
+
+static void ntp_auto_task(void) {
+    if (!system_cfg_ntp_auto()) {
+        task_exit(0);
+    }
+
+    /* 等网络就绪：DHCP 或静态地址配置完成。最多 20 秒，
+     * 期间每次循环都让出 CPU，不占用时间片。 */
+    uint32_t t0 = net_now_ms();
+    while ((uint32_t)(net_now_ms() - t0) < 20000u) {
+        if (net_ready()) break;
+        task_yield();
+    }
+    if (!net_ready()) {
+        kserial_puts("[NTP] auto skip: network not ready\r\n");
+        task_exit(0);
+    }
+
+    const char *server = system_cfg_ntp_server();
+    if (net_ntp_start(server) != 0) {
+        kserial_puts("[NTP] auto start failed\r\n");
+        task_exit(0);
+    }
+
+    /* 任务内部会依次尝试主服务器与三家候选，每台 6 秒超时；
+     * 这里留 40 秒上限，保证任务一定能退出，不留下僵尸任务。 */
+    uint32_t t1 = net_now_ms();
+    while (net_ntp_state() == 0 && (uint32_t)(net_now_ms() - t1) < 40000u) {
+        task_yield();
+    }
+
+    int st = net_ntp_state();
+    if (st == 1) {
+        int ok = rtc_set_unix(net_ntp_unix());
+
+        char text[48];
+        gui_time_stamp(text, (int)sizeof(text));
+        system_cfg_set_ntp_last(ok ? "ok" : "fail", text);
+
+        kserial_puts("[NTP] auto ok server=");
+        kserial_puts(net_ntp_server_used());
+        kserial_puts(" rtt=");
+        kserial_dec32((uint32_t)net_ntp_rtt_ms());
+        kserial_puts("ms local=");
+        kserial_puts(text);
+        kserial_puts("\r\n");
+    } else {
+        kserial_puts("[NTP] auto failed code=");
+        kserial_dec32((uint32_t)(int32_t)st);
+        kserial_puts("\r\n");
+    }
+    task_exit(0);
+}
+
+static int g_ntp_autostart_done;
+
+static void gui_ntp_autostart(void) {
+    if (g_ntp_autostart_done) return;
+    g_ntp_autostart_done = 1;
+
+    if (task_spawn("ntp-auto", ntp_auto_task, TASK_QUOTA_DEFAULT) < 0) {
+        kserial_puts("[NTP] auto task spawn failed (no free slot)\r\n");
+    }
+}
+
 static int gui_desktop_run(void) {
     int last_hover = -1;
     int last_blink = -1;
@@ -7254,9 +8276,30 @@ static int gui_desktop_run(void) {
     gui_present_all();
     kserial_puts("[GUI] desktop first frame presented\r\n");
 
+    /* 自动化入口：宿主通过 QEMU fw_cfg 传入
+     *   -fw_cfg name=opt/saylter/autorun,string=https://example.com/
+     * 桌面第一帧之后立刻打开浏览器并导航，不依赖任何鼠标/键盘注入。
+     * 参数缺失时这一段完全跳过，正常启动行为不变。 */
+    {
+        char autorun[256];
+        if (fwcfg_get_string("opt/saylter/autorun", autorun,
+                             (int)sizeof(autorun)) > 0) {
+            kserial_puts("[GUI] autorun ");
+            kserial_puts(autorun);
+            kserial_puts("\r\n");
+            launch_app(WIN_BROWSER);
+            br_load(autorun, 1);
+            gui_present_all();
+        }
+    }
+
     gui_clock_text(last_clock);
     last_sig = gui_state_sig();
     last_hover = gui_hover_id();
+
+    /* 桌面已经可见，再起后台授时任务：网络初始化与校时都在
+     * 抢占式任务里完成，不影响第一帧之后的操作手感。 */
+    gui_ntp_autostart();
 
     /* 性能窗口：每 500ms 往串口打一行，报告帧数、呈现次数、
      * 最近一帧耗时以及呈现内部（渲染/上屏）的分段耗时。 */
@@ -7297,6 +8340,10 @@ static int gui_desktop_run(void) {
         uint32_t yield_us = net_now_us() - yield_t0;
         if (yield_us > stat_yield_max) stat_yield_max = yield_us;
 
+        /* 消费调度器统计：tick 通路、切换次数、抢占次数低频打到串口。
+         * 只读几个计数器，对帧时间没有可测影响。 */
+        sched_poll();
+
         dirty_reset();
         if (g_redraw_all_pending) {
             g_redraw_all_pending = 0;
@@ -7306,6 +8353,25 @@ static int gui_desktop_run(void) {
         /* PE 图形应用（user32 子集）：推进进程、回收退出的应用。
          * 应用自己开窗后才进入逐帧重绘节奏。 */
         gui_pe_frame();
+
+        /* 无障碍：处理 Shift 长按（筛选键）与连按（粘滞键）的确认请求。
+         * 模态框内部自己渲染并读键，用户回答后立即回到正常循环；
+         * 这段时间不推进 SLYZ/PE 应用，与其它模态对话框行为一致。 */
+        a11y_tick(net_now_ms());
+        {
+            int aev = a11y_take_event();
+            if (aev == A11Y_EV_STICKY) {
+                if (gui_modal_run(3, "Enable Sticky Keys?", 0, 0, 0)) {
+                    a11y_set_sticky(1);
+                }
+                dirty_all();
+            } else if (aev == A11Y_EV_FILTER) {
+                if (gui_modal_run(3, "Enable Filter Keys?", 0, 0, 0)) {
+                    a11y_set_filter(1);
+                }
+                dirty_all();
+            }
+        }
         /* SLYZ 应用按帧自绘：每帧把内容区标脏，渲染阶段由虚拟机
          * 推进一帧并完整重画。窗口尺寸变化时这里拿到的是新内容区。 */
         for (int sw = 0; sw < GUI_WIN_MAX; sw++) {
@@ -7424,6 +8490,30 @@ static int gui_desktop_run(void) {
             /* 窗口内部按钮的高亮不由 gui_hover_id 体现，靠渲染时登记的
              * 控件矩形精确擦除；任务栏/面板元素再由 hover id 补一层。 */
             dirty_hover_scan(old_mx, old_my, g_mx, g_my);
+
+            /* 桌面图标悬停：只把"离开的"和"进入的"两个图标加脏。
+             * 桌面图标不在控件 hunt 里，靠整屏重绘虽然正确但太贵。 */
+            int hov = -1;
+            if (win_topmost_at(g_mx, g_my) < 0 && !gui_in_taskbar(g_mx, g_my)) {
+                for (int i = 0; i < g_desk_count; i++) {
+                    if (g_point_in(&g_desk[i].r, g_mx, g_my)) {
+                        hov = i;
+                        break;
+                    }
+                }
+            }
+            if (hov != g_desk_hover_idx) {
+                ui_rect box;
+                if (g_desk_hover_idx >= 0 && g_desk_hover_idx < g_desk_count) {
+                    desk_entry_box(g_desk_hover_idx, &box);
+                    dirty_add_rect(&box);
+                }
+                if (hov >= 0 && hov < g_desk_count) {
+                    desk_entry_box(hov, &box);
+                    dirty_add_rect(&box);
+                }
+                g_desk_hover_idx = hov;
+            }
         }
 
         int hover = gui_hover_id();
@@ -7436,6 +8526,7 @@ static int gui_desktop_run(void) {
 
         if (g_mclicked) {
             uint32_t before = gui_state_sig();
+            br_log_two("desktop click", "x", g_mx, "y", g_my);
             gui_desktop_click(g_mx, g_my);
             if (gui_state_sig() != before) {
                 dirty_all();
@@ -7453,9 +8544,14 @@ static int gui_desktop_run(void) {
             }
         }
 
+        if (g_mmoved && g_mdown) {
+            gui_desk_drag_update(g_mx, g_my);
+        }
+
         if (g_mreleased) {
             /* 松开固定图标：没拖动就是普通点击，启动/聚焦应用 */
             gui_taskbar_drag_end();
+            gui_desk_drag_end();
         }
 
         if (g_mreleased && g_dragging >= 0) {
@@ -7687,6 +8783,10 @@ static int gui_desktop_run(void) {
  * ============================================================ */
 
 void gui_main(void) {
+    /* 进入图形会话的第一件事：把 TTY 屏幕输出关掉并上锁。
+     * 之后的授时、挂载、错误日志只走串口——此前它们会在桌面上滚动，
+     * 把整帧画面往上顶，输入与重绘随之错位。 */
+    tty_set_gui_exclusive(1);
     g_perf_stage_us = net_now_us();
     kserial_puts("[PERF] boot enter\r\n");
     if (!vbe_is_enabled()) return;
@@ -7695,6 +8795,12 @@ void gui_main(void) {
     gH = vbe_current.height;
     if (gW < 800 || gH < 600) return;
     perf_boot_stage("geom");
+
+    /* 外置 CJK 点阵字库：登录页、桌面、设置页都会立刻用到中文，
+     * 在进入第一帧之前加载，避免首帧缺字。失败只影响 CJK 字形，
+     * 界面照常运行（font_cjk_index 会返回 -1）。 */
+    (void)font_cjk_load(FONT_CJK_PATH);
+    perf_boot_stage("font_cjk");
 
     /* 图形会话的输入法状态：从干净缓冲开始，登录后再加载用户词频。 */
     ime_init();
@@ -7796,6 +8902,11 @@ void gui_main(void) {
         perf_boot_stage("login_done");
 
         g_gui_live = 1;
+
+        /* 语言包同步不在登录后自动执行：协作式调度下 TLS 握手与
+         * HTTP 等待不会让出 CPU，后台任务会把 GUI 主循环饿死（实测
+         * 表现为进桌面后鼠标完全冻结）。同步改为设置应用里的显式
+         * 操作，由用户承担一次可预期的等待。 */
         int action = gui_desktop_run();
         g_gui_live = 0;
         perf_boot_stage("desktop_exit");

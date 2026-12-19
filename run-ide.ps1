@@ -5,7 +5,7 @@
 #   - 从 build\saylter-ide.img 启动（-snapshot，改动不落盘）
 #   - 允许 guest 执行 reboot（切换 GUI/TTY 启动模式后必须能重启）
 #   - 显式挂 e1000 + user 网络
-#   - 串口日志写入 build\serial-run.log
+#   - 串口日志只在 -Headless 时写入 build\serial-run.log
 #   - GTK 窗口按屏幕自动缩放
 #
 # GUI 测试流程：
@@ -25,6 +25,9 @@
 #   -MemoryMB 128     调整内存
 #   -NoReboot         禁止 guest 重启（QEMU 在 reboot 时退出）
 #   -Headless         无窗口 + monitor tcp:4470（自动化用）
+#   -NoVirtGpu        不挂 virtio-vga，改用 QEMU 默认 bochs VGA
+#                     （`1234:1111`），用于纯 CPU 渲染基线回归
+#   （带窗口模式默认不写串口、不查端口，可与其它实例并存）
 #   -UsbDisk          IDE 引导，内核优先从 U 盘读 SlyzFS
 #   -UsbOnly          只挂 U 盘：BIOS 与内核都必须走 USB
 #   -Usb2             用 EHCI(USB 2.0) 而不是 xHCI(USB 3.0)
@@ -45,10 +48,13 @@ param(
     [switch]$Usb2,
     [switch]$Sata,
     [switch]$Hell,
-    [switch]$VirtGpu,
+    [switch]$NoVirtGpu,
     [int]$HellDiskGB = 512,
     [int]$MemoryMB = 256,
     [int]$Smp = 3,
+    # Headless 的 monitor 端口。默认 4470；人工试水实例已经在用 4470 时，
+    # 自动化流程用 -MonitorPort 4471 起自己的实例，两边互不干扰。
+    [int]$MonitorPort = 4470,
     [string]$Image = '',
     # 硬件加速：默认 TCG（纯软件模拟）。Windows 上可用 whpx（需开启
     # “Windows 虚拟机监控程序平台”），端口 I/O 与 rep 指令快一个数量级。
@@ -125,8 +131,75 @@ if (-not $qemu) {
     exit 1
 }
 
-$serialLog = "$bld\serial-run.log"
-Remove-Item $serialLog -ErrorAction SilentlyContinue
+# 串口日志文件会被 QEMU 独占打开；上一轮实例没退出时，Windows 文件锁
+# 会让这里的 Remove-Item 静默失败，随后 QEMU 在 -serial 上直接报错退出。
+# 所以先探测可写性：可用就用 serial-run.log，被占用就警告并退到
+# serial-run-2.log、serial-run-3.log……，全部占用时退化为无串口日志启动。
+function Test-SerialLogFree([string]$path) {
+    try {
+        if (Test-Path $path) {
+            $fs = [System.IO.File]::Open($path, 'Open', 'Write', 'None')
+            $fs.Close()
+        } else {
+            $parent = Split-Path -Parent $path
+            if ($parent -and !(Test-Path $parent)) {
+                New-Item -ItemType Directory -Force -Path $parent | Out-Null
+            }
+            $fs = [System.IO.File]::Create($path)
+            $fs.Close()
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+# ============================================================
+# Headless 专用检查（默认带窗口模式完全不做检查、不结束任何进程）
+# ------------------------------------------------------------
+# 只有 -Headless 才开 monitor 4470 与串口日志，所以只有它需要查端口。
+# 手动试水时允许多个 QEMU 并存：工具脚本没有资格替使用者判断该杀
+# 哪个实例，此前"检测残留 + 自动结束"的机制会直接打断人工调试。
+# ============================================================
+if ($Headless -and (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue)) {
+    $busy = @(Get-NetTCPConnection -LocalPort $MonitorPort -State Listen -ErrorAction SilentlyContinue)
+    foreach ($b in $busy) {
+        $owner = Get-Process -Id $b.OwningProcess -ErrorAction SilentlyContinue
+        $ownerName = if ($owner) { $owner.ProcessName } else { 'unknown' }
+        Write-Host ("[ERROR] tcp:{0} 已被 pid {1} ({2}) 监听，-Headless 无法建立 monitor" -f $MonitorPort, $b.OwningProcess, $ownerName) -ForegroundColor Red
+    }
+    if ($busy.Count -gt 0) {
+        Write-Host ("        结束占用该端口的进程后重试，或换一个 -MonitorPort，或改用带窗口模式。") -ForegroundColor Red
+        exit 1
+    }
+}
+
+# 串口日志只在 -Headless 时开启。带窗口手动试水不需要它，而且它会让
+# QEMU 独占 build\serial-run.log：多开一个实例就会在 -serial 上直接报错。
+$serialLog = $null
+if ($Headless) {
+    $serialLog = "$bld\serial-run.log"
+    if (Test-SerialLogFree $serialLog) {
+        Remove-Item $serialLog -ErrorAction SilentlyContinue
+    } else {
+        $picked = $null
+        for ($i = 2; $i -le 16; $i++) {
+            $cand = "$bld\serial-run-$i.log"
+            if (Test-SerialLogFree $cand) {
+                $picked = $cand
+                break
+            }
+        }
+        if ($picked) {
+            Write-Host ("WARN: {0} 被其他 QEMU 实例占用，串口日志改用 {1}" -f $serialLog, $picked) -ForegroundColor Yellow
+            $serialLog = $picked
+            Remove-Item $serialLog -ErrorAction SilentlyContinue
+        } else {
+            Write-Host 'WARN: serial-run*.log 全部被占用，本次不写串口日志' -ForegroundColor Yellow
+            $serialLog = $null
+        }
+    }
+}
 
 if ($Hell) {
     $qargs = @(
@@ -148,9 +221,12 @@ if ($Hell) {
     )
 }
 
-# 虚拟显卡：virtio-vga 保留 VGA/VBE 兼容层，SeaBIOS 与我们现有的
-# VBE 初始化都能工作；后续再为 virtio-gpu 2D 命令加驱动。
-if ($VirtGpu) {
+# 虚拟显卡：默认挂 virtio-vga。它是 transitional 设备，保留 VGA/VBE
+# 兼容层，SeaBIOS 与内核的 VBE 初始化都能工作；同时 virtio-gpu 2D 驱动
+# （src/kernel/virtio_gpu.c）能被探测到——SGDS 的 GPU 路径只有在这条
+# 参数下才会从 absent 变成 ready，漏加就等于对着 CPU 光栅化测 GPU。
+# 要回归纯 CPU 基线（QEMU 默认 bochs VGA 1234:1111）时加 -NoVirtGpu。
+if (-not $NoVirtGpu) {
     $qargs += @('-vga','none','-device','virtio-vga')
 }
 
@@ -208,9 +284,11 @@ if ($Sata) {
 
 $qargs += @(
     '-device','e1000,netdev=n0',
-    '-netdev','user,id=n0',
-    '-serial',"file:$($serialLog -replace '\\','/')"
+    '-netdev','user,id=n0'
 )
+if ($serialLog) {
+    $qargs += @('-serial',"file:$($serialLog -replace '\\','/')")
+}
 # AC'97 声卡：
 #   交互模式用 SDL 的 winmm 后端（Windows waveOut，兼容性比
 #   DirectSound 更好）；自动化模式用 SDL dummy，保证 DMA 按真实
@@ -230,7 +308,7 @@ if ($Hell) {
 }
 
 if ($Headless) {
-    $qargs += @('-display','none','-monitor','tcp:127.0.0.1:4470,server,nowait')
+    $qargs += @('-display','none','-monitor',("tcp:127.0.0.1:{0},server,nowait" -f $MonitorPort))
 } else {
     $qargs += @('-display','gtk,zoom-to-fit=on')
 }
@@ -251,7 +329,7 @@ if ($Hell) {
 
 Write-Host ("Image  : {0}" -f $Image)
 Write-Host ("Memory : {0} MB" -f $MemoryMB)
-Write-Host ("Serial : {0}" -f $serialLog)
+Write-Host ("Serial : {0}" -f ($(if ($serialLog) { $serialLog } else { '(none)' })))
 Write-Host ("Mode   : {0}" -f $modeText)
 Write-Host 'GUI: after login run  bootmode gui  then  reboot.'
 Write-Host 'Mouse: click the window to capture, Ctrl+Alt+G releases.'

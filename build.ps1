@@ -729,7 +729,7 @@ function Need-BuildFile([string]$out, [string[]]$srcs) {
 foreach ($f in @('keyboard','mouse','font16x32','reboot','acpi','sha256','auth','slyzvm','mem','clock','task','sched','bsod','system_cfg','lang','apic','smp','vm','cpu','process','unicode','ime','ime_pinyin','ime_words','font_cjk','slys','nvme','pe','sysreg','img_src','slyzfs_ro','sfc')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfArgs $f
 }
-foreach ($f in @('tty','editor','ui','html','html_layout','image','inflate','png_dec','jpeg_dec','audio','crypto','x509','tls','net','netcmds','slyzvm3','slyz3_tty','slyzui','virtio_gpu','usb_msc','ehci_msc','ahci','blk','slyertype','vfs','debug','install_marker','install_core','install_text','install_region','slyo','ico','icon','shortcut','fwcfg')) {
+foreach ($f in @('tty','editor','ui','html','html_layout','image','inflate','png_dec','jpeg_dec','audio','crypto','x509','tls','net','netcmds','slyzvm3','slyz3_tty','slyzui','virtio_gpu','usb_msc','ehci_msc','ahci','blk','slyertype','vfs','debug','install_marker','install_core','install_text','install_region','slyo','ico','icon','shortcut','fwcfg','sgds_core')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfFastArgs $f
 }
 # 含浮点的文件：SSE2 允许 XMM 传参/返回值（见 $cfFastFp 注释）
@@ -814,7 +814,7 @@ if ($acpicaFailed) {
 }
 Write-Host ("  ACPICA objects: {0}" -f $acpicaObjs.Count)
 
-foreach ($o in @('entry64','tty','keyboard','mouse','vbe','shell','font16x32','kernel','reboot','editor','ui','html','image','audio','crypto','x509','tls','slys','acpi','sha256','auth','slyzvm','slyzvm3','slyzui','mem','clock','task','sched','bsod','net','netcmds','system_cfg','lang','apic','smp','vm','cpu','process','usermode','gui','gui_slyz','unicode','ime','ime_pinyin','ime_words','font_cjk','faultlab','slyzfs2_bridge','gpu','virtio_gpu','usb_msc','ehci_msc','ahci','nvme','blk','slyertype','debug','install_marker','install_core','install_text','install_region','gui_install','srv_present')) {
+foreach ($o in @('entry64','tty','keyboard','mouse','vbe','shell','font16x32','kernel','reboot','editor','ui','html','image','audio','crypto','x509','tls','slys','acpi','sha256','auth','slyzvm','slyzvm3','slyzui','mem','clock','task','sched','bsod','net','netcmds','system_cfg','lang','apic','smp','vm','cpu','process','usermode','gui','gui_slyz','unicode','ime','ime_pinyin','ime_words','font_cjk','faultlab','slyzfs2_bridge','gpu','virtio_gpu','usb_msc','ehci_msc','ahci','nvme','blk','slyertype','debug','install_marker','install_core','install_text','install_region','gui_install','srv_present','sgds_core')) {
     if (!(Test-Path "$bld\$o.o")) {
         Write-Host "  COMPILE FAILED: build\$o.o was not produced" -ForegroundColor Red
         exit 1
@@ -834,7 +834,7 @@ $elfLinkArgs = @('-m64', '-nostdlib', '-nostartfiles', '-static', '-no-pie',
     "$bld\unicode.o" "$bld\ime.o" "$bld\ime_pinyin.o" "$bld\ime_words.o" "$bld\font_cjk.o" "$bld\slyertype.o" "$bld\vfs.o" "$bld\debug.o" `    "$bld\net.o" "$bld\netcmds.o" "$bld\system_cfg.o" "$bld\lang.o" `
     "$bld\slyzfs2_bridge.o" `
     "$bld\js_value.o" "$bld\js_lex.o" "$bld\js_parse.o" "$bld\js_exec.o" "$bld\js_builtin.o" "$bld\js_builtin2.o" "$bld\js_regex.o" "$bld\js_dom.o" `
-    "$bld\acpica_osl.o" "$bld\acpica_glue.o" "$bld\i2c_tp.o" $acpicaObjs "$bld\gpu.o" "$bld\virtio_gpu.o" "$bld\usb_msc.o" "$bld\ehci_msc.o" "$bld\ahci.o" "$bld\nvme.o" "$bld\blk.o" "$bld\install_marker.o" "$bld\install_core.o" "$bld\install_text.o" "$bld\install_region.o" "$bld\gui_install.o" "$bld\img_src.o" "$bld\slyzfs_ro.o" "$bld\sfc.o" $fontEmbedObj `
+    "$bld\acpica_osl.o" "$bld\acpica_glue.o" "$bld\i2c_tp.o" $acpicaObjs "$bld\gpu.o" "$bld\virtio_gpu.o" "$bld\sgds_core.o" "$bld\usb_msc.o" "$bld\ehci_msc.o" "$bld\ahci.o" "$bld\nvme.o" "$bld\blk.o" "$bld\install_marker.o" "$bld\install_core.o" "$bld\install_text.o" "$bld\install_region.o" "$bld\gui_install.o" "$bld\img_src.o" "$bld\slyzfs_ro.o" "$bld\sfc.o" $fontEmbedObj `
     -T linker.ld 2>&1 | ForEach-Object { Write-Host $_ }
 if (!(Test-Path "$bld\kernel.elf")) {
     Write-Host '  LINK FAILED: build\kernel.elf was not produced' -ForegroundColor Red

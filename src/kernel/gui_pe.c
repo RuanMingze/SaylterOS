@@ -23,6 +23,8 @@
 #include "mem.h"
 #include "tty.h"
 #include "net.h"
+#include "vbe.h"
+#include "slyertype.h"
 #include "saylter_syscall.h"
 
 /* ONE window: 桌面只有一个 WIN_EXTERNAL。 */
@@ -72,6 +74,19 @@ struct GuiPeApp {
     struct SaylterGuiEvent evts[GUI_PE_EVT_MAX];
     uint32_t         evt_head;
     uint32_t         evt_count;
+
+    /* ---- 离屏表面（SYS_WIN_SURFACE）：DX 式渲染 ----
+     * surface 指向物理页的恒等映射，内核可直接按行读；
+     * surface_va 是同一块内存在应用地址空间里的起点。
+     * 两者指向同一批物理页，各自用于合成与写像素。 */
+    int              surface_mode;   /* 1 = 应用自己写像素 */
+    uint32_t        *surface;
+    uint32_t         surface_phys;
+    uint32_t         surface_pages;
+    uint64_t         surface_va;
+    uint32_t         surface_w;
+    uint32_t         surface_h;
+    uint32_t         surface_pitch;
 };
 
 static struct GuiPeApp g_apps[GUI_PE_MAX];
@@ -115,6 +130,94 @@ static struct GuiPeApp *pe_host_app(void) {
     return a->used ? a : 0;
 }
 
+/* ============================================================
+ * 离屏表面（DX 式渲染）
+ * ------------------------------------------------------------
+ * 分配策略：
+ *   物理页来自帧池的连续块（vm_alloc_phys_bytes），因此内核侧可以
+ *   按行线性读取；同一块页逐页映射进应用地址空间的 USER_SURF_BASE，
+ *   应用按 pitch 步进写像素。
+ *
+ * 回收顺序（很重要）：
+ *   必须先 pe_surface_release 解除映射并归还物理页，再 process_destroy；
+ *   否则 vm_free_user_space 会把表面页当成普通用户页释放，导致重复
+ *   释放帧池页（表现为内存统计乱跳、后续分配拿到同一块页）。
+ * ============================================================ */
+
+static void pe_surface_release(struct GuiPeApp *a) {
+    if (!a || a->surface_phys == 0) return;
+
+    uint32_t map_bytes = a->surface_pages * VM_PAGE_SIZE;
+
+    if (a->proc) {
+        for (uint32_t off = 0; off < map_bytes; off += VM_PAGE_SIZE) {
+            vm_unmap_user_page(a->proc->cr3, a->surface_va + off);
+        }
+        a->proc->used_bytes = a->proc->used_bytes > map_bytes
+                            ? a->proc->used_bytes - map_bytes
+                            : 0;
+    }
+    vm_free_phys_bytes(a->surface_phys, map_bytes);
+
+    a->surface = 0;
+    a->surface_phys = 0;
+    a->surface_pages = 0;
+    a->surface_va = 0;
+    a->surface_w = 0;
+    a->surface_h = 0;
+    a->surface_pitch = 0;
+}
+
+/* 申请（或复用）内容区表面。尺寸不变时直接复用，应用不必每帧重建。 */
+static int pe_surface_alloc(struct GuiPeApp *a, uint32_t w, uint32_t h) {
+    if (!a || !a->proc) return 0;
+    if (w == 0 || h == 0) return 0;
+    /* 单窗口上限 4096x4096：再大就不是桌面窗口，而是全屏渲染，
+     * 应该走 SYS_FB_MAP 的专用合成路径。 */
+    if (w > 4096u || h > 4096u) return 0;
+
+    if (a->surface_phys && a->surface_w == w && a->surface_h == h) return 1;
+
+    uint32_t pitch = w * 4u;
+    uint64_t bytes64 = (uint64_t)pitch * (uint64_t)h;
+    if (bytes64 > (uint64_t)(USER_SURF_LIMIT - USER_SURF_BASE)) return 0;
+
+    uint32_t pages = (uint32_t)((bytes64 + VM_PAGE_SIZE - 1u) / VM_PAGE_SIZE);
+    uint32_t map_bytes = pages * VM_PAGE_SIZE;
+
+    pe_surface_release(a);
+
+    uint32_t phys = vm_alloc_phys_bytes(map_bytes);
+    if (!phys) return 0;
+
+    for (uint32_t off = 0; off < map_bytes; off += VM_PAGE_SIZE) {
+        if (!vm_map_page(a->proc->cr3, USER_SURF_BASE + off, phys + off,
+                         VM_MAP_PRESENT | VM_MAP_WRITE | VM_MAP_USER)) {
+            for (uint32_t back = 0; back < off; back += VM_PAGE_SIZE) {
+                vm_unmap_user_page(a->proc->cr3, USER_SURF_BASE + back);
+            }
+            vm_free_phys_bytes(phys, map_bytes);
+            return 0;
+        }
+    }
+
+    /* 清零：应用可能只画一部分，未写入的像素不能是上一轮的脏数据。 */
+    uint8_t *raw = (uint8_t *)(uintptr_t)phys;
+    for (uint32_t i = 0; i < map_bytes; i++) raw[i] = 0;
+
+    a->surface = (uint32_t *)(uintptr_t)phys;
+    a->surface_phys = phys;
+    a->surface_pages = pages;
+    a->surface_va = USER_SURF_BASE;
+    a->surface_w = w;
+    a->surface_h = h;
+    a->surface_pitch = pitch;
+
+    /* 表面计入进程配额：任务管理器的 MEMORY 列因此能看到真实占用。 */
+    a->proc->used_bytes += map_bytes;
+    return 1;
+}
+
 static void pe_release(struct GuiPeApp *a) {
     int idx = (int)(a - g_apps);
     if (g_host_owner == idx) g_host_owner = -1;
@@ -131,6 +234,20 @@ static void pe_release(struct GuiPeApp *a) {
     a->evt_count = 0;
     a->title[0] = '\0';
     a->path[0] = '\0';
+    a->surface_mode = 0;
+    if (a->surface_phys) {
+        /* 走到这里说明回收路径漏了 surface：此时进程已经销毁，
+         * vm_free_user_space 已把表面页还给帧池，绝不能再 free 一次，
+         * 只清零账目并留一条诊断。 */
+        kserial_puts("[GUI-PE] surface leak guard\r\n");
+        a->surface = 0;
+        a->surface_phys = 0;
+        a->surface_pages = 0;
+        a->surface_va = 0;
+        a->surface_w = 0;
+        a->surface_h = 0;
+        a->surface_pitch = 0;
+    }
 }
 
 /* ============================================================
@@ -196,14 +313,25 @@ static void pe_run_slice(struct GuiPeApp *a) {
  * ============================================================ */
 
 static void pe_host_render(int x, int y, int w, int h) {
-    (void)x;
-    (void)y;
     struct GuiPeApp *a = pe_host_app();
     if (!a || !a->window_open) return;
 
     a->width = (uint32_t)w;
     a->height = (uint32_t)h;
     a->paints++;
+
+    /* DX 式：应用已经把像素写好，桌面只做合成。
+     * 尺寸不一致说明应用还没为新内容区重新申请表面，先按交集
+     * 合成，避免越界读整块表面。 */
+    if (a->surface_mode && a->surface) {
+        int bw = w < (int)a->surface_w ? w : (int)a->surface_w;
+        int bh = h < (int)a->surface_h ? h : (int)a->surface_h;
+        if (bw > 0 && bh > 0) {
+            vbe_blit_argb(a->surface, (int)(a->surface_pitch / 4u),
+                          x, y, bw, bh);
+        }
+        return;
+    }
 
     /* 每帧投递一次 WM_PAINT：应用在自己的时间片里重画内容区。
      * 前 3 帧与之后每 120 帧打一条串口诊断，便于无显示环境下取证。 */
@@ -243,12 +371,17 @@ static void pe_host_close(void) {
         return;
     }
     /* 窗口已经消失：把 CLOSE 事件交给应用，让它自己收尾退出。
-     * 应用若无视请求，gui_pe_frame() 在超时后强杀。 */
+     * 应用若无视请求，gui_pe_frame() 在超时后强杀。
+     *
+     * 这里绝不能调用 pe_run_slice：本函数既可能由桌面主循环调用，
+     * 也可能由应用自己的 SYS_GUI_WIN_CLOSE 系统调用路径调用；
+     * 后者正处于该进程的内核栈上，再嵌套 process_run_batch_resume
+     * 会破坏调度上下文（表现为关闭窗口时内核 #GP 蓝屏）。
+     * 时间片统一由 gui_pe_frame 在桌面帧里推进。 */
     a->window_open = 0;
     a->closing = 1;
     if (!a->close_t0) a->close_t0 = net_now_ms();
     pe_evt_push(a, SAYLTER_GUI_EV_CLOSE, 0, 0, 0);
-    pe_run_slice(a);
 }
 
 static void pe_host_resize(int w, int h) {
@@ -337,7 +470,7 @@ int gui_pe_launch(const char *path) {
         printk("runexe: %s: permission denied\n", path);
         return 0;
     }
-    uint8_t *buf = (uint8_t *)kmalloc(ent.size);
+    uint8_t *buf = (uint8_t *)kmalloc_tag(ent.size, "pe-image");
     if (!buf) {
         slyzfs_close(fh);
         printk("runexe: out of memory\n");
@@ -375,10 +508,21 @@ int gui_pe_launch(const char *path) {
         printk("runexe: process_create failed\n");
         return 0;
     }
-    uint64_t entry = pe_prepare_process(p, base, buf, got);
+    /* 两种镜像共用同一套窗口宿主：
+     *   "MZ" 开头 = Windows PE，由 pe_prepare_process 解析映射；
+     *   其余 = 原生 ring3 扁平镜像，链接在 USER_BASE，入口即镜像起点。
+     * 后者是为了让 SLYZ 生态之外的原生 GUI 程序也能在独立进程里跑，
+     * 拿到与 PE 程序完全相同的地址空间隔离。 */
+    uint64_t entry = 0;
+    if (got >= 2u && buf[0] == 'M' && buf[1] == 'Z') {
+        entry = pe_prepare_process(p, base, buf, got);
+    } else if (process_load_image(p, buf, got)) {
+        entry = USER_BASE;
+    }
     kfree(buf);
     if (!entry) {
         process_destroy(p);
+        printk("runexe: %s: load failed\n", base);
         return 0;
     }
     p->user_rip = entry;
@@ -421,6 +565,9 @@ void gui_pe_frame(void) {
             kserial_puts(" paints=");
             kserial_dec32(a->paints);
             kserial_puts("\r\n");
+            /* 顺序不能反：表面页必须先解除映射并归还帧池，
+             * 再销毁进程（process_destroy 会回收页表里的全部用户页）。 */
+            pe_surface_release(a);
             process_destroy(a->proc);
             a->proc = 0;
             a->window_open = 0;
@@ -437,6 +584,7 @@ void gui_pe_frame(void) {
                 kserial_dec32((uint32_t)(a->proc ? a->proc->pid : 0));
                 kserial_puts("\r\n");
                 if (a->proc) {
+                    pe_surface_release(a);
                     process_destroy(a->proc);
                     a->proc = 0;
                 }
@@ -449,6 +597,15 @@ void gui_pe_frame(void) {
 
         if (!a->window_open) {
             /* 还没开窗：继续给时间片，让它执行到 CreateWindowEx。 */
+            pe_run_slice(a);
+            continue;
+        }
+
+        /* DX 式（离屏表面）：应用自己维护画面，桌面只在 render 阶段
+         * 合成，因此时间片必须在这里给——不能指望 PAINT 回调再跑。
+         * 有新事件时标脏内容区，让合成把最新像素上屏。 */
+        if (a->surface_mode) {
+            if (a->evt_count > 0) gui_ext_invalidate();
             pe_run_slice(a);
             continue;
         }
@@ -589,6 +746,218 @@ int64_t gui_pe_sys_close(struct Process *p) {
     a->evt_head = 0;
     a->evt_count = 0;
     gui_external_close();
+    return 0;
+}
+
+int64_t gui_pe_sys_surface(struct Process *p, uint64_t info_va) {
+    struct GuiPeApp *a = pe_find(p);
+    if (!a || !a->window_open) return SAYLTER_EINVAL;
+    if (!pe_user_ok(info_va, (uint32_t)sizeof(struct SaylterSurface))) {
+        return SAYLTER_EINVAL;
+    }
+
+    uint32_t w = a->width;
+    uint32_t h = a->height;
+    if (w == 0 || h == 0) return SAYLTER_EINVAL;
+    if (!pe_surface_alloc(a, w, h)) return SAYLTER_ENOSPC;
+
+    a->surface_mode = 1;
+
+    struct SaylterSurface s;
+    s.va = a->surface_va;
+    s.width = a->surface_w;
+    s.height = a->surface_h;
+    s.pitch = a->surface_pitch;
+    s.flags = 0;
+    if (!pe_user_write(p, info_va, &s, (uint32_t)sizeof(s))) {
+        return SAYLTER_EINVAL;
+    }
+
+    kserial_puts("[GUI-PE] surface ");
+    kserial_dec32(a->surface_w);
+    kserial_puts("x");
+    kserial_dec32(a->surface_h);
+    kserial_puts(" pages=");
+    kserial_dec32(a->surface_pages);
+    kserial_puts("\r\n");
+    return 0;
+}
+
+int64_t gui_pe_sys_commit(struct Process *p, uint64_t x, uint64_t y,
+                          uint64_t w, uint64_t h) {
+    struct GuiPeApp *a = pe_find(p);
+    if (!a || !a->window_open || !a->surface_mode) return SAYLTER_EINVAL;
+
+    /* 脏区先夹到表面范围内：应用算错坐标既不能把桌面其它区域标脏，
+     * 也不能让合成阶段读到表面之外的内存。 */
+    int32_t dx = (int32_t)x;
+    int32_t dy = (int32_t)y;
+    int32_t dw = (int32_t)w;
+    int32_t dh = (int32_t)h;
+    if (dw <= 0 || dh <= 0) return 0;
+    if (dx < 0) { dw += dx; dx = 0; }
+    if (dy < 0) { dh += dy; dy = 0; }
+    if (dx >= (int32_t)a->surface_w || dy >= (int32_t)a->surface_h) return 0;
+    if (dx + dw > (int32_t)a->surface_w) dw = (int32_t)a->surface_w - dx;
+    if (dy + dh > (int32_t)a->surface_h) dh = (int32_t)a->surface_h - dy;
+    if (dw <= 0 || dh <= 0) return 0;
+
+    gui_ext_invalidate();
+    return 0;
+}
+
+/* UTF-8 解码一个码位。返回 1 = 解出一个码位，0 = 已经到结尾。 */
+static int pe_utf8_next(const char *s, int len, int *pos, uint32_t *cp) {
+    int i = *pos;
+    if (i >= len) return 0;
+
+    uint8_t c = (uint8_t)s[i];
+    if (c < 0x80u) {
+        *cp = c;
+        *pos = i + 1;
+        return 1;
+    }
+
+    int need;
+    uint32_t v;
+    if ((c & 0xE0u) == 0xC0u) { need = 1; v = c & 0x1Fu; }
+    else if ((c & 0xF0u) == 0xE0u) { need = 2; v = c & 0x0Fu; }
+    else if ((c & 0xF8u) == 0xF0u) { need = 3; v = c & 0x07u; }
+    else { *cp = '?'; *pos = i + 1; return 1; }
+
+    for (int k = 1; k <= need; k++) {
+        if (i + k >= len) { *cp = '?'; *pos = i + 1; return 1; }
+        uint8_t cc = (uint8_t)s[i + k];
+        if ((cc & 0xC0u) != 0x80u) { *cp = '?'; *pos = i + 1; return 1; }
+        v = (v << 6) | (uint32_t)(cc & 0x3Fu);
+    }
+
+    *cp = v;
+    *pos = i + need + 1;
+    return 1;
+}
+
+/* 表面上画一个空心方框：字体缺字时的回退，与桌面行为一致。 */
+static void pe_surface_box(struct GuiPeApp *a, int x, int y, int w, int h,
+                           uint32_t color) {
+    if (!a->surface || w <= 0 || h <= 0) return;
+
+    int stride = (int)(a->surface_pitch / 4u);
+    uint32_t fg = 0xFF000000u | (color & 0x00FFFFFFu);
+
+    for (int i = 0; i < w; i++) {
+        int px = x + i;
+        if (px < 0 || px >= (int)a->surface_w) continue;
+        if (y >= 0 && y < (int)a->surface_h) a->surface[y * stride + px] = fg;
+        int by = y + h - 1;
+        if (by >= 0 && by < (int)a->surface_h) a->surface[by * stride + px] = fg;
+    }
+    for (int j = 0; j < h; j++) {
+        int py = y + j;
+        if (py < 0 || py >= (int)a->surface_h) continue;
+        if (x >= 0 && x < (int)a->surface_w) a->surface[py * stride + x] = fg;
+        int rx = x + w - 1;
+        if (rx >= 0 && rx < (int)a->surface_w) a->surface[py * stride + rx] = fg;
+    }
+}
+
+int64_t gui_pe_sys_text(struct Process *p, uint64_t desc_va) {
+    struct GuiPeApp *a = pe_find(p);
+    if (!a || !a->window_open) return SAYLTER_EINVAL;
+
+    struct SaylterTextDraw d;
+    if (!pe_user_read(p, desc_va, &d, (uint32_t)sizeof(d))) return SAYLTER_EINVAL;
+
+    int cw = d.cell_w ? (int)d.cell_w : 16;
+    int ch = d.cell_h ? (int)d.cell_h : 32;
+    if (cw < 6 || cw > 256 || ch < 6 || ch > 256) return SAYLTER_EINVAL;
+
+    char s[SAYLTER_GUI_TEXT_MAX + 1];
+    uint32_t n = d.text_len;
+    if (n > SAYLTER_GUI_TEXT_MAX - 1u) n = SAYLTER_GUI_TEXT_MAX - 1u;
+    for (uint32_t i = 0; i < n; i++) s[i] = d.text[i];
+    s[n] = '\0';
+
+    int avail = (a->surface_mode && a->surface)
+              ? (int)a->surface_w : (int)a->width;
+    int max_w = d.max_w > 0 ? (int)d.max_w : avail - (int)d.x;
+    if (max_w <= 0) return SAYLTER_EINVAL;
+
+    /* 先数字符总数：UTF-8 下字节数不等于字符数。 */
+    int total = 0;
+    int pos = 0;
+    while (pos < (int)n) {
+        uint32_t cp;
+        if (!pe_utf8_next(s, (int)n, &pos, &cp)) break;
+        total++;
+    }
+
+    /* 超宽时按字符截断，尾部补 "..."，应用不需要自己算宽度。 */
+    const int dots = 3;
+    int fit = max_w / cw;
+    int show = total;
+    int ellipsis = 0;
+    if (total > fit) {
+        show = fit > dots ? fit - dots : fit;
+        ellipsis = 1;
+    }
+    if (show < 0) show = 0;
+
+    int text_px = (show + (ellipsis ? dots : 0)) * cw;
+    int start = (int)d.x;
+    if (d.align == 1) start = (int)d.x + (max_w - text_px) / 2;
+    else if (d.align == 2) start = (int)d.x + max_w - text_px;
+    if (start < 0) start = 0;
+
+    int pen = start;
+    int drawn = 0;
+    pos = 0;
+    while (drawn < show && pos < (int)n) {
+        uint32_t cp;
+        if (!pe_utf8_next(s, (int)n, &pos, &cp)) break;
+
+        if (a->surface_mode && a->surface) {
+            int stride = (int)(a->surface_pitch / 4u);
+            int ok = slyertype_draw_cell_argb(a->surface, stride,
+                                              (int)a->surface_w, (int)a->surface_h,
+                                              pen, (int)d.y, cw, ch, cp, d.color);
+            if (!ok) pe_surface_box(a, pen, (int)d.y, cw, ch, d.color);
+        } else {
+            /* 指令流模式：画到桌面 backbuffer 的窗口内容区里。 */
+            int cx = 0, cy = 0, cwid = 0, chei = 0;
+            if (gui_ext_content_bounds(&cx, &cy, &cwid, &chei)) {
+                vbe_push_clip(cx, cy, cwid, chei);
+                slyertype_draw_cell_buf(cx + pen, cy + (int)d.y,
+                                        cw, ch, cp, d.color);
+                vbe_pop_clip();
+            }
+        }
+        pen += cw;
+        drawn++;
+    }
+
+    if (ellipsis) {
+        for (int k = 0; k < dots; k++) {
+            if (a->surface_mode && a->surface) {
+                int stride = (int)(a->surface_pitch / 4u);
+                slyertype_draw_cell_argb(a->surface, stride,
+                                         (int)a->surface_w, (int)a->surface_h,
+                                         pen, (int)d.y, cw, ch, '.', d.color);
+            } else {
+                int cx = 0, cy = 0, cwid = 0, chei = 0;
+                if (gui_ext_content_bounds(&cx, &cy, &cwid, &chei)) {
+                    vbe_push_clip(cx, cy, cwid, chei);
+                    slyertype_draw_cell_buf(cx + pen, cy + (int)d.y,
+                                            cw, ch, '.', d.color);
+                    vbe_pop_clip();
+                }
+            }
+            pen += cw;
+        }
+    }
+
+    /* 文字写进了表面：标脏让桌面下一次合成把它带上屏。 */
+    if (a->surface_mode) gui_ext_invalidate();
     return 0;
 }
 

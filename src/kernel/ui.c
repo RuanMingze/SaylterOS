@@ -461,19 +461,50 @@ void ui_text_big(int x, int y, const char *s, uint32_t fg)
         if (w == 2) {
             /* 汉字：优先 SlyerType 64×64 平滑字形 */
             if (!slyertype_draw_cell_buf(px, y, 64, 64, cp, fg)) {
-                int idx = (cp <= 0xFFFFu) ? font_cjk_index((uint16_t)cp) : -1;
-                for (int row = 0; row < 32; row++) {
-                    uint32_t bits;
-                    if (idx >= 0) {
-                        bits = font_cjk_rows[idx][row];
-                    } else {
-                        bits = (row == 0 || row == 31) ? 0xFFFFFFFFu : 0x80000001u;
+                /* 其次用 48×48 高清档，按 48→64 最近邻放大。
+                 * 常用字才有高清档；没有时退回 32×32 档 2 倍放大。 */
+                const uint32_t *hi = font_cjk_bitmap_hi(cp);
+                if (hi) {
+                    for (int oy = 0; oy < 64; oy++) {
+                        int sy = oy * FONT_CJK_HI_PX / 64;
+                        uint32_t lo = hi[sy * 2];
+                        uint32_t hb = hi[sy * 2 + 1];
+                        int run = -1;
+                        for (int ox = 0; ox <= 64; ox++) {
+                            int on = 0;
+                            if (ox < 64) {
+                                int sx = ox * FONT_CJK_HI_PX / 64;
+                                uint32_t bit = (sx < 32)
+                                    ? (lo & (0x80000000u >> sx))
+                                    : (hb & (0x80000000u >> (sx - 32)));
+                                on = (bit != 0);
+                            }
+                            if (on && run < 0) {
+                                run = ox;
+                            } else if (!on && run >= 0) {
+                                vbe_fill_rect((uint16_t)(px + run),
+                                              (uint16_t)(y + oy),
+                                              (uint16_t)(ox - run), 1, fg);
+                                run = -1;
+                            }
+                        }
                     }
-                    if (!bits) continue;
-                    for (int k = 0; k < 32; k++) {
-                        if (bits & (0x80000000u >> k)) {
-                            vbe_fill_rect((uint16_t)(px + k * 2),
-                                          (uint16_t)(y + row * 2), 2, 2, fg);
+                } else {
+                    const uint32_t *bm = font_cjk_bitmap(cp);
+                    for (int row = 0; row < 32; row++) {
+                        uint32_t bits;
+                        if (bm) {
+                            bits = bm[row];
+                        } else {
+                            bits = (row == 0 || row == 31) ? 0xFFFFFFFFu
+                                                           : 0x80000001u;
+                        }
+                        if (!bits) continue;
+                        for (int k = 0; k < 32; k++) {
+                            if (bits & (0x80000000u >> k)) {
+                                vbe_fill_rect((uint16_t)(px + k * 2),
+                                              (uint16_t)(y + row * 2), 2, 2, fg);
+                            }
                         }
                     }
                 }

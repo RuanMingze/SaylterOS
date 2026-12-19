@@ -29,6 +29,8 @@
  * QEMU 无 GPU 环境下从 700ms 降到 200ms 以内。 */
 #define SVG_SS        2
 #define SVG_MAX_DIM   256
+/* 单张 SVG 最多记住多少个元素的 fill 色（图标实际不超过 16 个） */
+#define SVG_ELEM_MAX  64
 
 typedef struct { double x0, y0, x1, y1; } SvgEdge;
 typedef struct { double a, b, c, d, e, f; } SvgMat;
@@ -377,12 +379,49 @@ static void svg_path(SvgCtx *c, const SvgMat *m, const char *d) {
     if (started && (cx != sx || cy != sy)) svg_edge(c, m, cx, cy, sx, sy);
 }
 
-/* 扫描线填充。mask 尺寸 rw*rh（4x）。 */
-static void svg_fill(SvgCtx *c, uint8_t *mask, int rw, int rh, int evenodd) {
-    if (!c->count) return;
+/* 解析 #RGB / #RRGGBB。返回 1 表示解析成功。
+ * SVG 的颜色写在元素属性里，此前完全被忽略：所有元素只能共用调用方
+ * 传入的单一 tint，所以无论 SVG 里写什么 fill，图标永远是白的。 */
+static int svg_parse_color(const char *s, uint32_t *out) {
+    uint32_t v = 0;
+    int n = 0;
 
-    double *xs = (double *)img_alloc(sizeof(double) * (size_t)(c->count + 1) * 2);
-    int *dir = (int *)img_alloc(sizeof(int) * (size_t)(c->count + 1) * 2);
+    if (!s || s[0] != '#') return 0;
+    for (int i = 1; s[i] && n < 8; i++) {
+        int d;
+        char ch = s[i];
+        if (ch >= '0' && ch <= '9') d = ch - '0';
+        else if (ch >= 'a' && ch <= 'f') d = ch - 'a' + 10;
+        else if (ch >= 'A' && ch <= 'F') d = ch - 'A' + 10;
+        else break;
+        v = (v << 4) | (uint32_t)d;
+        n++;
+    }
+    if (n == 3) {
+        uint32_t r = (v >> 8) & 0xFu;
+        uint32_t g = (v >> 4) & 0xFu;
+        uint32_t b = v & 0xFu;
+        *out = ((r * 17u) << 16) | ((g * 17u) << 8) | (b * 17u);
+        return 1;
+    }
+    if (n == 6) {
+        *out = v & 0xFFFFFFu;
+        return 1;
+    }
+    return 0;
+}
+
+/* 扫描线填充。mask 尺寸 rw*rh（SVG_SS 倍超采样）。
+ * ids 非空时同时记录每个采样点属于哪个元素（1 起，0 表示空），
+ * 供下采样阶段按元素各自取色。 */
+static void svg_fill(SvgCtx *c, uint8_t *mask, uint16_t *ids, uint16_t id,
+                     int rw, int rh, int evenodd, int from, int to) {
+    if (from < 0) from = 0;
+    if (to > c->count) to = c->count;
+    if (from >= to) return;
+
+    double *xs = (double *)img_alloc(sizeof(double) * (size_t)(to - from + 1) * 2);
+    int *dir = (int *)img_alloc(sizeof(int) * (size_t)(to - from + 1) * 2);
     if (!xs || !dir) {
         if (xs) img_free(xs);
         if (dir) img_free(dir);
@@ -392,7 +431,7 @@ static void svg_fill(SvgCtx *c, uint8_t *mask, int rw, int rh, int evenodd) {
     for (int y = 0; y < rh; y++) {
         double yy = (double)y + 0.5;
         int n = 0;
-        for (int i = 0; i < c->count; i++) {
+        for (int i = from; i < to; i++) {
             SvgEdge *e = &c->edges[i];
             double y0 = e->y0 * SVG_SS, y1 = e->y1 * SVG_SS;
             if ((yy >= y0 && yy < y1) || (yy >= y1 && yy < y0)) {
@@ -429,12 +468,18 @@ static void svg_fill(SvgCtx *c, uint8_t *mask, int rw, int rh, int evenodd) {
                 started = 0;
                 if (start_x < 0) start_x = 0;
                 if (x > rw) x = rw;
-                for (int xx = start_x; xx < x; xx++) mask[y * rw + xx] = 1;
+                for (int xx = start_x; xx < x; xx++) {
+                    mask[y * rw + xx] = 1;
+                    if (ids) ids[y * rw + xx] = id;
+                }
             }
         }
         if (started) {
             if (start_x < 0) start_x = 0;
-            for (int xx = start_x; xx < rw; xx++) mask[y * rw + xx] = 1;
+            for (int xx = start_x; xx < rw; xx++) {
+                mask[y * rw + xx] = 1;
+                if (ids) ids[y * rw + xx] = id;
+            }
         }
     }
 
@@ -532,6 +577,18 @@ int img_svg_decode(const uint8_t *data, int size, int max_dim,
     }
     for (int i = 0; i < rw * rh; i++) mask[i] = 0;
 
+    /* 元素编号表：每个采样点记住自己属于哪个图形元素，下采样时按元素
+     * 取各自颜色。没有它，SVG 里的 fill 只能被丢弃，全体共用单一 tint。
+     * 分配失败时降级为单色（ids = 0），行为与旧版一致。 */
+    uint16_t *ids = (uint16_t *)img_alloc((uint32_t)rw * (uint32_t)rh * 2u);
+    if (ids) {
+        for (int i = 0; i < rw * rh; i++) ids[i] = 0;
+    }
+
+    uint32_t elem_colors[SVG_ELEM_MAX];
+    int elem_used = 0;
+    for (int i = 0; i < SVG_ELEM_MAX; i++) elem_colors[i] = color;
+
     /* 简单的标签扫描：只处理形状和 g 的 transform/fill-rule。 */
     int pos = 0;
     while (pos + 1 < size) {
@@ -569,15 +626,25 @@ int img_svg_decode(const uint8_t *data, int size, int max_dim,
         else if (n >= 4 && tagbuf[0] == 'l' && tagbuf[1] == 'i' && tagbuf[2] == 'n' && tagbuf[3] == 'e') type = 6;
         if (!type) continue;
 
+        /* 每个图形元素独立填充：fill-rule 只作用于同一元素内的子路径，
+         * 不同元素之间必须各自光栅化后叠加。此前把所有元素的边合并成
+         * 一条复合路径再统一填充，多条边相交的角部会被 evenodd 异或
+         * 挖空——终端图标用 4 个矩形拼边框，四个角就是这样漏底的。 */
+        int elem_from = ctx->count;
+        int elem_evenodd = 0;
+
+        uint32_t elem_color = color;
         if (svg_attr(tagbuf, "fill", attr, (int)sizeof(attr))) {
             if (attr[0] == 'n' && attr[1] == 'o') continue;   /* fill="none" */
+            uint32_t parsed;
+            if (svg_parse_color(attr, &parsed)) elem_color = parsed;
         }
 
         SvgMat m = ctx->stack[ctx->depth - 1];
         if (svg_attr(tagbuf, "transform", attr, (int)sizeof(attr))) mat_parse(attr, &m);
 
         if (svg_attr(tagbuf, "fill-rule", attr, (int)sizeof(attr))) {
-            ctx->evenodd = (attr[0] == 'e');
+            elem_evenodd = (attr[0] == 'e');
         }
 
         char num[64];
@@ -626,6 +693,14 @@ int img_svg_decode(const uint8_t *data, int size, int max_dim,
             if (svg_attr(tagbuf, "y2", num, (int)sizeof(num))) { const char *p = num; y2 = svg_strtod(&p); }
             svg_edge(ctx, &m, x1, y1, x2, y2);
         }
+
+        int elem_id = (elem_used < SVG_ELEM_MAX) ? (elem_used + 1) : 0;
+        svg_fill(ctx, mask, ids, (uint16_t)elem_id, rw, rh, elem_evenodd,
+                 elem_from, ctx->count);
+        if (elem_id > 0) {
+            elem_colors[elem_used] = elem_color;
+            elem_used++;
+        }
     }
 
     svg_dbg_edges = ctx->count;
@@ -642,7 +717,6 @@ int img_svg_decode(const uint8_t *data, int size, int max_dim,
             if (e->y0 > svg_dbg_maxy) svg_dbg_maxy = e->y0;
         }
     }
-    svg_fill(ctx, mask, rw, rh, ctx->evenodd);
 #ifdef SVG_DEBUG
     svg_dbg_mask = mask;
     svg_dbg_rw = rw;
@@ -652,28 +726,52 @@ int img_svg_decode(const uint8_t *data, int size, int max_dim,
     uint32_t *px = (uint32_t *)img_alloc((uint32_t)tw * (uint32_t)th * 4);
     if (!px) {
         img_free(mask);
+        if (ids) img_free(ids);
         img_free(ctx);
         img_free(tagbuf);
         return 0;
     }
 
-    uint32_t r = (color >> 16) & 255, g = (color >> 8) & 255, b = color & 255;
+    uint32_t dr = (color >> 16) & 255;
+    uint32_t dg = (color >> 8) & 255;
+    uint32_t db = color & 255;
     for (int y = 0; y < th; y++) {
         for (int x = 0; x < tw; x++) {
             int sum = 0;
+            uint32_t sr = 0, sg = 0, sb = 0;
             for (int sy = 0; sy < SVG_SS; sy++) {
                 for (int sx = 0; sx < SVG_SS; sx++) {
-                    sum += mask[(y * SVG_SS + sy) * rw + (x * SVG_SS + sx)];
+                    int idx = (y * SVG_SS + sy) * rw + (x * SVG_SS + sx);
+                    if (!mask[idx]) continue;
+                    sum++;
+                    uint32_t ec = color;
+                    if (ids) {
+                        uint16_t id = ids[idx];
+                        if (id > 0 && id <= (uint16_t)elem_used) {
+                            ec = elem_colors[id - 1];
+                        }
+                    }
+                    sr += (ec >> 16) & 255u;
+                    sg += (ec >> 8) & 255u;
+                    sb += ec & 255u;
                 }
             }
             int a = sum * 255 / (SVG_SS * SVG_SS);
-            px[(int64_t)y * tw + x] = ((uint32_t)a << 24) | (r << 16) | (g << 8) | b;
+            uint32_t ored = dr, ogreen = dg, oblue = db;
+            if (sum > 0) {
+                ored = sr / (uint32_t)sum;
+                ogreen = sg / (uint32_t)sum;
+                oblue = sb / (uint32_t)sum;
+            }
+            px[(int64_t)y * tw + x] =
+                ((uint32_t)a << 24) | (ored << 16) | (ogreen << 8) | oblue;
         }
     }
 
 #ifndef SVG_DEBUG
     img_free(mask);
 #endif
+    if (ids) img_free(ids);
     img_free(ctx);
     img_free(tagbuf);
     out->px = px;

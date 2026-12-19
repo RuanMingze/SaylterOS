@@ -87,6 +87,13 @@ uint32_t vm_clone_kernel_pml4(void);
  * 只允许用户高半区（PML4 索引非 0），拒绝把内核映射改成用户可访问。 */
 int vm_map_page(uint64_t pml4_phys, uint64_t va, uint32_t phys, uint64_t flags);
 
+/* 解除单页用户映射，返回原物理帧（0 = 该页本来就没映射）。
+ * 调用方拿到物理帧后自行决定复用还是归还帧池；用于图形表面这种
+ * "物理页由外部账本管理、不能随进程地址空间一起回收"的内存。
+ * 如果不先解除映射，vm_free_user_space 会在进程销毁时把它当普通
+ * 用户页释放，导致重复释放。 */
+uint32_t vm_unmap_user_page(uint64_t pml4_phys, uint64_t va);
+
 /* 检查 va 在指定页表中是否已映射且用户可访问。 */
 int vm_user_page_present(uint64_t pml4_phys, uint64_t va);
 

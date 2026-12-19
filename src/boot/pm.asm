@@ -40,16 +40,19 @@ STACK_TOP      equ 0x3FF000    ; 内核初始栈顶（< 内核堆基址 0x400000
 
 ; 裸日志：VBE 初始化阶段直接写启动盘（不依赖文件系统）。
 ; 每个槽固定占 1 个扇区，写入即覆盖旧内容，用作"阶段进度表"。
-; 槽 0..127 位于内核载荷之后、模块(6144)与 SlyzFS(8192)之前。
-; 只要定义了 SAYLTER_DEBUG（无论 C 侧还是构建脚本传入），
-; 就同时启用 pm 阶段的落盘与蜂鸣，避免两个宏不一致导致静默失效。
+; 槽 0..15 位于内核载荷之后、C 层日志(7296)之前。
+; 起点演进：7168 → 7200 → 7248 → 7280。快捷方式模块让内核涨到
+; 2,665,408B（loadEnd 0x38AC00 = LBA 7258）；同时把槽数从 128 收到
+; 16（实际只用 0..5），腾出的空间让 C 层日志与 crazy 区保持完整。
+; 三处必须同步：本文件的 RAW_LOG_LBA、debug.c 的 DBG_RAW_LBA /
+; CRAZY_LBA、build.ps1 的 $DBG_RAW_LBA。
 %ifdef SAYLTER_DEBUG
 %ifndef SAYLTER_DEBUG_BOOT
 %define SAYLTER_DEBUG_BOOT
 %endif
 %endif
-RAW_LOG_LBA    equ 7168
-RAW_LOG_SLOTS  equ 128
+RAW_LOG_LBA    equ 7280
+RAW_LOG_SLOTS  equ 16
 
 ; 蜂鸣器音型：不同阶段用不同次数/音高，黑屏时也能听出卡在哪一步。
 BEEP_DIV_LOW   equ 0x1000      ; ~291 Hz
@@ -84,6 +87,14 @@ PF_LAST_CR2     equ 0x7DD0
 PF_LAST_ERROR   equ 0x7DD8
 PF_LAST_RIP     equ 0x7DC8
 
+; 调度回调槽（内核在 sched_init 中写入，0 = 未注册）：
+;   0x7DB8 : IRQ0 入口，对应 sched_tick_entry
+;   0x7DA8 : int 0x81（主动让出）入口，对应 sched_yield_entry
+; 两个槽分开是因为语义不同：时钟 tick 要先扣时间片再决定是否切换，
+; 而主动让出必须无条件尝试切换。
+TIMER_CALLBACK_ADDR equ 0x7DB8
+YIELD_CALLBACK_ADDR equ 0x7DA8
+
 
 
 ; ============================================================
@@ -102,6 +113,12 @@ pm_start:
     ; SCI 回调尚未注册
     mov dword [SCI_CALLBACK_ADDR], 0
     mov dword [SCI_CALLBACK_ADDR + 4], 0
+
+    ; 调度回调尚未注册（PIT 中断在 C 层 sched_init 里才开始投递）
+    mov dword [TIMER_CALLBACK_ADDR], 0
+    mov dword [TIMER_CALLBACK_ADDR + 4], 0
+    mov dword [YIELD_CALLBACK_ADDR], 0
+    mov dword [YIELD_CALLBACK_ADDR + 4], 0
 
     ; #PF 处理函数尚未注册
     mov dword [PF_HANDLER_ADDR], 0
@@ -144,26 +161,46 @@ pm_start:
     call beep_times
 %endif
 
-    ; --- VBE BIOS 模式设置：终端统一走图形模式 ---
-    ; 失败时 magic = 0，C 层自动回退到 80x25 文本终端。
-    ; BIOS 的 VBE 调用可能改写 UART 的 LCR/DLAB，导致后续串口日志丢失，
-    ; 因此调用前后各重初始化一次 COM1。
+    ; --- 串口初始化 ---
+    ; BIOS 的 VBE / INT 13h 调用可能改写 UART 的 LCR/DLAB，
+    ; 每次 BIOS 调用前后都要重新初始化 COM1。
     call serial_init16
 
-    ; 阶段 1 预标记：4F00 若卡死/黑屏，盘上至少能看到已进入 VBE 初始化
-%ifdef SAYLTER_DEBUG_BOOT
-    mov dx, 1
-    call raw_slot_start
-    mov si, msg_raw_vbe_start
-    call raw_append
-    mov dx, 1
-    call raw_commit
-    mov si, 1
-    mov ax, BEEP_DIV_MID
-    mov cx, BEEP_LEN
-    call beep_times
-%endif
+    ; --- 用 BIOS INT 13h 把内核从 LBA19 搬到 0x100000 ---
+    ; 这样 U 盘 / SATA / NVMe（只要 BIOS/CSM 把它暴露成 INT 13h 盘）
+    ; 都能启动；不再依赖 0x1F0 的 ATA PIO。
+    ;
+    ; 关键顺序：先读盘、后切图形模式。
+    ; 早先版本在引导器最前面就设置 VBE，一旦 U 盘读盘失败，屏幕已经
+    ; 处于图形模式（纯黑），错误只写了串口；真机没有串口时就是一块
+    ; 黑屏。现在读盘失败时屏幕仍是 BIOS 文本模式，可以直接把错误码
+    ; 打在屏幕上。
+    call load_kernel_bios
+    jc .kernel_fail
+    mov si, msg_kernel_ok
+    call serial_puts16
+    jmp .kernel_done
+.kernel_fail:
+    mov si, msg_kernel_fail
+    call serial_puts16
+    ; 真机诊断：恢复 80x25 文本模式，把错误与 BIOS 返回码显示出来
+    call bios_text_mode
+    mov si, msg_kernel_fail_screen
+    call bios_puts16
+    mov al, [bios_err]
+    call bios_hex8
+    mov si, msg_crlf_screen
+    call bios_puts16
+.halt_kernel:
+    cli
+    hlt
+    jmp .halt_kernel
+.kernel_done:
 
+    ; --- VBE BIOS 模式设置：终端统一走图形模式 ---
+    ; 放到内核加载成功之后再切模式：此时距离跳保护模式只差一步，
+    ; 任何 VBE 失败都会由内核回退到 80x25 文本终端。失败时
+    ; magic = 0，C 层的 vbe_init() 会自动拒绝这份结果。
     call vbe_init
     call serial_init16
 
@@ -176,23 +213,6 @@ pm_start:
     mov si, msg_vbe_fail
     call serial_puts16
 .vbe_done:
-
-    ; --- 用 BIOS INT 13h 把内核从 LBA19 搬到 0x100000 ---
-    ; 这样 U 盘 / SATA / NVMe（只要 BIOS/CSM 把它暴露成 INT 13h 盘）
-    ; 都能启动；不再依赖 0x1F0 的 ATA PIO。
-    call load_kernel_bios
-    jc .kernel_fail
-    mov si, msg_kernel_ok
-    call serial_puts16
-    jmp .kernel_done
-.kernel_fail:
-    mov si, msg_kernel_fail
-    call serial_puts16
-.halt_kernel:
-    cli
-    hlt
-    jmp .halt_kernel
-.kernel_done:
 
     ; 阶段 5：即将切保护模式（之后 BIOS 不可用，只能靠蜂鸣器）
 %ifdef SAYLTER_DEBUG_BOOT
@@ -232,6 +252,72 @@ enable_a20_16:
     and al, 0xFE
     out 0x92, al
 .done:
+    ret
+
+; ============================================================
+; BIOS 文本模式输出（真机诊断用）
+; ------------------------------------------------------------
+; 串口日志在真机上默认不存在；读盘失败/VBE 失败这些"启动早期死路"
+; 必须能直接打到屏幕上，否则用户只能看到一块黑屏。
+; 这三个函数全部走 INT 10h 的 BIOS 服务，只在 16 位实模式阶段使用。
+; ============================================================
+
+; 恢复 80x25 彩色文本模式（INT 10h AX=0003）
+bios_text_mode:
+    push ax
+    mov ax, 0x0003
+    int 0x10
+    pop ax
+    ret
+
+; 以 0 结尾的字符串打到当前光标位置（INT 10h AH=0E）
+; 破坏：ax, bx, si
+bios_puts16:
+    push ax
+    push bx
+    push si
+.next:
+    mov al, [si]
+    test al, al
+    jz .done
+    inc si
+    mov bh, 0
+    mov bl, 0x07
+    mov ah, 0x0E
+    int 0x10
+    jmp .next
+.done:
+    pop si
+    pop bx
+    pop ax
+    ret
+
+; AL 的 2 位十六进制打到屏幕
+; 破坏：ax, bx, cx
+bios_hex8:
+    push ax
+    push bx
+    push cx
+    mov bl, al
+    mov cx, 2
+.hex_loop:
+    rol bl, 4
+    mov al, bl
+    and al, 0x0F
+    cmp al, 10
+    jb .hex_digit
+    add al, 'A' - 10
+    jmp .hex_emit
+.hex_digit:
+    add al, '0'
+.hex_emit:
+    mov bh, 0
+    mov ah, 0x0E
+    int 0x10
+    loop .hex_loop
+    pop cx
+    pop bx
+    pop ax
     ret
 
 ; ============================================================
@@ -811,6 +897,11 @@ build_idt64:
     mov rdi, idt_entries + 0x20 * 16
     call set_gate64
 
+    ; 向量 0x81：主动让出（内核用 int $0x81 触发上下文切换）
+    mov rax, isr_yield
+    mov rdi, idt_entries + 0x81 * 16
+    call set_gate64
+
     mov rax, isr_keyboard
     mov rdi, idt_entries + 0x21 * 16
     call set_gate64
@@ -1142,14 +1233,123 @@ isr_ipi:
     pop rax
     iretq
 
-; PIT 定时器：只发 EOI，不写显存
+; ============================================================
+; PIT 定时器（IRQ0 / 向量 0x20）—— 抢占式调度的时钟源
+; ------------------------------------------------------------
+; 必须保存完整通用寄存器现场：中断可能发生在任意指令处，被中断的
+; 代码仍然依赖 caller-saved 寄存器（rax/rcx/rdx/rsi/rdi/r8-r11），
+; 只保存 callee-saved 会被 C 回调改写后静默算错。
+;
+; 帧布局（高 -> 低）：
+;   ss rsp rflags cs rip | rax rbx rcx rdx rsi rdi rbp r8..r15
+; 栈顶（最低地址）是 r15，与下面的 pop 顺序严格镜像。
+;
+; sched_tick_entry 返回 0 表示继续当前任务；非 0 是要恢复的帧地址，
+; 直接换栈指针即可——保存与恢复的代码完全对称，因此支持在中断
+; 出口切换到任意一个此前被同样方式保存过的任务。
+;
+; EOI 放在切换之后：8259 的状态与栈无关，切换后发 EOI 语义相同。
 ; 用特定 EOI（0x60 | 0）：非特定 EOI 在 IRQ2 级联服务期间会清错位。
+; ============================================================
 isr_timer:
     push rax
+    push rbx
+    push rcx
     push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov rdi, rsp                     ; 完整现场帧指针
+    mov rax, [TIMER_CALLBACK_ADDR]
+    test rax, rax
+    jz .eoi
+    call rax
+    test rax, rax
+    jz .eoi
+    mov rsp, rax                     ; 切换到下一个任务的帧
+
+.eoi:
     mov al, 0x60
     out 0x20, al
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
     pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    iretq
+
+; ============================================================
+; 软中断 0x81 —— 主动让出 CPU
+; ------------------------------------------------------------
+; 长模式下 int n 与硬件中断压入完全相同的 iret 帧
+; （rip/cs/rflags/rsp/ss），所以这里可以复用与 isr_timer 相同的
+; 保存/恢复序列，只是不发 EOI（8259 没有参与本次中断）。
+;
+; 为什么需要独立向量：时钟 tick 要先扣时间片再决定切不切，而主动
+; 让出必须无条件尝试切换；共用向量会让 let-yield 变成"时间片没
+; 用完就不切"。
+; ============================================================
+isr_yield:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov rdi, rsp
+    mov rax, [YIELD_CALLBACK_ADDR]
+    test rax, rax
+    jz .done
+    call rax
+    test rax, rax
+    jz .done
+    mov rsp, rax
+
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
     pop rax
     iretq
 
@@ -1614,6 +1814,10 @@ vbe_init:
 .vbe_fail:
     mov word [VBE_RESULT], 0x0000          ; magic = fail
 
+    ; 部分 BIOS 在 4F02 返回失败后仍会停留在图形模式。显式恢复
+    ; 80x25 文本模式，保证内核的文本终端真的看得见，而不是黑屏。
+    call bios_text_mode
+
     ; 阶段 3：VBE 完全失败（回退文本模式）
 %ifdef SAYLTER_DEBUG_BOOT
     mov dx, 3
@@ -1773,6 +1977,9 @@ msg_load:       db '[PM] loading kernel via BIOS INT 13h', 13, 10, 0
 msg_loaded:     db '[PM] kernel loaded at 0x100000', 13, 10, 0
 msg_kernel_ok:  db '[PM] kernel transfer complete', 13, 10, 0
 msg_kernel_fail: db '[PM] KERNEL LOAD FAILED (INT 13h)', 13, 10, 0
+; 真机屏幕版本：读盘失败时直接打在 BIOS 文本模式屏幕上
+msg_kernel_fail_screen: db 'SaylterOS: KERNEL LOAD FAILED (INT 13h err=0x', 0
+msg_crlf_screen:        db ')', 13, 10, 0
 msg_drv:        db '[PM] boot drive=0x', 0
 msg_bios_err:   db '[PM] int13h AH=', 0
 msg_crlf:       db 13, 10, 0

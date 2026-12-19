@@ -56,11 +56,13 @@
 #define GUI_TASKBAR_W 88
 #define GUI_TASKBAR_H 56
 
-/* 任务栏位置（Windows 11 默认底部） */
+/* 任务栏位置（Windows 11 默认底部）。
+ * LEFT / RIGHT 都是竖向任务栏，共用同一套竖向布局，只是贴边不同。 */
 enum {
     GUI_TB_BOTTOM = 0,
     GUI_TB_TOP = 1,
-    GUI_TB_LEFT = 2
+    GUI_TB_LEFT = 2,
+    GUI_TB_RIGHT = 3
 };
 
 int  gui_tb_pos(void);
@@ -72,8 +74,8 @@ int  gui_work_bottom(void);
 int  gui_in_taskbar(int x, int y);
 int  gui_taskbar_bar_y(void);
 
-#define GUI_WIN_MAX   10
-#define GUI_APP_COUNT 8
+#define GUI_WIN_MAX   11
+#define GUI_APP_COUNT 9
 #define GUI_FM_MAX    128
 #define GUI_ED_MAX    65536
 #define GUI_CURSOR_W  16
@@ -97,7 +99,9 @@ enum {
     WIN_CALC = 7,
     WIN_MEDIA = 8,
     /* 原生预装应用窗口：由 GuiExternalHost 驱动（如 VizCormin）。 */
-    WIN_EXTERNAL = 9
+    WIN_EXTERNAL = 9,
+    /* 关于本机（winver 风格）：独立 Slyz3 进程 + 固定尺寸对话框。 */
+    WIN_SLYZVER = 10
 };
 
 enum {
@@ -220,6 +224,9 @@ struct GuiWindow {
     int     z;
     int     maximized;
     int     minimized;
+    /* 固定尺寸窗口：禁止边缘缩放与最大化（winver 这类对话框）。
+     * 由应用通过 win.fixed(1) 设置，窗口关闭/重开时复位。 */
+    int     fixed_size;
     ui_rect restore;      /* 最大化前的位置，用于还原 */
     uint32_t anim_t0;     /* 打开/还原时刻，用于淡入动画 */
 };
@@ -227,6 +234,7 @@ struct GuiWindow {
 struct GuiAppDef {
     const char *name;
     const char *desc;
+    const char *icon;     /* 图标 slug：system\icons\<slug>.slyo|png */
     int         win;
     int         hidden;   /* 1 = 不在任务栏显示，只在搜索面板出现 */
 };
@@ -265,6 +273,21 @@ int rtc_get_utc(int *hour, int *minute, int *second);
 int rtc_set_utc(int hour, int minute);
 /* 读取 RTC 日期：year 为 2000+ 的年份，weekday 0=Sunday。 */
 int rtc_get_date(int *year, int *month, int *day, int *weekday);
+
+/* 写入完整 UTC 日期时间（网络授时用）。返回 1 成功。 */
+int rtc_set_datetime(int year, int month, int day,
+                     int hour, int minute, int second);
+
+/* 由 Unix 秒（UTC）写入 RTC。返回 1 成功。 */
+int rtc_set_unix(int64_t unix_sec);
+
+/* 读取本地时间（RTC 的 UTC + system.cfg 时区）。
+ * weekday 返回 0=周日。返回 1 成功。 */
+int gui_time_local(int *year, int *month, int *day,
+                   int *hour, int *minute, int *second, int *weekday);
+
+/* 本地时间格式化成 "YYYY-MM-DD HH:MM:SS"；读取失败输出空串。 */
+void gui_time_stamp(char *out, int cap);
 
 /* ============================================================
  * dwm 状态（gui_dwm.c 定义）
@@ -395,6 +418,23 @@ void icon_minimize(int x, int y, int s, uint32_t color);
 void icon_maximize(int x, int y, int s, uint32_t color);
 void icon_restore(int x, int y, int s, uint32_t color);
 
+/* ============================================================
+ * 图标系统（gui_icon.c / icon.c）
+ * ------------------------------------------------------------
+ * gui_icon_draw 是 GUI 侧唯一的图标入口：先查内嵌段、同名文件与
+ * 系统图标库，全部缺失时才回退到上面的矢量函数。
+ * ============================================================ */
+
+void gui_icon_draw(int win, int x, int y, int size, uint32_t color);
+int  gui_icon_draw_named(const char *icon, int x, int y, int size, uint32_t color);
+int  gui_icon_handle(int win, int size, uint32_t color);
+int  gui_icon_register_embedded(int win, const uint8_t *data, int len, int format);
+void gui_icon_unregister(int win);
+void gui_icon_clear(void);
+
+/* 动态应用窗口的镜像路径（gui_slyz.c 实现，非 .slyz 窗口返回 0）。 */
+const char *gui_app_path(int win);
+
 void gui_background(void);
 void gui_clock_local(int *hour, int *minute);
 void gui_clock_text(char out[6]);
@@ -511,6 +551,10 @@ void gui_search_panel_render(void);
 void gui_user_menu_render(void);
 void gui_power_menu_render(void);
 void gui_net_menu_render(void);
+
+/* 浏览器窗口的动态标题（加载中 / 出错时非 0）。
+ * 由 gui_dwm 的标题栏在内置名称之前查询。 */
+const char *gui_browser_title(void);
 
 void gui_taskbar_click(int x, int y);
 void gui_user_menu_click(int x, int y);

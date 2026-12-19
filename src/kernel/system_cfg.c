@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include "system_cfg.h"
 #include "install_marker.h"
+#include "lang.h"
 
 /* ---- SlyzFS 接口（与 shell.c / auth.c 使用同一组 C 入口） ---- */
 extern int   slyzfs_mkdir(const char *path);
@@ -69,6 +70,18 @@ static char g_avatar[CFG_PATH_MAX] = CFG_DEFAULT_AVATAR;
 static int g_theme = SYSTEM_THEME_DARK_ORANGE;
 /* 界面动画：默认关闭。 */
 static int g_anim = 0;
+
+/* 网络授时（NTP/SNTP）。
+ *   ntp.auto   1 = 进入桌面后自动校时一次
+ *   ntp.server 主授时服务器，默认国家授时中心
+ *   ntp.last_* 最近一次同步结果，仅用于设置页展示
+ * 这里的默认值只影响首次启动生成配置；用户改过的值以配置文件为准。 */
+#define CFG_DEFAULT_NTP_SERVER "ntp.ntsc.ac.cn"
+static int  g_ntp_auto = 1;
+static char g_ntp_server[128] = CFG_DEFAULT_NTP_SERVER;
+static char g_ntp_last_status[16] = "none";
+static char g_ntp_last_time[40] = "";
+
 static int g_loaded = 0;
 /* etc\system.cfg 是否已经成功写入内存并落盘。首次启动导入用户后，
  * install_apply_first_boot() 需要它确认配置已经生效再清标记。 */
@@ -241,12 +254,22 @@ static void cfg_parse(const char *buf, int len) {
                    cfg_strcmp(key, "language") == 0) {
             if (cfg_strcmp(value, "en") == 0 ||
                 cfg_strcmp(value, "english") == 0) {
-                g_lang = 0;
+                g_lang = LANG_EN;
             } else if (cfg_strcmp(value, "zh") == 0 ||
                        cfg_strcmp(value, "zh-cn") == 0 ||
+                       cfg_strcmp(value, "zh-hans") == 0 ||
                        cfg_strcmp(value, "cn") == 0 ||
                        cfg_strcmp(value, "chinese") == 0) {
-                g_lang = 1;
+                g_lang = LANG_ZH;
+            } else if (cfg_strcmp(value, "zh-hant") == 0 ||
+                       cfg_strcmp(value, "zh-tw") == 0 ||
+                       cfg_strcmp(value, "zh-hk") == 0 ||
+                       cfg_strcmp(value, "traditional") == 0) {
+                g_lang = LANG_ZH_HANT;
+            } else if (cfg_strcmp(value, "ja") == 0 ||
+                       cfg_strcmp(value, "jp") == 0 ||
+                       cfg_strcmp(value, "japanese") == 0) {
+                g_lang = LANG_JA;
             }
         } else if (cfg_strcmp(key, "wallpaper") == 0) {
             /* 空值表示"使用默认壁纸"：设置页的还原默认就是写空，
@@ -269,6 +292,17 @@ static void cfg_parse(const char *buf, int len) {
             g_anim = (cfg_strcmp(value, "on") == 0 ||
                       cfg_strcmp(value, "1") == 0 ||
                       cfg_strcmp(value, "yes") == 0) ? 1 : 0;
+        } else if (cfg_strcmp(key, "ntp.auto") == 0) {
+            g_ntp_auto = (cfg_strcmp(value, "1") == 0 ||
+                          cfg_strcmp(value, "on") == 0 ||
+                          cfg_strcmp(value, "yes") == 0) ? 1 : 0;
+        } else if (cfg_strcmp(key, "ntp.server") == 0) {
+            cfg_copy_str(g_ntp_server,
+                         value[0] ? value : CFG_DEFAULT_NTP_SERVER, 128);
+        } else if (cfg_strcmp(key, "ntp.last_status") == 0) {
+            cfg_copy_str(g_ntp_last_status, value, 16);
+        } else if (cfg_strcmp(key, "ntp.last_time") == 0) {
+            cfg_copy_str(g_ntp_last_time, value, 40);
         }
     }
 }
@@ -377,7 +411,11 @@ static int cfg_save_state(int gui, int tz, int lang, int theme, int anim,
                 cfg_line_owns_key(g_raw + start, end - start, "anim") ||
                 cfg_line_owns_key(g_raw + start, end - start, "animation") ||
                 cfg_line_owns_key(g_raw + start, end - start, "wallpaper") ||
-                cfg_line_owns_key(g_raw + start, end - start, "avatar")) {
+                cfg_line_owns_key(g_raw + start, end - start, "avatar") ||
+                cfg_line_owns_key(g_raw + start, end - start, "ntp.auto") ||
+                cfg_line_owns_key(g_raw + start, end - start, "ntp.server") ||
+                cfg_line_owns_key(g_raw + start, end - start, "ntp.last_status") ||
+                cfg_line_owns_key(g_raw + start, end - start, "ntp.last_time")) {
                 continue;
             }
 
@@ -396,7 +434,9 @@ static int cfg_save_state(int gui, int tz, int lang, int theme, int anim,
     out[o++] = '\n';
 
     if (!cfg_buf_append_line(out, (int)sizeof(out), &o,
-            lang ? "lang=zh" : "lang=en")) return 0;
+            lang == LANG_ZH ? "lang=zh-Hans" :
+            lang == LANG_ZH_HANT ? "lang=zh-Hant" :
+            lang == LANG_JA ? "lang=ja" : "lang=en")) return 0;
 
     if (!cfg_buf_append_line(out, (int)sizeof(out), &o,
             theme == SYSTEM_THEME_LIGHT_GREEN ? "theme=light" : "theme=dark")) {
@@ -413,6 +453,20 @@ static int cfg_save_state(int gui, int tz, int lang, int theme, int anim,
     if (!cfg_buf_append(out, (int)sizeof(out), &o, avatar ? avatar : "")) return 0;
     if (!cfg_buf_append_line(out, (int)sizeof(out), &o, "")) return 0;
 
+    /* 网络授时：四个键统一在本函数写出，任何一次配置保存都会保留它们，
+     * 不会因为改了壁纸就把授时设置丢掉。 */
+    if (!cfg_buf_append_line(out, (int)sizeof(out), &o,
+            g_ntp_auto ? "ntp.auto=1" : "ntp.auto=0")) return 0;
+    if (!cfg_buf_append_line(out, (int)sizeof(out), &o, "ntp.server=")) return 0;
+    if (!cfg_buf_append(out, (int)sizeof(out), &o, g_ntp_server)) return 0;
+    if (!cfg_buf_append_line(out, (int)sizeof(out), &o, "")) return 0;
+    if (!cfg_buf_append_line(out, (int)sizeof(out), &o, "ntp.last_status=")) return 0;
+    if (!cfg_buf_append(out, (int)sizeof(out), &o, g_ntp_last_status)) return 0;
+    if (!cfg_buf_append_line(out, (int)sizeof(out), &o, "")) return 0;
+    if (!cfg_buf_append_line(out, (int)sizeof(out), &o, "ntp.last_time=")) return 0;
+    if (!cfg_buf_append(out, (int)sizeof(out), &o, g_ntp_last_time)) return 0;
+    if (!cfg_buf_append_line(out, (int)sizeof(out), &o, "")) return 0;
+
     if (!cfg_write_all(out, o)) return 0;
 
     g_raw_len = o;
@@ -421,7 +475,7 @@ static int cfg_save_state(int gui, int tz, int lang, int theme, int anim,
 
     g_boot_gui = gui ? 1 : 0;
     g_timezone = tz;
-    g_lang = lang ? 1 : 0;
+    g_lang = (lang >= 0 && lang < LANG_COUNT) ? lang : LANG_EN;
     g_theme = (theme == SYSTEM_THEME_LIGHT_GREEN)
                   ? SYSTEM_THEME_LIGHT_GREEN : SYSTEM_THEME_DARK_ORANGE;
     g_anim = anim ? 1 : 0;
@@ -529,7 +583,8 @@ int system_cfg_lang(void) {
 }
 
 int system_cfg_set_lang(int id) {
-    return cfg_save_state(g_boot_gui, g_timezone, id ? 1 : 0, g_theme, g_anim,
+    if (id < 0 || id >= LANG_COUNT) id = LANG_EN;
+    return cfg_save_state(g_boot_gui, g_timezone, id, g_theme, g_anim,
                           g_wallpaper, g_avatar);
 }
 
@@ -576,4 +631,75 @@ int system_cfg_anim(void) {
 int system_cfg_set_anim(int on) {
     return cfg_save_state(g_boot_gui, g_timezone, g_lang, g_theme,
                           on ? 1 : 0, g_wallpaper, g_avatar);
+}
+
+/* ============================================================
+ * 网络授时配置
+ * ------------------------------------------------------------
+ * ntp.* 四个键不是 cfg_save_state 的参数（那会让函数签名无限膨胀），
+ * 而是直接读写本文件的静态状态。为了保持"落盘成功才算生效"的语义，
+ * 写失败时把旧值恢复回去，避免内存与磁盘不一致。
+ * ============================================================ */
+
+int system_cfg_ntp_auto(void) {
+    return g_ntp_auto;
+}
+
+int system_cfg_set_ntp_auto(int on) {
+    int old = g_ntp_auto;
+    g_ntp_auto = on ? 1 : 0;
+    if (!cfg_save_state(g_boot_gui, g_timezone, g_lang, g_theme, g_anim,
+                        g_wallpaper, g_avatar)) {
+        g_ntp_auto = old;
+        return 0;
+    }
+    return 1;
+}
+
+const char *system_cfg_ntp_server(void) {
+    return g_ntp_server;
+}
+
+int system_cfg_set_ntp_server(const char *host) {
+    if (!host || !host[0]) return 0;
+    if (cfg_strlen(host) >= (int)sizeof(g_ntp_server) - 1) return 0;
+
+    char old[sizeof(g_ntp_server)];
+    cfg_copy_str(old, g_ntp_server, (int)sizeof(old));
+    cfg_copy_str(g_ntp_server, host, (int)sizeof(g_ntp_server));
+
+    if (!cfg_save_state(g_boot_gui, g_timezone, g_lang, g_theme, g_anim,
+                        g_wallpaper, g_avatar)) {
+        cfg_copy_str(g_ntp_server, old, (int)sizeof(g_ntp_server));
+        return 0;
+    }
+    return 1;
+}
+
+const char *system_cfg_ntp_last_status(void) {
+    return g_ntp_last_status;
+}
+
+const char *system_cfg_ntp_last_time(void) {
+    return g_ntp_last_time;
+}
+
+int system_cfg_set_ntp_last(const char *status, const char *time_text) {
+    char old_status[sizeof(g_ntp_last_status)];
+    char old_time[sizeof(g_ntp_last_time)];
+
+    cfg_copy_str(old_status, g_ntp_last_status, (int)sizeof(old_status));
+    cfg_copy_str(old_time, g_ntp_last_time, (int)sizeof(old_time));
+    cfg_copy_str(g_ntp_last_status, status ? status : "none",
+                 (int)sizeof(g_ntp_last_status));
+    cfg_copy_str(g_ntp_last_time, time_text ? time_text : "",
+                 (int)sizeof(g_ntp_last_time));
+
+    if (!cfg_save_state(g_boot_gui, g_timezone, g_lang, g_theme, g_anim,
+                        g_wallpaper, g_avatar)) {
+        cfg_copy_str(g_ntp_last_status, old_status, (int)sizeof(g_ntp_last_status));
+        cfg_copy_str(g_ntp_last_time, old_time, (int)sizeof(g_ntp_last_time));
+        return 0;
+    }
+    return 1;
 }

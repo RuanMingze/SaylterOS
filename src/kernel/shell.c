@@ -18,7 +18,9 @@
 #include "slyz3.h"
 #include "slyz3_tty.h"
 #include "mem.h"
+#include "a11y.h"
 #include "task.h"
+#include "sched.h"
 #include "bsod.h"
 #include "ui.h"
 #include "gui.h"
@@ -37,6 +39,8 @@
 #include "ime_pinyin.h"
 #include "unicode.h"
 #include "faultlab.h"
+#include "sgds.h"
+#include "gpu.h"
 #include "gpu.h"
 #include "vbe.h"
 #include "blk.h"
@@ -804,11 +808,13 @@ static const char *help_text[] = {
     "  svctest                         Service supervisor self-test (crash + restart)",
     "  schedtest                       Preemptive multiprocess test (spin/talk/crash)",
     "  smpusertest                     Run user processes on all CPU cores (Phase 10)",
+    "  a11y [sticky|filter|mousekeys] [on|off]   Accessibility input switches",
     "  guibench [n]                    Measure VBE present latency (full frame + rect)",
     "  ttybench [n]                    Measure text output cost (n lines)",
     "  winbench [n]                    Redraw an open window n times (timed)",
     "  dragbench [n]                   Simulate window drag n steps (timed)",
     "  ttyfont [smooth|bitmap]         Switch terminal glyph path",
+    "  slyzver                         About SaylterOS (winver style)",
     "  serial [on|off]                 Toggle COM1 mirroring of screen output",
     "  runexe [path]                   Run a Windows PE64 program (no path = embedded demo)",
     "  sfc status                      Show system version and repair source",
@@ -821,6 +827,7 @@ static const char *help_text[] = {
     "  curl [-iIvs] [-A ua] [-m sec] <url>   HTTP/1.1 GET with a custom User-Agent",
     "  ping <host> [count]             ICMP echo test (default 4 packets)",
     "  nslookup <host>                 Resolve an A record through DNS",
+    "  selftest [full|list]            Run kernel self-tests, print [SELFTEST] verdict",
     0
 };
 
@@ -1080,6 +1087,8 @@ static void readline(char *buf, int maxlen, uint16_t prompt_x) {
         if (c == 0) {
             /* 空闲等待时驱动光标闪烁 */
             tty_tick();
+            /* 调度器统计打点：tick 通路、切换与抢占次数。 */
+            sched_poll();
             /* 排空 ACPICA 的延迟调用（notify / GPE 后续处理） */
             acpica_drain_deferred();
             /* ring3 常驻服务：命令行空闲时给它们一个时间片，崩溃由
@@ -1385,10 +1394,10 @@ static int levenshtein(const char *a, const char *b) {
 
 static const char *builtin_cmds[] = {
     "help","min","clear","cls","echo","dir","ls","pwd","cd","run","ask","dd","remove",
-    "mkdir","rmdir","rm","del","df","nano","edit","vizcormin","app","cat","run","bg","kill","gui","ime","version","uname","systeminfo","whoami","date","mem","linktest",
+    "mkdir","rmdir","rm","del","df","nano","edit","vizcormin","app","cat","run","bg","kill","gui","ime","version","uname","systeminfo","whoami","date","mem","a11y","linktest",
     "reboot","poweroff","shutdown","halt","acpi","powercfg","bootmode","mouse","ps","smp","cpu",
     "useradd","passwd","su","logout","chmod","chown",
-    "proc","procselftest","usertest","fdtest","ring3test","svc","svctest","vfs","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","serial","runexe","sfc",
+    "proc","procselftest","usertest","fdtest","ring3test","svc","svctest","vfs","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","slyzver","serial","runexe","sfc",
     "ip","ifconfig","curl","ping","nslookup", 0
 };
 
@@ -1518,13 +1527,21 @@ static void print_dir_entry(const struct SlyzDirEntry *ent) {
     char mode_str[11];
     format_mode_string(mode_str, mode,
                        ent->type == SLYZFS_DIR_DIR ? 1 : 0);
+
+    /* 只读标记：文件没有任何写位（如许可证的 0444）时在名字后加 [R]，
+     * 对应 Windows 的 FILE_ATTRIBUTE_READONLY。目录不标，避免噪声。
+     * 只读本身由 SlyzFS 的 open("w") 权限检查强制，这里只是可见性。 */
+    const char *ro = ((mode & 0222u) == 0u && ent->type != SLYZFS_DIR_DIR)
+                         ? "  [R]" : "";
+
     /* 注意：printk 的 vsprintf 不支持 %6u 这类宽度修饰符，
      * 写成 %6u 会让它不消费对应的可变参数，导致后续 %s 参数错位、名字乱码。 */
-    printk("  %s  %u  %u  %s\n",
+    printk("  %s  %u  %u  %s%s\n",
            mode_str,
            (unsigned int)ent->uid,
            (unsigned int)ent->size,
-           ent->name);
+           ent->name,
+           ro);
 }
 
 /* dir / ls —— 列出指定目录（缺省为当前工作目录）。
@@ -2515,10 +2532,11 @@ static int slyz_console_read_line(const char *prompt, char *out, int cap) {
     if (!out || cap <= 0) return 0;
     if (prompt && *prompt) printk("%s", prompt);
 
-    /* SLYZ 任务第一次被 task_switch 恢复时 IF=0，键盘 IRQ 不会进入。
-     * 这里让出一次：切回本任务后 task_yield 会执行 sti。
-     * 之后必须忙等轮询，不能持续 yield —— shell 的 task_wait 有
-     * 100 万次让出上限，长时间等待会把它提前放回提示符抢键盘。 */
+    /* 抢占式调度下新任务的 iret 帧里 IF=1，被切回来时中断是开的，
+     * 这里让出一次只是把 CPU 让给别人，顺带确认调度器可重入。
+     * 之后必须忙等轮询 kb_read_char，不能持续 yield —— shell 的
+     * task_wait 有 100 万次让出上限，长时间等待会把它提前放回
+     * 提示符抢键盘。 */
     task_yield();
 
     for (;;) {
@@ -2871,7 +2889,7 @@ static int try_run_slyz_by_name(const char *name) {
             return 2;
         }
 
-        uint8_t *buf = (uint8_t *)kmalloc(ent.size + 1);
+        uint8_t *buf = (uint8_t *)kmalloc_tag(ent.size + 1, "shell-file");
         if (!buf) {
             printk("run: out of memory for image\n");
             return 2;
@@ -3131,8 +3149,8 @@ static int shell_list_path(const char *path, struct SlyzDirEntry *out, int max) 
 
     if (!out || max <= 0) return -1;
 
-    tmp = (struct VfsDirEntry *)kmalloc(
-        (uint32_t)(sizeof(struct VfsDirEntry) * (uint32_t)max));
+    tmp = (struct VfsDirEntry *)kmalloc_tag(
+        (uint32_t)(sizeof(struct VfsDirEntry) * (uint32_t)max), "shell-dir");
     if (!tmp) return -1;
 
     n = vfs_list(path, tmp, max);
@@ -3602,7 +3620,9 @@ static void shell_enter_gui(void) {
     gui_set_boot_start(0);
     gui_main();
 
-    /* 返回 TTY：图形像素不能残留在终端区域，重新初始化后清屏 */
+    /* 返回 TTY：必须先解除 GUI 独占，否则 tty_clear 会被拦住，
+     * 终端区域会残留上一次图形会话的像素。 */
+    tty_set_gui_exclusive(0);
     vbe_init();
     tty_clear();
     printk("[GUI] returned to shell\n");
@@ -3610,6 +3630,47 @@ static void shell_enter_gui(void) {
 #endif
 static void cmd_version(void) { printk("SaylterOS v" SAYLTER_VERSION " (TTY shell)\n"); }
 static void cmd_uname(void)   { printk("SaylterOS x86_64 64-bit long mode\n"); }
+
+/* slyz_ver_info_text 由 slyz3_tty.c 导出：TTY 与 GUI 共用同一份文案。 */
+extern int slyz_ver_info_text(int key, char *out, int cap);
+
+/* slyzver：winver 风格的版本信息（TTY 版）。
+ *
+ * 版式对齐 Windows 的 winver：产品名、分隔线、版本与内部构建号、
+ * 版权、许可声明、许可用户。文案本身来自 slyz_ver_info_text，
+ * 与 GUI 版完全同源，换工作树变种时只需改 saylter_version.h。 */
+static void cmd_slyzver(const char *args) {
+    (void)args;
+
+    char product[64];
+    char version[64];
+    char build[64];
+    char copyright[160];
+    char note[384];
+
+    slyz_ver_info_text(SLE_VER_PRODUCT, product, (int)sizeof(product));
+    slyz_ver_info_text(SLE_VER_VERSION, version, (int)sizeof(version));
+    slyz_ver_info_text(SLE_VER_BUILD_NUMBER, build, (int)sizeof(build));
+    slyz_ver_info_text(SLE_VER_COPYRIGHT, copyright, (int)sizeof(copyright));
+    slyz_ver_info_text(SLE_VER_LICENSE_NOTE, note, (int)sizeof(note));
+
+    printk("\n");
+    printk("  %s\n", product);
+    printk("  ------------------------------------------------------------\n");
+    printk("  版本 %s (内部版本 %s)\n", version, build);
+    printk("\n");
+    printk("  %s\n", copyright);
+    printk("\n");
+    printk("  %s\n", note);
+    printk("\n");
+    printk("  根据 SaylterOS 软件许可条款，许可以下用户使用本产品：\n");
+    printk("\n");
+    printk("      个人使用\n");
+    printk("      个人组织\n");
+    printk("\n");
+    printk("  完整条款见 system\\docs\\license.txt（只读，GPL-3.0-Only）\n");
+    printk("\n");
+}
 
 /* 中文与输入法自检：一次跑完 UTF-8 输出、字库覆盖与候选数据三个环节，
  * 装机现场不需要输入法也能确认中文链路是否正常。 */
@@ -3679,6 +3740,207 @@ static void cmd_mem(void) {
            (unsigned int)task_count_alive(), (unsigned int)task_total_used());
 }
 
+/* ---- SGDS：Saylter Graphics Display Subsystem ----
+ *   sgds              状态快照（后端、状态机、扫描输出、显存预算）
+ *   sgds stats        计数与耗时
+ *   sgds bench        多脏矩形基准：逐条提交 vs 批处理提交
+ *   sgds reset        拆解后端并降级到 CPU（等价于 off）
+ *   sgds off          同上；保留两个词是为了和 gpu off 的习惯对齐
+ *
+ * 骨架阶段 sgds_ready() 恒为 0，输出里会明确写 "not implemented"，
+ * 不给出"看起来能用"的假象。 */
+static void cmd_sgds(const char *args) {
+    char work[64];
+    char *p;
+    char *tok;
+
+    cmd_strncpy(work, args ? args : "", sizeof(work));
+    p = work;
+    while (*p == ' ' || *p == '\t') p++;
+    tok = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    if (*p) *p++ = '\0';
+    while (*p == ' ' || *p == '\t') p++;
+
+    if (cmd_strcmp(tok, "bench") == 0) {
+        uint32_t frames = 30;
+        uint32_t rects = 8;
+        gpu_bench_result_t plain;
+        gpu_bench_result_t batched;
+
+        if (*p) {
+            char *sep = p;
+            while (*sep && *sep != ' ' && *sep != '\t') sep++;
+            if (*sep) *sep++ = '\0';
+            if (!parse_u32(p, &frames) || frames < 1 || frames > 300) {
+                printk("sgds: usage: sgds bench [frames 1..300] [rects 1..16]\n");
+                return;
+            }
+            p = sep;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p) {
+                sep = p;
+                while (*sep && *sep != ' ' && *sep != '\t') sep++;
+                if (*sep) *sep = '\0';
+                if (!parse_u32(p, &rects) || rects < 1 || rects > 16) {
+                    printk("sgds: usage: sgds bench [frames 1..300] [rects 1..16]\n");
+                    return;
+                }
+            }
+        }
+
+        for (uint32_t i = 0; i < sizeof(plain); i++) {
+            ((uint8_t *)&plain)[i] = 0;
+            ((uint8_t *)&batched)[i] = 0;
+        }
+
+        if (gpu_bench_batch((int)frames, (int)rects, &plain, &batched) != 0) {
+            printk("sgds: batch benchmark needs a working virtio backend\n");
+            return;
+        }
+        if (plain.frames == 0 || batched.frames == 0) {
+            printk("sgds: benchmark incomplete\n");
+            return;
+        }
+
+        uint32_t pa = plain.total_us / plain.frames;
+        uint32_t ba = batched.total_us / batched.frames;
+
+        printk("SGDS batch benchmark: %u rects x %u frames\n",
+               (unsigned)rects, (unsigned)frames);
+        printk("  per-rect submit : avg %u us  min %u  max %u  hit %u/%u\n",
+               (unsigned)pa, (unsigned)plain.min_us, (unsigned)plain.max_us,
+               (unsigned)plain.hit, (unsigned)plain.frames);
+        printk("  batched frame   : avg %u us  min %u  max %u  hit %u/%u\n",
+               (unsigned)ba, (unsigned)batched.min_us, (unsigned)batched.max_us,
+               (unsigned)batched.hit, (unsigned)batched.frames);
+        if (pa > 0 && ba < pa) {
+            printk("  speedup         : %u%% saved (batched = %u%% of plain)\n",
+                   (unsigned)((pa - ba) * 100u / pa),
+                   (unsigned)(ba * 100u / pa));
+        } else {
+            printk("  verdict         : no gain, host latency dominates\n");
+        }
+        return;
+    }
+
+    if (cmd_strcmp(tok, "stats") == 0) {
+        struct sgds_status st;
+
+        sgds_status(&st);
+        /* 计数在骨架阶段恒为 0。这里只打印低 32 位：完整 64 位值由
+         * libsgds 通过结构体读取，shell 是概览入口，不承担精确统计。 */
+        printk("SGDS statistics\n");
+        printk("  state      : %s\n", sgds_state_name(st.state));
+        printk("  objects    : queues %u, contexts %u, allocs %u\n",
+               (unsigned)st.queues, (unsigned)st.contexts, (unsigned)st.allocs);
+        printk("  traffic    : submits %u, flips %u, fallbacks %u\n",
+               (unsigned)(uint32_t)st.submits, (unsigned)(uint32_t)st.flips,
+               (unsigned)st.fallbacks);
+        printk("  latency_us : submit %u, flip %u, wait %u\n",
+               (unsigned)(uint32_t)st.submit_us, (unsigned)(uint32_t)st.flip_us,
+               (unsigned)(uint32_t)st.waits_us);
+        printk("  recovery   : timeouts %u, resets %u, last_error %d\n",
+               (unsigned)st.timeouts, (unsigned)st.resets,
+               (int)(int32_t)st.last_error);
+        if (st.err[0]) printk("  note       : %s\n", st.err);
+        return;
+    }
+
+    if (cmd_strcmp(tok, "reset") == 0 || cmd_strcmp(tok, "off") == 0) {
+        int32_t rc = sgds_reset(0, 0);
+
+        if (rc == 0) {
+            printk("sgds: backend torn down, CPU rendering active\n");
+        } else {
+            printk("sgds: reset failed (%d)\n", (int)rc);
+        }
+        return;
+    }
+
+    if (*tok && cmd_strcmp(tok, "status") != 0) {
+        printk("sgds: usage: sgds [status|stats|bench|reset|off]\n");
+        return;
+    }
+
+    {
+        struct sgds_query q;
+
+        sgds_query(&q);
+        printk("SGDS - Saylter Graphics Display Subsystem\n");
+        printk("  abi        : %u.%u (0x%x)\n",
+               (unsigned)(q.abi_version >> 16),
+               (unsigned)(q.abi_version & 0xFFFFu),
+               (unsigned)q.abi_version);
+        printk("  backend    : %s (%u)\n",
+               q.backend_name[0] ? q.backend_name : "none",
+               (unsigned)q.backend);
+        printk("  state      : %s\n", sgds_state_name(q.state));
+        printk("  adapters   : %u   engines: 0x%x\n",
+               (unsigned)q.adapter_count, (unsigned)q.engines);
+        printk("  scanout    : %ux%u, count %u, format %u\n",
+               (unsigned)q.scanout_w, (unsigned)q.scanout_h,
+               (unsigned)q.scanout_count, (unsigned)q.scanout_format);
+        printk("  memory     : local %u, system %u, used %u\n",
+               (unsigned)q.local_bytes, (unsigned)q.system_bytes,
+               (unsigned)q.exhausted_bytes);
+        printk("  submit     : %s\n",
+               sgds_ready() ? "available" : "not implemented (skeleton)");
+        if (q.err[0]) printk("  note       : %s\n", q.err);
+    }
+}
+
+/* ---- a11y：无障碍输入开关 ----
+ *   a11y                      显示三项状态
+ *   a11y sticky   on|off      粘滞键（默认触发：连按 6 次 Shift）
+ *   a11y filter   on|off      筛选键（默认触发：按住 Shift 7 秒）
+ *   a11y mousekeys on|off     鼠键（默认触发：Alt+Shift+NumLock）
+ * GUI 里通过确认框开启；TTY 里用这条命令。 */
+static void cmd_a11y(const char *args) {
+    char work[64];
+    cmd_strncpy(work, (args && *args) ? args : "", sizeof(work));
+
+    char *p = work;
+    while (*p == ' ' || *p == '\t') p++;
+
+    if (!*p) {
+        printk("accessibility input:\n");
+        printk("  sticky    : %s   (tap Shift 6x)\n",
+               a11y_sticky() ? "ON" : "off");
+        printk("  filter    : %s   (hold Shift 7s)\n",
+               a11y_filter() ? "ON" : "off");
+        printk("  mousekeys : %s   (Alt+Shift+NumLock)\n",
+               a11y_mousekeys() ? "ON" : "off");
+        return;
+    }
+
+    char *tok = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    if (*p) *p++ = '\0';
+    while (*p == ' ' || *p == '\t') p++;
+
+    int on = -1;
+    if (cmd_strcmp(p, "on") == 0) on = 1;
+    else if (cmd_strcmp(p, "off") == 0) on = 0;
+    else if (*p) {
+        printk("a11y: use 'on' or 'off'\n");
+        return;
+    }
+
+    if (cmd_strcmp(tok, "sticky") == 0) {
+        if (on < 0) printk("sticky: %s\n", a11y_sticky() ? "ON" : "off");
+        else { a11y_set_sticky(on); printk("sticky: %s\n", on ? "ON" : "off"); }
+    } else if (cmd_strcmp(tok, "filter") == 0) {
+        if (on < 0) printk("filter: %s\n", a11y_filter() ? "ON" : "off");
+        else { a11y_set_filter(on); printk("filter: %s\n", on ? "ON" : "off"); }
+    } else if (cmd_strcmp(tok, "mousekeys") == 0) {
+        if (on < 0) printk("mousekeys: %s\n", a11y_mousekeys() ? "ON" : "off");
+        else { a11y_set_mousekeys(on); printk("mousekeys: %s\n", on ? "ON" : "off"); }
+    } else {
+        printk("usage: a11y [sticky|filter|mousekeys] [on|off]\n");
+    }
+}
+
 /* ---- 系统信息 ----
  * 真机 UEFI 兼容性排查入口：区分 BIOS/UEFI 引导、显示模式与磁盘后端。
  * 0x7DBC 由 bootx64 在跳到内核前写入 1；BIOS 路径保持 0。 */
@@ -3719,15 +3981,129 @@ static void cmd_systeminfo(void) {
     printk("  Secure Boot: unsigned BOOTX64.EFI requires Secure Boot disabled\n");
 }
 
-/* ---- GPU 状态 ----
- * 真机调试用：确认探测到的设备、GGTT 地址、自测结果和累计搬运量。
- * 状态为 fallback 时全部渲染走 CPU，功能不受影响。 */
-static void cmd_gpu(void) {
+/* ---- GPU 状态 / 基准 / 强制降级 ----
+ * 真机与虚拟机调试用：确认当前后端、队列/资源状态、累计搬运量与
+ * 最近一次失败原因。状态为 CPU fallback 时全部渲染走 CPU，功能
+ * 不受影响。
+ *
+ *   gpu            状态
+ *   gpu bench [N]  两条路径各跑 N 帧（默认 60），输出平均/最小/最大耗时
+ *   gpu off        强制禁用后端，验证 CPU 回退与画面完整性
+ */
+static void gpu_bench_line(const char *label, int use_gpu, int frames,
+                           gpu_bench_result_t *keep) {
+    gpu_bench_result_t r;
+    if (gpu_bench(use_gpu, frames, &r) != 0) {
+        printk("  %s: unavailable\n", label);
+        return;
+    }
+    if (keep) {
+        *keep = r;
+    }
+    uint32_t avg = r.frames ? (r.total_us / r.frames) : 0;
+    printk("  %s: avg %u us  min %u us  max %u us  "
+           "%u/%u frames on path\n",
+           label, (unsigned int)avg, (unsigned int)r.min_us,
+           (unsigned int)r.max_us, (unsigned int)r.hit,
+           (unsigned int)r.frames);
+}
+
+static void cmd_gpu(const char *args) {
+    char work[64];
+    cmd_strncpy(work, args ? args : "", sizeof(work));
+
+    char *p = work;
+    while (*p == ' ' || *p == '\t') p++;
+    char *tok = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    if (*p) *p++ = '\0';
+    while (*p == ' ' || *p == '\t') p++;
+
     gpu_info_t gi;
     gpu_get_info(&gi);
 
+    /* ---- gpu bench [frames] ---- */
+    if (cmd_strcmp(tok, "bench") == 0) {
+        uint32_t frames = 60;
+        if (*p) {
+            uint32_t parsed = 0;
+            if (!parse_u32(p, &parsed) || parsed < 1 || parsed > 600) {
+                printk("gpu: usage: gpu bench [1..600]\n");
+                return;
+            }
+            frames = parsed;
+        }
+        if (!vbe_is_enabled()) {
+            printk("gpu: no framebuffer, benchmark unavailable\n");
+            return;
+        }
+
+        printk("GPU benchmark: %ux%u full-screen blit, %u frames\n",
+               (unsigned int)vbe_current.width,
+               (unsigned int)vbe_current.height,
+               (unsigned int)frames);
+
+        gpu_bench_result_t cpu_r;
+        gpu_bench_result_t gpu_r;
+        for (uint32_t i = 0; i < sizeof(cpu_r); i++) {
+            ((uint8_t *)&cpu_r)[i] = 0;
+            ((uint8_t *)&gpu_r)[i] = 0;
+        }
+
+        gpu_bench_line("CPU path", 0, (int)frames, &cpu_r);
+        gpu_bench_line("GPU path", 1, (int)frames, &gpu_r);
+
+        if (cpu_r.frames == 0 || gpu_r.frames == 0) {
+            printk("verdict: benchmark incomplete\n");
+            return;
+        }
+        uint32_t cpu_avg = cpu_r.total_us / cpu_r.frames;
+        uint32_t gpu_avg = gpu_r.total_us / gpu_r.frames;
+
+        if (gpu_r.hit == 0) {
+            printk("verdict: GPU path unavailable, CPU rendering stays\n");
+        } else if (gpu_avg < cpu_avg) {
+            uint32_t pct = cpu_avg ? (uint32_t)(((uint64_t)gpu_avg * 100u) / cpu_avg) : 0;
+            printk("verdict: GPU faster (%u%% of CPU time), keep backend\n",
+                   (unsigned int)pct);
+        } else {
+            printk("verdict: GPU slower than CPU, prefer CPU path\n");
+        }
+        return;
+    }
+
+    /* ---- gpu off ---- */
+    if (cmd_strcmp(tok, "off") == 0) {
+        if (!gpu_ready()) {
+            printk("gpu: already on CPU path\n");
+            return;
+        }
+        if (gpu_scanout_active()) {
+            /* virtio-vga 一旦 SET_SCANOUT 就无法回到 VGA 兼容模式，
+             * 在线禁用会让屏幕停在 "display output is not active"。
+             * 这里拒绝操作并说明恢复方式，而不是把画面弄黑。 */
+            printk("gpu: display is owned by virtio-gpu, cannot return to "
+                   "VGA online\n");
+            printk("gpu: reboot to run on the CPU path; backend stays active\n");
+            return;
+        }
+        gpu_shutdown();
+        printk("gpu: backend disabled, CPU rendering active\n");
+        return;
+    }
+
+    if (*tok) {
+        printk("gpu: usage: gpu | gpu bench [1..600] | gpu off\n");
+        return;
+    }
+
+    /* ---- 状态 ---- */
     if (!gi.present) {
-        printk("GPU: no supported Intel display device (CPU rendering)\n");
+        if (gi.err[0]) {
+            printk("GPU: CPU rendering (%s)\n", gi.err);
+        } else {
+            printk("GPU: no supported display device (CPU rendering)\n");
+        }
         return;
     }
 
@@ -3735,18 +4111,60 @@ static void cmd_gpu(void) {
            gpu_type_name(), (unsigned int)gi.bus, (unsigned int)gi.slot,
            (unsigned int)gi.func, (unsigned int)gi.vendor,
            (unsigned int)gi.device);
+
+    if (gi.backend == GPU_BACKEND_VIRTIO) {
+        printk("  state     : %s\n",
+               gi.ready ? "virtio 2D acceleration" : "CPU fallback");
+        printk("  bar       : 0x%x  common 0x%x notify 0x%x device 0x%x\n",
+               (unsigned int)gi.mmio_phys, (unsigned int)gi.vq_common,
+               (unsigned int)gi.vq_notify, (unsigned int)gi.vq_device);
+        printk("  queue     : %u entries, notify off %u x %u\n",
+               (unsigned int)gi.vq_size, (unsigned int)gi.vq_notify_off,
+               (unsigned int)gi.vq_notify_mult);
+        printk("  resource  : %u  scanout %ux%u  display %ux%u %s\n",
+               (unsigned int)gi.resource_id,
+               (unsigned int)gi.scanout_w, (unsigned int)gi.scanout_h,
+               (unsigned int)gi.display_w, (unsigned int)gi.display_h,
+               gi.display_on ? "enabled" : "disabled");
+        printk("  traffic   : %u blits, %u bytes, %u fences\n",
+               (unsigned int)gi.blits, (unsigned int)gi.bytes_copied,
+               (unsigned int)gi.fences);
+        /* 批处理计数是"实际渲染是否走批处理"的唯一硬证据：
+         * 只在 bench 里跑出来的数字不算数，桌面跑一会儿再看这里增长。 */
+        printk("  batch     : %u flushes, %u cmds\n",
+               (unsigned int)gi.batch_flushes, (unsigned int)gi.batch_cmds);
+        printk("  errors    : %u timeouts, %u device errors\n",
+               (unsigned int)gi.timeouts, (unsigned int)gi.errors);
+        if (gi.err[0]) {
+            printk("  last error: %s\n", gi.err);
+        }
+        return;
+    }
+
     printk("  state     : %s\n",
            gi.ready ? "blitter acceleration" : "CPU fallback");
+    printk("  device    : gen %s, pte %u bytes, bar %u KB\n",
+           gpu_gen_label(gi.gen), (unsigned int)gi.pte_bytes,
+           (unsigned int)(gi.bar_bytes / 1024u));
+    printk("  ggtt      : base 0x%x, %u entries\n",
+           (unsigned int)gi.ggtt_base, (unsigned int)gi.ggtt_entries);
+    printk("  forcewake : set 0x%x ack 0x%x\n",
+           (unsigned int)gi.fw_set, (unsigned int)gi.fw_ack);
     printk("  mmio      : 0x%x   lfb: 0x%x (gpu va 0x%x)\n",
-           gi.mmio_phys, gi.lfb_phys, gi.lfb_gpu_va);
+           (unsigned int)gi.mmio_phys, (unsigned int)gi.lfb_phys,
+           (unsigned int)gi.lfb_gpu_va);
     printk("  backbuffer: %u pages @ gpu va 0x%x\n",
-           gi.bb_pages, gi.bb_gpu_va);
+           (unsigned int)gi.bb_pages, (unsigned int)gi.bb_gpu_va);
     printk("  ring      : %u KB @ gpu va 0x%x\n",
-           gi.ring_size / 1024u, gi.ring_gpu_va);
+           (unsigned int)(gi.ring_size / 1024u), (unsigned int)gi.ring_gpu_va);
     printk("  cache     : mtrr=%d pat=%d wc=%d\n",
            gi.mtrr_type, gi.pat_ok, gi.wc_enabled);
-    printk("  traffic   : %u blits, %u bytes, %u timeouts\n",
-           gi.blits, gi.bytes_copied, gi.timeouts);
+    printk("  traffic   : %u blits, %u bytes, %u timeouts, %u errors\n",
+           (unsigned int)gi.blits, (unsigned int)gi.bytes_copied,
+           (unsigned int)gi.timeouts, (unsigned int)gi.errors);
+    if (gi.err[0]) {
+        printk("  last note : %s\n", gi.err);
+    }
 }
 
 /* ---- 虚拟内存 / 分页 / swap ----
@@ -3842,6 +4260,117 @@ static void cmd_fdtest(const char *args) {
 static void cmd_ring3test(const char *args) {
     (void)args;
     process_ring3_selftest();
+}
+
+extern void kserial_puts(const char *s);
+
+/* ============================================================
+ * selftest：一键回归判定器
+ * ------------------------------------------------------------
+ * 存在的理由只有一个：换地基之前必须有一个可重复的"楼还站着"
+ * 判定。它只调用内核自带的自检用例，不执行 reboot / poweroff /
+ * dd / rm / kill 这类会改变系统状态的命令，也不创建 GUI 窗口。
+ *
+ *   selftest          默认集合：进程隔离、句柄隔离、ring3 能力、
+ *                     服务监管
+ *   selftest full     追加多核调度与 ring3 崩溃演练
+ *   selftest unsafe   追加动态链接自测（当前会让内核 #GP，仅诊断用）
+ *   selftest list     只列用例，不执行
+ *
+ * 约定：用例返回 1 = 通过，0 = 失败；输出行统一以 "[SELFTEST]"
+ * 开头，宿主脚本据此判定，不需要解析人类可读文本。
+ *
+ * 为什么 user 用例默认不跑：它会故意触发野指针，串口里必然出现
+ * "[PROC] user fault"。那是预期日志，混进日常回归会让人误判。
+ * 只有明确要验证"崩溃只杀进程、不带走内核"时才用 full。
+ * ============================================================ */
+
+struct SelfTestItem {
+    const char *name;
+    int       (*fn)(void);
+    int         full_only;
+};
+
+static void cmd_selftest(const char *args) {
+    static const struct SelfTestItem items[] = {
+        { "proc",    process_selftest,         0 },
+        { "fd",      process_fd_selftest,      0 },
+        { "ring3",   process_ring3_selftest,   0 },
+        { "service", process_service_selftest, 0 },
+        { "smp",     process_smp_selftest,     1 }
+    };
+    const int total = (int)(sizeof(items) / sizeof(items[0]));
+    int full = 0;
+    int unsafe = 0;
+    int pass = 0;
+    int fail = 0;
+
+    if (args) {
+        while (*args == ' ' || *args == '\t') args++;
+    }
+    if (args && *args) {
+        if (cmd_strcmp(args, "full") == 0) {
+            full = 1;
+        } else if (cmd_strcmp(args, "unsafe") == 0) {
+            unsafe = 1;
+        } else if (cmd_strcmp(args, "list") == 0) {
+            printk("[SELFTEST] cases:\n");
+            for (int i = 0; i < total; i++) {
+                printk("  %s%s\n", items[i].name,
+                       items[i].full_only ? "  (full only)" : "");
+            }
+            printk("  user  (full only, expects a user fault)\n");
+            printk("  link  (unsafe only, currently triggers a kernel #GP)\n");
+            return;
+        } else {
+            printk("selftest: usage: selftest [full|list|unsafe]\n");
+            return;
+        }
+    }
+
+    printk("[SELFTEST] begin (%s set)\n", full ? "full" : "default");
+
+    for (int i = 0; i < total; i++) {
+        if (items[i].full_only && !full) continue;
+        printk("[SELFTEST] case %s ...\n", items[i].name);
+        if (items[i].fn()) {
+            pass++;
+            printk("[SELFTEST] %s PASS\n", items[i].name);
+        } else {
+            fail++;
+            printk("[SELFTEST] %s FAIL\n", items[i].name);
+        }
+    }
+
+    if (full) {
+        /* 野指针演练：只要还能接着打印下一行，就说明内核没被带走。
+         * 退出码的绝对值不重要——重要的是它确实异常退出了。 */
+        int code = process_run_usertest();
+        pass++;
+        printk("[SELFTEST] user DONE exit=%d kernel alive\n", code);
+    }
+
+    if (unsafe) {
+        /* 动态链接自测会真正跳进被映射的模块。当前 demo.slyzd 在跳转时
+         * 触发内核 #GP（实测 rip=0xF2F000D4），属于链接器的地址/重定位
+         * 缺陷，与调度无关。因此它默认不跑、full 也不跑，只有显式
+         * unsafe 才执行——回归套件不能自己把内核点着。 */
+        printk("[SELFTEST] WARNING: link case may BSOD the kernel\n");
+        printk("[SELFTEST] case link ...\n");
+        if (slys_link_selftest()) {
+            pass++;
+            printk("[SELFTEST] link PASS\n");
+        } else {
+            fail++;
+            printk("[SELFTEST] link FAIL\n");
+        }
+    }
+
+    printk("[SELFTEST] summary: %d passed, %d failed\n", pass, fail);
+    printk("[SELFTEST] RESULT %s\n", fail == 0 ? "PASS" : "FAIL");
+    /* 屏幕输出可能被 GUI 独占锁吞掉，最终结论必须独立走串口。 */
+    kserial_puts(fail == 0 ? "[SELFTEST] RESULT PASS\r\n"
+                           : "[SELFTEST] RESULT FAIL\r\n");
 }
 
 static const char *svc_state_name(int state) {
@@ -4191,7 +4720,7 @@ static int shell_pe_wants_window(const char *path) {
 
     void *fh = vfs_open(path, "r");
     if (!fh) return 0;
-    uint8_t *buf = (uint8_t *)kmalloc(ent.size);
+    uint8_t *buf = (uint8_t *)kmalloc_tag(ent.size, "shell-file");
     if (!buf) {
         vfs_close(fh);
         return 0;
@@ -4204,7 +4733,16 @@ static int shell_pe_wants_window(const char *path) {
     }
     vfs_close(fh);
 
-    int wants = (got > 0) ? pe_imports_dll(buf, got, "USER32.dll") : 0;
+    /* 两种图形程序都交给桌面托管：
+     *   "MZ" 开头 = Windows PE，带 USER32 导入就说明要窗口；
+     *   其余 = 原生 ring3 扁平镜像（链接在 USER_BASE），本身就是
+     *          图形程序，直接进窗口宿主。 */
+    int wants = 0;
+    if (got >= 2u && buf[0] == 'M' && buf[1] == 'Z') {
+        wants = pe_imports_dll(buf, got, "USER32.dll");
+    } else if (got > 0) {
+        wants = 1;
+    }
     kfree(buf);
     return wants;
 }
@@ -4907,7 +5445,9 @@ static int exec_cmd(const char *cmd, char *args) {
     else if (cmd_strcmp(cmd, "whoami") == 0) cmd_whoami();
     else if (cmd_strcmp(cmd, "date") == 0)  cmd_date();
     else if (cmd_strcmp(cmd, "mem") == 0)   cmd_mem();
-    else if (cmd_strcmp(cmd, "gpu") == 0)   cmd_gpu();
+    else if (cmd_strcmp(cmd, "a11y") == 0)  cmd_a11y(args);
+    else if (cmd_strcmp(cmd, "gpu") == 0)   cmd_gpu(args);
+    else if (cmd_strcmp(cmd, "sgds") == 0)  cmd_sgds(args);
     else if (cmd_strcmp(cmd, "linktest") == 0) {
         printk("[LINK] dynamic linking self-test\n");
         if (slys_link_selftest()) {
@@ -4940,6 +5480,7 @@ static int exec_cmd(const char *cmd, char *args) {
     else if (cmd_strcmp(cmd, "usertest") == 0) cmd_usertest(args);
     else if (cmd_strcmp(cmd, "fdtest") == 0) cmd_fdtest(args);
     else if (cmd_strcmp(cmd, "ring3test") == 0) cmd_ring3test(args);
+    else if (cmd_strcmp(cmd, "selftest") == 0) cmd_selftest(args);
     else if (cmd_strcmp(cmd, "svc") == 0) cmd_svc(args);
     else if (cmd_strcmp(cmd, "svctest") == 0) cmd_svctest(args);
     else if (cmd_strcmp(cmd, "vfs") == 0) cmd_vfs(args);
@@ -4951,6 +5492,7 @@ static int exec_cmd(const char *cmd, char *args) {
     else if (cmd_strcmp(cmd, "winbench") == 0)  cmd_winbench(args);
     else if (cmd_strcmp(cmd, "dragbench") == 0) cmd_dragbench(args);
     else if (cmd_strcmp(cmd, "ttyfont") == 0)  cmd_ttyfont(args);
+    else if (cmd_strcmp(cmd, "slyzver") == 0)  cmd_slyzver(args);
     else if (cmd_strcmp(cmd, "serial") == 0)   cmd_serial(args);
     else if (cmd_strcmp(cmd, "runexe") == 0)   cmd_runexe(args);
     else if (cmd_strcmp(cmd, "sfc") == 0)      sfc_command(args);
@@ -5039,6 +5581,10 @@ void shell_main(void) {
      * 脚本执行都可能申请内存或依赖任务上下文。 */
     mem_init();
     task_init();
+    /* 任务表就绪后再启动抢占：sched_init 把 PIT 改成 1 kHz 并注册
+     * 中断回调，从这一刻起时间片开始计时。放在 task_init 之前会让
+     * 最前面的 tick 落到"还没有任务"的窗口里，统计少一截。 */
+    sched_init();
     /* CPU 特性必须尽早检测：SSE 使能与用户进程的 FXSAVE 依赖它。 */
     cpu_init();
     ime_init();
@@ -5244,6 +5790,8 @@ void shell_main(void) {
         tty_clear();
         gui_set_boot_start(1);
         gui_main();
+        /* 退出图形会话：先解除独占，tty_clear 才会真正执行 */
+        tty_set_gui_exclusive(0);
         tty_clear();
     }
 

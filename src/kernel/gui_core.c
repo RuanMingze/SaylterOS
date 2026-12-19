@@ -3,6 +3,7 @@
 #include "gui_internal.h"
 #include "slyz.h"
 #include "imgcodec.h"
+#include "a11y.h"
 
 int gW = 0;
 int gH = 0;
@@ -587,6 +588,35 @@ void gui_mouse_update(void) {
 
         if (!g_mdown && was_down) g_mreleased = 1;
     }
+
+    /* ---- 无障碍鼠标键：小键盘驱动指针 ----
+     * 位移与按键边沿都合成到同一组状态里，桌面、窗口、应用看到的
+     * 事件与真实鼠标完全一致，不需要任何上层特判。 */
+    {
+        int mk_dx = 0;
+        int mk_dy = 0;
+        int mk_btn = 0;
+        a11y_mousekeys_tick(net_now_ms(), &mk_dx, &mk_dy, &mk_btn);
+
+        if (mk_dx != 0 || mk_dy != 0) {
+            g_mx += mk_dx;
+            g_my += mk_dy;
+            if (g_mx < 0) g_mx = 0;
+            if (g_my < 0) g_my = 0;
+            if (g_mx > gW - GUI_CURSOR_W) g_mx = gW - GUI_CURSOR_W;
+            if (g_my > gH - GUI_CURSOR_H) g_my = gH - GUI_CURSOR_H;
+            g_mmoved = 1;
+        }
+
+        if (mk_btn & 1) {
+            g_mdown = 1;
+            g_mclicked = 1;
+        }
+        if (mk_btn & 2) {
+            g_mdown = 0;
+            g_mreleased = 1;
+        }
+    }
 }
 
 /* ============================================================
@@ -659,7 +689,7 @@ static char g_kbd_ring[32];
 static int  g_kbd_head;
 static int  g_kbd_tail;
 
-char gui_keyboard_poll(void) {
+static char gui_keyboard_poll_raw(void) {
     if (!g_kb_owned) return 0;
 
     if (g_kbd_head != g_kbd_tail) {
@@ -712,13 +742,29 @@ char gui_keyboard_poll(void) {
     }
 
     if (g_kbd_head == g_kbd_tail) {
-        /* USB 键盘（含 2.4G 接收器）：注入的扫描码走同一环形缓冲 */
-        return kb_read_char();
+        /* USB 键盘（含 2.4G 接收器）：注入的扫描码走同一环形缓冲。
+         * 这里用 plain 版本，筛选键过滤由外层 gui_keyboard_poll 统一做，
+         * 否则同一字符会被挂起两次。 */
+        return kb_read_char_plain();
     }
 
     char c = g_kbd_ring[g_kbd_tail];
     g_kbd_tail = (g_kbd_tail + 1) & 31;
     return c;
+}
+
+/* 无障碍包装：筛选键把击键挂起 50ms 再输出。
+ * GUI 独占键盘时全部输入都从这里出去，所以包装放在最外层，
+ * 应用、桌面、模态框看到的字符已经过同一套过滤。 */
+char gui_keyboard_poll(void) {
+    uint32_t now = net_now_ms();
+
+    char pending = 0;
+    if (a11y_filter_poll(now, &pending)) return pending;
+
+    char ch = gui_keyboard_poll_raw();
+    if (ch != 0 && a11y_filter_hold(ch, now)) return 0;
+    return ch;
 }
 
 /* ============================================================
@@ -921,7 +967,16 @@ void gui_avatar(int cx, int cy, int radius, const char *name, uint32_t c1, uint3
     inner.y = r.y + 3;
     inner.w = r.w - 6;
     inner.h = r.h - 6;
-    ui_round_gradient(inner, radius - 3, c1, c2);
+    /* 头像不用垂直渐变：32px 的小圆里渐变只会显脏，纯色 + 外圈已经够区分。 */
+    ui_round_fill(inner, radius - 3, c1);
+
+    /* 人形剪影走 SVG 解码，边缘带超采样抗锯齿；比 16×32 点阵字母塞进
+     * 32px 圆里干净得多。资源缺失时才回退到首字母，保证没有图标库的
+     * 镜像仍然能显示头像。 */
+    if (gui_icon_draw_named("avatar", r.x + 2, r.y + 2,
+                            r.w - 4, 0xFFFFFFu)) {
+        return;
+    }
 
     char initial[2];
     initial[0] = (name && name[0]) ? name[0] : '?';
@@ -1022,6 +1077,14 @@ void icon_editor(int x, int y, int s, uint32_t color) {
 }
 
 void icon_search(int cx, int cy, int radius, uint32_t color) {
+    /* 优先走 SVG 图标：整数坐标画的圆环在小尺寸下锯齿明显，SVG 解码
+     * 带超采样抗锯齿，边缘干净得多。资源缺失时回退到原矢量画法。 */
+    int size = radius * 2 + 4;
+    if (gui_icon_draw_named("search", cx - size / 2, cy - size / 2,
+                            size, color)) {
+        return;
+    }
+
     gui_ring(cx, cy, radius, 3, color);
     for (int k = 0; k < radius; k++) {
         ui_line(cx + radius - 2 + k / 2, cy + radius - 2 + k / 2,
@@ -1467,6 +1530,193 @@ int rtc_set_utc(int hour, int minute) {
     rtc_reg_write(0x02, bcd ? rtc_bin_to_bcd(minute) : (uint8_t)minute);
     rtc_reg_write(0x0B, reg_b);                      /* SET = 0，恢复更新 */
     return 1;
+}
+
+/* ============================================================
+ * RTC 完整日期时间写入与本地时间换算
+ * ------------------------------------------------------------
+ * 网络授时必须一次性写入年/月/日/时/分/秒。旧的 rtc_set_utc 只改
+ * 时分，日期留给 BIOS，校时后日期仍会错。下面两个日期算法都是
+ * Howard Hinnant 的 civil-from-days / days-from-civil，纯整数，
+ * 不依赖浮点与库函数，跨度覆盖 1970 前后数千年。
+ * ============================================================ */
+
+/* 公历年月日 -> 1970-01-01 起的天数。 */
+static int64_t rtc_days_from_civil(int y, int m, int d) {
+    int64_t yy = (int64_t)y - (m <= 2 ? 1 : 0);
+    int64_t era = (yy >= 0 ? yy : yy - 399) / 400;
+    int64_t yoe = yy - era * 400;
+    int64_t mp = (int64_t)(m + (m > 2 ? -3 : 9));
+    int64_t doy = (153 * mp + 2) / 5 + (int64_t)d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+/* 1970-01-01 起的天数 -> 公历年月日。 */
+static void rtc_civil_from_days(int64_t z, int *y, int *m, int *d) {
+    z += 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    uint32_t doe = (uint32_t)(z - era * 146097);
+    uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t yy = (int64_t)yoe + era * 400;
+    uint32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    uint32_t mp = (5 * doy + 2) / 153;
+    uint32_t dd = doy - (153 * mp + 2) / 5 + 1;
+    uint32_t mm = mp + (mp < 10 ? 3 : -9);
+    *y = (int)(yy + (mm <= 2 ? 1 : 0));
+    *m = (int)mm;
+    *d = (int)dd;
+}
+
+/* 写入完整 UTC 日期时间。返回 1 成功。 */
+int rtc_set_datetime(int year, int month, int day,
+                     int hour, int minute, int second) {
+    if (year < 2000 || year > 2099) return 0;
+    if (month < 1 || month > 12) return 0;
+    if (day < 1 || day > 31) return 0;
+    if (hour < 0 || hour > 23) return 0;
+    if (minute < 0 || minute > 59) return 0;
+    if (second < 0 || second > 59) return 0;
+    if (!rtc_wait_ready()) return 0;
+
+    uint8_t reg_b = rtc_reg_read(0x0B);
+    int bcd = !(reg_b & 0x04);
+    int h24 = (reg_b & 0x02) != 0;
+
+    rtc_reg_write(0x0B, (uint8_t)(reg_b | 0x80));   /* SET = 1，停止更新 */
+
+    uint8_t hour_value;
+    if (h24) {
+        hour_value = bcd ? rtc_bin_to_bcd(hour) : (uint8_t)hour;
+    } else {
+        int pm = hour >= 12;
+        int h12 = hour % 12;
+        if (h12 == 0) h12 = 12;
+        hour_value = bcd ? rtc_bin_to_bcd(h12) : (uint8_t)h12;
+        if (pm) hour_value = (uint8_t)(hour_value | 0x80);
+    }
+
+    int wd = (int)((rtc_days_from_civil(year, month, day) + 4) % 7);
+    if (wd < 0) wd += 7;
+
+    rtc_reg_write(0x00, bcd ? rtc_bin_to_bcd(second) : (uint8_t)second);
+    rtc_reg_write(0x02, bcd ? rtc_bin_to_bcd(minute) : (uint8_t)minute);
+    rtc_reg_write(0x04, hour_value);
+    rtc_reg_write(0x06, bcd ? rtc_bin_to_bcd(wd + 1) : (uint8_t)(wd + 1));
+    rtc_reg_write(0x07, bcd ? rtc_bin_to_bcd(day) : (uint8_t)day);
+    rtc_reg_write(0x08, bcd ? rtc_bin_to_bcd(month) : (uint8_t)month);
+    rtc_reg_write(0x09, bcd ? rtc_bin_to_bcd(year % 100) : (uint8_t)(year % 100));
+
+    rtc_reg_write(0x0B, reg_b);                      /* SET = 0，恢复更新 */
+    return 1;
+}
+
+/* 由 Unix 秒（UTC）写入 RTC。NTP 校时的落地入口。 */
+int rtc_set_unix(int64_t unix_sec) {
+    if (unix_sec <= 0) return 0;
+
+    int64_t days = unix_sec / 86400;
+    int64_t rem = unix_sec % 86400;
+    if (rem < 0) {
+        rem += 86400;
+        days--;
+    }
+
+    int y = 0;
+    int m = 0;
+    int d = 0;
+    rtc_civil_from_days(days, &y, &m, &d);
+
+    return rtc_set_datetime(y, m, d,
+                            (int)(rem / 3600),
+                            (int)((rem / 60) % 60),
+                            (int)(rem % 60));
+}
+
+/* 读取本地时间：RTC 里的 UTC 加上 system.cfg 的时区偏移。
+ * weekday 返回 0=周日。返回 1 成功。 */
+int gui_time_local(int *year, int *month, int *day,
+                   int *hour, int *minute, int *second, int *weekday) {
+    int y = 0;
+    int mo = 0;
+    int d = 0;
+    int h = 0;
+    int mi = 0;
+    int s = 0;
+
+    if (!rtc_get_date(&y, &mo, &d, 0)) return 0;
+    if (!rtc_get_utc(&h, &mi, &s)) return 0;
+
+    int64_t days = rtc_days_from_civil(y, mo, d);
+    int64_t secs = days * 86400 + (int64_t)h * 3600 + (int64_t)mi * 60 + s;
+    secs += (int64_t)system_cfg_timezone() * 3600;
+
+    int64_t out_days = secs / 86400;
+    int64_t rem = secs % 86400;
+    if (rem < 0) {
+        rem += 86400;
+        out_days--;
+    }
+
+    int oy = 0;
+    int om = 0;
+    int od = 0;
+    rtc_civil_from_days(out_days, &oy, &om, &od);
+
+    if (year) *year = oy;
+    if (month) *month = om;
+    if (day) *day = od;
+    if (hour) *hour = (int)(rem / 3600);
+    if (minute) *minute = (int)((rem / 60) % 60);
+    if (second) *second = (int)(rem % 60);
+    if (weekday) {
+        int wd = (int)((out_days + 4) % 7);
+        if (wd < 0) wd += 7;
+        *weekday = wd;
+    }
+    return 1;
+}
+
+/* 本地时间格式化成 "YYYY-MM-DD HH:MM:SS"；读取失败输出空串。
+ * 设置页与开机自动校时都需要一段可落盘的时间文本，只在这里实现一次。 */
+void gui_time_stamp(char *out, int cap) {
+    if (!out || cap < 20) {
+        if (out && cap > 0) out[0] = '\0';
+        return;
+    }
+
+    int y = 0;
+    int mo = 0;
+    int d = 0;
+    int h = 0;
+    int mi = 0;
+    int s = 0;
+    int wd = 0;
+    if (!gui_time_local(&y, &mo, &d, &h, &mi, &s, &wd)) {
+        out[0] = '\0';
+        return;
+    }
+
+    out[0] = (char)('0' + (y / 1000) % 10);
+    out[1] = (char)('0' + (y / 100) % 10);
+    out[2] = (char)('0' + (y / 10) % 10);
+    out[3] = (char)('0' + y % 10);
+    out[4] = '-';
+    out[5] = (char)('0' + (mo / 10) % 10);
+    out[6] = (char)('0' + mo % 10);
+    out[7] = '-';
+    out[8] = (char)('0' + (d / 10) % 10);
+    out[9] = (char)('0' + d % 10);
+    out[10] = ' ';
+    out[11] = (char)('0' + (h / 10) % 10);
+    out[12] = (char)('0' + h % 10);
+    out[13] = ':';
+    out[14] = (char)('0' + (mi / 10) % 10);
+    out[15] = (char)('0' + mi % 10);
+    out[16] = ':';
+    out[17] = (char)('0' + (s / 10) % 10);
+    out[18] = (char)('0' + s % 10);
+    out[19] = '\0';
 }
 
 /* 本地时间 = RTC(UTC) + 配置时区

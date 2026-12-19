@@ -4,11 +4,12 @@
  * 任务不是完整的进程（没有独立地址空间），但具备：
  *   - 独立内核栈（静态池）
  *   - 独立内存配额与分配记账
- *   - 状态机 FREE / READY / RUNNING / DEAD
+ *   - 状态机 FREE / READY / RUNNING / BLOCKED / DEAD
  *   - 可被 OOM 回收：配额超限时任务被标记 DEAD 并释放全部内存
- * 调度为协作式：任务在 VM 循环、shell 空闲处主动 task_yield()。
- * 每个任务持有独立的内核栈（x86_64 System V AMD64 调用约定），切换点只在
- * task_yield / task_exit 中，不在中断里切栈。
+ * 调度为抢占式：IRQ0（PIT 1 kHz）扣时间片，到点由中断出口切换。
+ * 协作式 task_yield() 仍保留，语义是"立即放弃剩余时间片"。
+ * 每个任务持有独立的内核栈（x86_64 System V AMD64 调用约定）。
+ * 两条切换路径的栈帧布局不同，见 sched.h 顶部说明。
  * 真正的硬件分页与地址空间隔离尚未实现，见 README 的已知限制。
  * ============================================================ */
 
@@ -17,8 +18,15 @@
 
 #include <stdint.h>
 
-#define TASK_MAX           4
-#define TASK_STACK_SIZE    8192
+/* 任务槽位：0 号是内核/GUI 主任务，其余给音频驱动、语言服务、
+ * 后台 HTTP 请求、shell 的 Slyz 任务。原来 4 个槽在"音频 + 语言 +
+ * 浏览器请求"同时存在时会占满，第 4 个 task_spawn 直接失败。 */
+#define TASK_MAX           8
+/* 任务栈必须容纳整条网络/TLS 调用链：net_http_get_ex 的 URL/TCP 局部
+ * 缓冲约 2.3KB，TLS 握手的 RSA/证书路径还要再叠几层。旧的 8KB 只够跑
+ * VM 解释器，一旦把 HTTP 请求搬到后台任务就会撞穿栈底，因此统一提到
+ * 32KB（4 个任务共 128KB BSS，相对内核体积可以忽略）。 */
+#define TASK_STACK_SIZE    32768
 #define TASK_QUOTA_DEFAULT (64u * 1024u)
 #define TASK_BLOCKS        8
 #define TASK_NAME_MAX      32
@@ -28,15 +36,33 @@ enum {
     TASK_FREE = 0,
     TASK_READY,
     TASK_RUNNING,
+    TASK_BLOCKED,
     TASK_DEAD
+};
+
+/* 多级就绪队列的优先级。数值越小越优先。 */
+enum {
+    TASK_PRIO_INTERACTIVE = 0,
+    TASK_PRIO_NORMAL      = 1,
+    TASK_PRIO_BACKGROUND  = 2,
+    TASK_PRIO_COUNT
 };
 
 struct Task {
     int      id;
     int      state;
     char     name[TASK_NAME_MAX];
-    uint64_t rsp;
+    uint64_t rsp;            /* 协作切换帧的栈顶 */
     void   (*entry)(void);
+
+    /* 抢占式调度 */
+    int      prio;           /* TASK_PRIO_* */
+    uint32_t slice_left;     /* 剩余时间片（tick） */
+    uint32_t slice_init;     /* 初始时间片（tick） */
+    uint32_t wait_reason;    /* SCHED_WAIT_*，仅 BLOCKED 有效 */
+    uint32_t wait_deadline;  /* tick 绝对超时，0 = 无限等待 */
+    uint64_t irq_rsp;        /* 被中断抢占时完整现场帧的栈顶 */
+    uint32_t preempt_count;  /* 被抢占次数（任务管理器可见） */
 
     /* 内存配额与记账 */
     uint32_t quota;
@@ -59,6 +85,13 @@ struct Task {
 void task_init(void);
 
 struct Task *task_current(void);
+
+/* 当前任务号（-1 表示调度器尚未初始化）。 */
+int  task_current_id(void);
+
+/* 由调度器在切换时更新"当前任务"游标。 */
+void task_set_current(int id);
+
 struct Task *task_by_id(int id);
 
 /* 创建任务；成功返回任务号，失败返回 -1。 */

@@ -19,6 +19,9 @@
 
 #define TLS_RECORD_MAX      18432u
 #define TLS_HANDSHAKE_MAX   65536u
+/* ClientHello 发送缓冲：SNI + 套件 + 扩展实测不到 512 字节，
+ * 留 4KB 给未来新增扩展，同时不再占用任务栈。 */
+#define TLS_CH_MAX          4096u
 #define TLS_TRANSCRIPT_MAX  131072u
 #define TLS_CERT_BODY_MAX   32768u
 #define TLS_KEYBLOCK_MAX    256u
@@ -2086,8 +2089,16 @@ int tls_connect_addr(const char *host, uint32_t ip, uint16_t port, int verify) {
     crypto_random(g_client_priv, 32);
     x25519_public(g_client_pub, g_client_priv);
 
-    uint8_t ch[TLS_HANDSHAKE_MAX];
+    /* ClientHello 实际只有几百字节（SNI + 10 个套件 + 8 个签名算法）。
+     * 原来按 TLS_HANDSHAKE_MAX 在栈上开 64KB，导致 TLS 只能在主内核栈
+     * 里跑；改成文件级静态缓冲后，后台任务（32KB 栈）也能完成握手。 */
+    static uint8_t ch[TLS_CH_MAX];
     uint32_t ch_len = build_client_hello(ch, host);
+    if (ch_len == 0 || ch_len > TLS_CH_MAX) {
+        tls_set_error("ClientHello too large");
+        net_tcp_close();
+        return TLS_ERR_IO;
+    }
 
     if (g_debug) {
         printk("* ClientHello len=%u\n* ", ch_len);

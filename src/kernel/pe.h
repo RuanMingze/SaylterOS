@@ -57,4 +57,11 @@ int pe_run_path(const char *path);
 /* 运行构建期内嵌的示例 exe（samples/pe/hello.exe）。 */
 int pe_run_demo(void);
 
+/* 从 PE 的 RT_GROUP_ICON / RT_ICON 资源里提取图标，重组成标准 ICO
+ * 内存镜像写入 out。成功返回 1 并设置 *out_len；资源缺失或任何一层
+ * 读取失败返回 0。cap 建议给 1MB 以上（256×256 的 32 位图标约
+ * 256KB，多尺寸合计可能接近 1MB）。 */
+int pe_extract_icon(const uint8_t *file, uint32_t len,
+                    uint8_t *out, uint32_t cap, uint32_t *out_len);
+
 #endif /* PE_H */

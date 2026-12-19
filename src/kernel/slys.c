@@ -334,7 +334,7 @@ int slys_load_raw(uint32_t lba, void **entry, char *name, int name_cap) {
  * ============================================================ */
 
 static void *api_alloc(uint32_t bytes) {
-    return kmalloc(bytes);
+    return kmalloc_tag(bytes, "slys");
 }
 
 static void api_free(void *ptr) {
@@ -550,7 +550,7 @@ static uint64_t api_posix_time_ms(void) {
  * 多分配 4096 + 8 字节，保证对齐后往前 8 字节仍在块内。 */
 static void *api_posix_map(uint64_t len) {
     if (len == 0 || len > 0x7FFFFFFFu) return 0;
-    uint8_t *raw = (uint8_t *)kmalloc((uint32_t)(len + 4096u + 8u));
+    uint8_t *raw = (uint8_t *)kmalloc_tag((uint32_t)(len + 4096u + 8u), "slys");
     if (!raw) return 0;
     uintptr_t aligned = ((uintptr_t)raw + 8u + 4095u) & ~(uintptr_t)4095u;
     *(void **)(aligned - sizeof(void *)) = raw;
@@ -777,7 +777,7 @@ static int link_load_file(const char *path, int depth, uint32_t *entry_out) {
     uint32_t table_bytes = image_off - SLYZLINK_HEADER_SIZE;
     uint8_t *tables = 0;
     if (table_bytes > 0) {
-        tables = (uint8_t *)kmalloc(table_bytes);
+        tables = (uint8_t *)kmalloc_tag(table_bytes, "slys");
         if (!tables) {
             slyzfs_close(fh);
             kserial_puts("[LINK] out of memory for tables\r\n");
@@ -895,7 +895,8 @@ static int link_load_file(const char *path, int depth, uint32_t *entry_out) {
 
     mod->exports = 0;
     if (export_count) {
-        mod->exports = (struct SlyzSymbol *)kmalloc(export_count * (uint32_t)sizeof(struct SlyzSymbol));
+        mod->exports = (struct SlyzSymbol *)kmalloc_tag(
+            export_count * (uint32_t)sizeof(struct SlyzSymbol), "slys");
         if (!mod->exports) {
             mod->used = 0;
             kfree(tables);

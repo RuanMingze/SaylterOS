@@ -59,8 +59,42 @@ int slyertype_draw_cell_buf_opaque(int x, int y, int cw, int ch,
 int slyertype_draw_cell_fb(int x, int y, int cw, int ch,
                            uint32_t cp, uint32_t fg, uint32_t bg);
 
+/* 在任意 0xAARRGGBB 缓冲上绘制一个码位（应用离屏表面）。
+ * dst 为缓冲起点，stride 为行步进像素数，clip_w/clip_h 为缓冲尺寸；
+ * x,y,cw,ch 是单元格矩形，语义与 slyertype_draw_cell_buf 一致。
+ * 返回 1 = 已处理（含空白字符），0 = 字体不覆盖或引擎不可用，
+ * 调用方据此决定是否回退点阵。 */
+int slyertype_draw_cell_argb(uint32_t *dst, int stride, int clip_w, int clip_h,
+                             int x, int y, int cw, int ch,
+                             uint32_t cp, uint32_t fg);
+
 /* SlyzOS 专属字形：位于 Supplementary Private Use Area-A，
  * 不占用任何真实 Unicode 文字区，也不会与系统字体冲突。 */
 #define SLYERTYPE_LOGO_CP 0xF0001u
+
+/* ============================================================
+ * 布局引擎专用：任意字号 + 真实 advance + 左端对齐
+ * ------------------------------------------------------------
+ * line_h 是目标行高（像素），函数内部按字体 hhea 反推 em 字号；
+ * 绘制时 baseline 由调用方给出，pen 从 x 开始，不再居中进单元格。
+ * 这两个接口只写 backbuffer，边界依赖 vbe 当前裁剪区。
+ * ============================================================ */
+
+/* 度量一个码位在给定行高下的水平步进。成功返回 1 并写 *advance；
+ * 字体不覆盖或引擎不可用返回 0。 */
+int slyertype_measure_cp(uint32_t cp, int line_h, int *advance);
+
+/* 只读 hmtx 的轻量步进测量：不做字形栅格化。
+ * 布局阶段要跑成千上万次测量，走缓存栅格化会慢一个数量级；
+ * 绘制仍用 slyertype_draw_at_buf，两者步进按同一公式换算。 */
+int slyertype_advance_cp(uint32_t cp, int line_h, int *advance);
+
+/* 行高归一化后的垂直度量：布局引擎用它在行盒内计算基线。
+ * 与 Chrome 的 leading 均分一致：baseline = 行顶 + (行高-asc-desc)/2 + asc。 */
+void slyertype_metrics(int line_h, int *asc, int *desc);
+
+/* 在 (x, baseline) 处绘制一个码位，返回实际水平步进；失败返回 0。 */
+int slyertype_draw_at_buf(int x, int baseline, int line_h,
+                          uint32_t cp, uint32_t fg);
 
 #endif /* SLYERTYPE_H */

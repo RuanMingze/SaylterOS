@@ -25,6 +25,12 @@
  * IMAGE_NONE。同一路径重复调用返回同一个句柄。 */
 int image_load(const char *path);
 
+/* 从内存解码并加入缓存（浏览器远程图片用）。
+ * key 是缓存键（通常是图片 URL），同一 key 重复调用返回同一个句柄。
+ * data/len 是完整的 PNG/JPEG/SVG 字节流；函数内部自己复制像素结果，
+ * 不持有 data 指针。失败返回 IMAGE_NONE。 */
+int image_load_memory(const char *key, const void *data, int len);
+
 /* 句柄信息；非法句柄返回 0。 */
 int image_width(int handle);
 int image_height(int handle);

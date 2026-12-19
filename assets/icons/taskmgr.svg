@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 任务管理器：边框 + 三根递增柱状条 + 基线。
+     彩色：外框中灰，柱条用强调蓝。 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <rect x="2" y="3" width="20" height="2" fill="#8A8A8A"/>
+  <rect x="2" y="19" width="20" height="2" fill="#8A8A8A"/>
+  <rect x="2" y="3" width="2" height="18" fill="#8A8A8A"/>
+  <rect x="20" y="3" width="2" height="18" fill="#8A8A8A"/>
+  <rect x="6" y="13" width="3" height="5" fill="#4CC2FF"/>
+  <rect x="10.5" y="10" width="3" height="8" fill="#4CC2FF"/>
+  <rect x="15" y="7" width="3" height="11" fill="#4CC2FF"/>
+</svg>

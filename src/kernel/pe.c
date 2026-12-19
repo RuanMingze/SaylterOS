@@ -72,6 +72,8 @@ struct PeInfo {
     uint32_t reloc_size;
     uint32_t export_rva;
     uint32_t export_size;
+    uint32_t resource_rva;
+    uint32_t resource_size;
     uint16_t nsections;
     struct PeSection sec[PE_SEC_MAX];
 };
@@ -128,6 +130,10 @@ static int pe_parse(const uint8_t *f, uint32_t len, struct PeInfo *pi) {
     if (ndd > 0) {
         pi->export_rva = rd32(f + opt + 112);
         pi->export_size = rd32(f + opt + 112 + 4);
+    }
+    if (ndd > 2) {
+        pi->resource_rva = rd32(f + opt + 112 + 2 * 8);
+        pi->resource_size = rd32(f + opt + 112 + 2 * 8 + 4);
     }
 
     uint32_t sec_off = opt + optsz;
@@ -771,7 +777,7 @@ int pe_run_path(const char *path) {    struct PeDirEntry ent;
         return 0;
     }
 
-    uint8_t *buf = (uint8_t *)kmalloc(ent.size);
+    uint8_t *buf = (uint8_t *)kmalloc_tag(ent.size, "pe-image");
     if (!buf) {
         slyzfs_close(fh);
         printk("runexe: out of memory\n");
@@ -800,4 +806,188 @@ int pe_run_path(const char *path) {    struct PeDirEntry ent;
 int pe_run_demo(void) {
     uint32_t len = (uint32_t)(pehello_blob_end - pehello_blob);
     return pe_run_image("hello.exe", pehello_blob, len);
+}
+
+/* ============================================================
+ * 图标资源提取
+ * ------------------------------------------------------------
+ * EXE 的图标不是单个资源：RT_GROUP_ICON 保存的是"选型表"，真正的
+ * 位图在 RT_ICON 里按 ID 分开存放。这里把两者拼成一个标准 ICO 内存
+ * 镜像，交给 ico.c 统一解码，避免在 PE 资源树上再实现一遍 DIB 解析。
+ *
+ * 资源树固定三层：类型 → 名称/ID → 语言。任意一层读取失败都返回 0，
+ * 让调用方回退到通用图标；不返回"半张图标"。
+ * ============================================================ */
+
+#define PE_RT_ICON       3
+#define PE_RT_GROUPICON  14
+#define PE_RES_DIR_SIZE  16
+#define PE_RES_ENTRY_SZ  8
+#define PE_GRP_ENTRY_SZ  14
+/* 组图标里最多 32 个尺寸条目。与 ico.h 的 ICO_MAX_ENTRIES 同值，
+ * 但这里不引入图片解码头：PE 加载器的编译单元只依赖 PE 结构。 */
+#define PE_ICON_ENTRIES_MAX 32
+
+/* 在资源目录里查找条目。any=1 时取第一个条目（通常是 ID 0）。
+ * 返回的偏移已去掉"是否子目录"的最高位。 */
+static int pe_res_dir(const uint8_t *f, uint32_t limit, uint32_t root,
+                      uint32_t dir_off, uint32_t want_id, int any,
+                      uint32_t *out_off, int *out_is_dir) {
+    uint32_t d = root + dir_off;
+    if (d + PE_RES_DIR_SIZE > limit) return 0;
+
+    uint16_t named = rd16(f + d + 12);
+    uint16_t ids = rd16(f + d + 14);
+    uint32_t total = (uint32_t)named + (uint32_t)ids;
+    if (total == 0) return 0;
+    if (d + PE_RES_DIR_SIZE + total * PE_RES_ENTRY_SZ > limit) return 0;
+
+    for (uint32_t i = 0; i < total; i++) {
+        const uint8_t *e = f + d + PE_RES_DIR_SIZE + i * PE_RES_ENTRY_SZ;
+        uint32_t name = rd32(e);
+        uint32_t off = rd32(e + 4);
+        int is_named = (name & 0x80000000u) != 0;
+
+        if (!any) {
+            if (is_named) continue;
+            if (name != want_id) continue;
+        }
+
+        *out_off = off & 0x7FFFFFFFu;
+        *out_is_dir = (off & 0x80000000u) != 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* 读取一个语言目录下的数据条目（RVA + 大小）。 */
+static int pe_res_data_entry(const uint8_t *f, uint32_t limit, uint32_t root,
+                             uint32_t dir_off, uint32_t *rva, uint32_t *size) {
+    uint32_t off = 0;
+    int is_dir = 0;
+    if (!pe_res_dir(f, limit, root, dir_off, 0, 1, &off, &is_dir)) return 0;
+    if (is_dir) return 0;
+
+    uint32_t de = root + off;
+    if (de + 16u > limit) return 0;
+    *rva = rd32(f + de);
+    *size = rd32(f + de + 4);
+    return 1;
+}
+
+int pe_extract_icon(const uint8_t *file, uint32_t len,
+                    uint8_t *out, uint32_t cap, uint32_t *out_len) {
+    if (!file || !out || !out_len) return 0;
+    *out_len = 0;
+    if (cap < 6) return 0;
+
+    struct PeInfo pi;
+    if (!pe_parse(file, len, &pi)) return 0;
+    if (!pi.resource_rva || !pi.resource_size) return 0;
+
+    uint32_t root = 0;
+    if (!pe_rva_to_file(&pi, len, pi.resource_rva, &root)) return 0;
+    uint32_t limit = root + pi.resource_size;
+    if (limit < root || limit > len) limit = len;
+
+    /* 第一层：类型。优先按 ID 14 找；某些链接器把组图标放在命名
+     * 条目里，取第一个条目兜底。 */
+    uint32_t type_dir = 0;
+    int is_dir = 0;
+    if (!pe_res_dir(file, limit, root, 0, PE_RT_GROUPICON, 0, &type_dir, &is_dir)) {
+        if (!pe_res_dir(file, limit, root, 0, 0, 1, &type_dir, &is_dir)) return 0;
+    }
+    if (!is_dir) return 0;
+
+    uint32_t name_dir = 0;
+    if (!pe_res_dir(file, limit, root, type_dir, 0, 1, &name_dir, &is_dir)) return 0;
+    if (!is_dir) return 0;
+
+    uint32_t lang_dir = 0;
+    if (!pe_res_dir(file, limit, root, name_dir, 0, 1, &lang_dir, &is_dir)) return 0;
+    if (!is_dir) return 0;
+
+    uint32_t grp_rva = 0;
+    uint32_t grp_size = 0;
+    if (!pe_res_data_entry(file, limit, root, lang_dir, &grp_rva, &grp_size)) return 0;
+    if (grp_size < 6 || grp_size > 64u * 1024u) return 0;
+
+    uint32_t grp_off = 0;
+    if (!pe_rva_to_file(&pi, len, grp_rva, &grp_off)) return 0;
+    if (grp_off + grp_size > len) return 0;
+
+    const uint8_t *grp = file + grp_off;
+    if (rd16(grp) != 0 || rd16(grp + 2) != 1) return 0;
+
+    uint32_t count = rd16(grp + 4);
+    if (count == 0 || count > PE_ICON_ENTRIES_MAX) return 0;
+    if (6u + count * PE_GRP_ENTRY_SZ > grp_size) return 0;
+
+    uint32_t hdr_bytes = 6u + count * 16u;
+    if (hdr_bytes > cap) return 0;
+
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 1;
+    out[3] = 0;
+    out[4] = (uint8_t)(count & 0xFFu);
+    out[5] = (uint8_t)((count >> 8) & 0xFFu);
+
+    uint32_t cursor = hdr_bytes;
+
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *ge = grp + 6 + i * PE_GRP_ENTRY_SZ;
+        uint16_t icon_id = rd16(ge + 12);
+
+        uint32_t icon_type = 0;
+        if (!pe_res_dir(file, limit, root, 0, PE_RT_ICON, 0, &icon_type, &is_dir)) return 0;
+        if (!is_dir) return 0;
+
+        uint32_t icon_name = 0;
+        if (!pe_res_dir(file, limit, root, icon_type, icon_id, 0, &icon_name, &is_dir)) {
+            if (!pe_res_dir(file, limit, root, icon_type, 0, 1, &icon_name, &is_dir)) return 0;
+        }
+        if (!is_dir) return 0;
+
+        uint32_t icon_lang = 0;
+        if (!pe_res_dir(file, limit, root, icon_name, 0, 1, &icon_lang, &is_dir)) return 0;
+        if (!is_dir) return 0;
+
+        uint32_t data_rva = 0;
+        uint32_t data_size = 0;
+        if (!pe_res_data_entry(file, limit, root, icon_lang, &data_rva, &data_size)) return 0;
+        if (data_size == 0 || data_size > 1024u * 1024u) return 0;
+
+        uint32_t data_off = 0;
+        if (!pe_rva_to_file(&pi, len, data_rva, &data_off)) return 0;
+        if (data_off + data_size > len) return 0;
+        if (cursor + data_size > cap) return 0;
+
+        uint8_t *ent = out + 6 + i * 16;
+        ent[0] = ge[0];
+        ent[1] = ge[1];
+        ent[2] = ge[2];
+        ent[3] = ge[3];
+        ent[4] = ge[4];
+        ent[5] = ge[5];
+        ent[6] = ge[6];
+        ent[7] = ge[7];
+
+        ent[8] = (uint8_t)(data_size & 0xFFu);
+        ent[9] = (uint8_t)((data_size >> 8) & 0xFFu);
+        ent[10] = (uint8_t)((data_size >> 16) & 0xFFu);
+        ent[11] = (uint8_t)((data_size >> 24) & 0xFFu);
+        ent[12] = (uint8_t)(cursor & 0xFFu);
+        ent[13] = (uint8_t)((cursor >> 8) & 0xFFu);
+        ent[14] = (uint8_t)((cursor >> 16) & 0xFFu);
+        ent[15] = (uint8_t)((cursor >> 24) & 0xFFu);
+
+        for (uint32_t k = 0; k < data_size; k++) {
+            out[cursor + k] = file[data_off + k];
+        }
+        cursor += data_size;
+    }
+
+    *out_len = cursor;
+    return 1;
 }

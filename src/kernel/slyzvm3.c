@@ -294,6 +294,47 @@ static int v_render(struct Slyz3Vm *vm, const struct SlyzVal *v,
     return p;
 }
 
+/* 渲染后的精确长度。字符串拼接、str()、join() 都必须按真实长度
+ * 一次性分配，不能再用固定栈缓冲中转，否则超长内容会被静默截断。 */
+static int v_measure(struct Slyz3Vm *vm, const struct SlyzVal *v, int depth) {
+    (void)vm;
+    if (!v) return 0;
+
+    if (v->type == SLYZ_T_NIL) return 3;
+
+    if (v->type == SLYZ_T_INT) {
+        int64_t x = v->u.i;
+        int n = 1;
+        uint64_t u;
+        if (x < 0) {
+            n++;
+            u = (uint64_t)(-(x + 1)) + 1u;
+        } else {
+            u = (uint64_t)x;
+        }
+        while (u >= 10u) {
+            u /= 10u;
+            n++;
+        }
+        return n;
+    }
+
+    if (v->type == SLYZ_T_STR && v->u.obj) return (int)v->u.obj->len;
+
+    if (v->type == SLYZ_T_ARR && v->u.obj) {
+        struct SlyzVal *items = (struct SlyzVal *)v->u.obj->data;
+        int total = 2;
+        for (uint32_t i = 0; i < v->u.obj->len; i++) {
+            if (i > 0) total += 2;
+            if (depth > 3) total += 3;
+            else total += v_measure(vm, &items[i], depth + 1);
+        }
+        return total;
+    }
+
+    return 0;
+}
+
 /* ============================================================
  * 寄存器
  * ============================================================ */
@@ -333,10 +374,18 @@ static struct SlyzVal bif_len(struct Slyz3Vm *vm, struct SlyzVal *args, uint16_t
 }
 
 static struct SlyzVal bif_str(struct Slyz3Vm *vm, struct SlyzVal *args, uint16_t argc) {
-    char buf[512];
     if (argc < 1) return v_new_str(vm, "", 0);
-    int n = v_render(vm, &args[0], buf, (int)sizeof(buf), 0);
-    return v_new_str(vm, buf, (uint32_t)n);
+
+    /* str() 对长字符串同样不能走固定栈缓冲：按测得的精确长度分配，
+     * 否则 str(长文本) 会在 511 字节处断掉。 */
+    int n = v_measure(vm, &args[0], 0);
+    char *buf = (char *)v3_alloc(vm, (uint32_t)n + 1);
+    if (!buf) return v_nil();
+    if (n) v_render(vm, &args[0], buf, n + 1, 0);
+    buf[n] = '\0';
+    struct SlyzVal r = v_new_str(vm, buf, (uint32_t)n);
+    v3_free(vm, buf);
+    return r;
 }
 
 static struct SlyzVal bif_int(struct Slyz3Vm *vm, struct SlyzVal *args, uint16_t argc) {
@@ -512,10 +561,11 @@ static struct SlyzVal bif_join(struct Slyz3Vm *vm, struct SlyzVal *args, uint16_
     const char *sep = (const char *)args[1].u.obj->data;
     int sepl = (int)args[1].u.obj->len;
 
+    /* 长度必须按元素的精确渲染长度累加：用 256 字节临时缓冲估算会把
+     * 超长元素算短，第二遍写入就按错误容量截断。 */
     int total = 0;
     for (uint32_t i = 0; i < o->len; i++) {
-        char tmp[256];
-        total += v_render(vm, &items[i], tmp, (int)sizeof(tmp), 0);
+        total += v_measure(vm, &items[i], 0);
         if (i + 1 < o->len) total += sepl;
     }
 
@@ -523,7 +573,8 @@ static struct SlyzVal bif_join(struct Slyz3Vm *vm, struct SlyzVal *args, uint16_
     if (!buf) return v_nil();
     int p = 0;
     for (uint32_t i = 0; i < o->len; i++) {
-        p += v_render(vm, &items[i], buf + p, total + 1 - p, 0);
+        int need = v_measure(vm, &items[i], 0);
+        p += v_render(vm, &items[i], buf + p, need + 1, 0);
         if (i + 1 < o->len) {
             for (int k = 0; k < sepl; k++) buf[p++] = sep[k];
         }
@@ -756,13 +807,16 @@ static struct SlyzVal v_add(struct Slyz3Vm *vm, struct SlyzVal a, struct SlyzVal
         return v_int(a.u.i + b.u.i);
     }
 
-    char ba[512], bb[512];
-    int na = v_render(vm, &a, ba, (int)sizeof(ba), 0);
-    int nb = v_render(vm, &b, bb, (int)sizeof(bb), 0);
-    char *buf = (char *)v3_alloc(vm, (uint32_t)(na + nb) + 1);
+    /* 按两侧真实长度一次性分配。旧实现先把操作数渲染进 512 字节栈
+     * 缓冲，任何超过上限的拼接都被静默截断：设置应用整棵界面就是
+     * 反复 `m = m + '...'` 拼出来的，结果 ui.markup 只拿到 512 字节，
+     * 侧边栏只剩两个节点、内容区整块消失。 */
+    int na = v_measure(vm, &a, 0);
+    int nb = v_measure(vm, &b, 0);
+    char *buf = (char *)v3_alloc(vm, (uint32_t)na + (uint32_t)nb + 1);
     if (!buf) return v_nil();
-    if (na) v3_memcpy(buf, ba, (uint32_t)na);
-    if (nb) v3_memcpy(buf + na, bb, (uint32_t)nb);
+    if (na) v_render(vm, &a, buf, na + 1, 0);
+    if (nb) v_render(vm, &b, buf + na, nb + 1, 0);
     buf[na + nb] = '\0';
     struct SlyzVal r = v_new_str(vm, buf, (uint32_t)(na + nb));
     v3_free(vm, buf);
@@ -1324,8 +1378,11 @@ int slyz3vm_step(struct Slyz3Vm *vm, uint32_t budget) {
 
                 struct SlyzVal ret = v_nil();
 
-                if (id >= 100u) {
-                    /* 内置函数：参数从寄存器搬运到临时数组 */
+                if (id >= 100u && id < 128u) {
+                    /* 内置函数：参数从寄存器搬运到临时数组。
+                     * 128 起是宿主扩展调用（ver.info / win.fixed /
+                     * 授时等），必须继续下发到宿主 switch，否则
+                     * 会被 default 吞成 nil，表现为"调用不报错但不生效"。 */
                     struct SlyzVal stack_args[8];
                     struct SlyzVal *args = argc <= 8 ? stack_args
                         : (struct SlyzVal *)v3_alloc(vm, argc * (uint32_t)sizeof(struct SlyzVal));

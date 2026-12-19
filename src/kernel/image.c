@@ -28,6 +28,7 @@
 
 #include "image.h"
 #include "imgcodec.h"
+#include "ico.h"
 #include "vbe.h"
 #include "mem.h"
 #include "vm.h"
@@ -233,7 +234,7 @@ void *img_alloc(uint32_t bytes) {
         return (void *)(uintptr_t)(phys + IMG_HDR_SIZE);
     }
 
-    struct ImgHdr *h = (struct ImgHdr *)kmalloc(raw);
+    struct ImgHdr *h = (struct ImgHdr *)kmalloc_tag(raw, "image");
     if (!h) return 0;
     h->magic = IMG_HDR_MAGIC;
     h->bytes = bytes;
@@ -634,6 +635,7 @@ static int image_evict_one(uint32_t need_bytes) {
 #define IMG_KIND_PNG   2
 #define IMG_KIND_JPEG  3
 #define IMG_KIND_SVG   4
+#define IMG_KIND_ICO   5
 
 static int image_kind(const uint8_t *p, int n) {
     if (n >= 8 && p[0] == 0x89 && p[1] == 'P' && p[2] == 'N' && p[3] == 'G' &&
@@ -642,6 +644,13 @@ static int image_kind(const uint8_t *p, int n) {
     }
     if (n >= 3 && p[0] == 0xFF && p[1] == 0xD8 && p[2] == 0xFF) {
         return IMG_KIND_JPEG;
+    }
+
+    /* ICO / CUR：ICONDIR 头是 00 00 <type> 00，其中 type 为 1 或 2。
+     * 网站 favicon 与站点图标大量使用这种容器，必须在 SVG 扫描前判定。 */
+    if (n >= 6 && p[0] == 0 && p[1] == 0 && p[3] == 0 &&
+        (p[2] == 1 || p[2] == 2)) {
+        if (ico_is(p, n)) return IMG_KIND_ICO;
     }
 
     /* SVG：允许 BOM / XML 声明 / 注释，在前 1KB 内找 <svg */
@@ -696,6 +705,8 @@ static int image_decode_memory(const char *path, int kind, struct ImageEntry *ou
         /* 头像/图标类 SVG 用白色 currentColor 渲染；
          * 512 足够桌面壁纸缩放，又不会让掩码缓冲过大。 */
         ok = img_svg_decode(data, size, 512, 0xFFFFFFFFu, &bmp);
+    } else if (kind == IMG_KIND_ICO) {
+        ok = ico_decode_best(data, size, &bmp);
     }
 
     img_free(data);
@@ -813,6 +824,94 @@ int image_load(const char *path) {
     g_images[slot].bytes = tmp.bytes;
     g_images[slot].stamp = g_image_stamp++;
     g_image_total += tmp.bytes;
+    return slot;
+}
+
+/* 从内存解码并加入缓存：浏览器远程图片走这里。
+ * 与 image_load 的区别只有"数据来源"——解码、尺寸校验、预算淘汰、
+ * 槽位分配完全共用同一套规则，避免两条路径出现行为差异。 */
+int image_load_memory(const char *key, const void *data, int len) {
+    if (!key || !key[0] || !data || len < 8 || len > IMAGE_FILE_MAX) {
+        return IMAGE_NONE;
+    }
+
+    int found = image_slot_for_path(key);
+    if (found != IMAGE_NONE) {
+        g_images[found].stamp = g_image_stamp++;
+        return found;
+    }
+
+    int kind = image_kind((const uint8_t *)data, len);
+    if (kind == 0) return IMAGE_NONE;
+
+    ImgBitmap bmp;
+    bmp.px = 0;
+    bmp.w = 0;
+    bmp.h = 0;
+
+    int ok = 0;
+    if (kind == IMG_KIND_PNG) {
+        ok = img_png_decode((const uint8_t *)data, len, &bmp);
+    } else if (kind == IMG_KIND_JPEG) {
+        ok = img_jpeg_decode((const uint8_t *)data, len, &bmp);
+    } else if (kind == IMG_KIND_SVG) {
+        ok = img_svg_decode((const uint8_t *)data, len, 512, 0xFFFFFFFFu, &bmp);
+    } else if (kind == IMG_KIND_ICO) {
+        ok = ico_decode_best((const uint8_t *)data, len, &bmp);
+    }
+
+    if (!ok || !bmp.px) return IMAGE_NONE;
+    if (bmp.w <= 0 || bmp.h <= 0 ||
+        bmp.w > IMAGE_MAX_DIM || bmp.h > IMAGE_MAX_DIM) {
+        img_free(bmp.px);
+        return IMAGE_NONE;
+    }
+
+    uint32_t bytes = (uint32_t)bmp.w * (uint32_t)bmp.h * 4u;
+    if (bytes == 0 || bytes > IMAGE_CACHE_BUDGET) {
+        img_free(bmp.px);
+        return IMAGE_NONE;
+    }
+
+    while (g_image_total + bytes > IMAGE_CACHE_BUDGET) {
+        if (!image_evict_one(bytes)) {
+            img_free(bmp.px);
+            return IMAGE_NONE;
+        }
+    }
+
+    int slot = -1;
+    for (int i = 0; i < IMAGE_CACHE_MAX; i++) {
+        if (!g_images[i].used) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        if (!image_evict_one(bytes)) {
+            img_free(bmp.px);
+            return IMAGE_NONE;
+        }
+        for (int i = 0; i < IMAGE_CACHE_MAX; i++) {
+            if (!g_images[i].used) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot < 0) {
+        img_free(bmp.px);
+        return IMAGE_NONE;
+    }
+
+    g_images[slot].used = 1;
+    img_copy(g_images[slot].path, key, IMAGE_PATH_MAX);
+    g_images[slot].w = bmp.w;
+    g_images[slot].h = bmp.h;
+    g_images[slot].px = bmp.px;
+    g_images[slot].bytes = bytes;
+    g_images[slot].stamp = g_image_stamp++;
+    g_image_total += bytes;
     return slot;
 }
 

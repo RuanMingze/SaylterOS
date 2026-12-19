@@ -65,4 +65,25 @@ int system_cfg_set_theme(int id);
 int system_cfg_anim(void);
 int system_cfg_set_anim(int on);
 
+/* ============================================================
+ * 网络授时（SNTP）
+ * ------------------------------------------------------------
+ * 四个配置项都写在 etc\system.cfg：
+ *   ntp.auto=1            进入桌面后自动校时一次
+ *   ntp.server=<host>     主授时服务器（默认国家授时中心）
+ *   ntp.last_status=ok|fail|none
+ *   ntp.last_time=<本地时间文本>
+ * 备用候选由设置页与内核任务内置，不需要写进配置。
+ * ============================================================ */
+
+int  system_cfg_ntp_auto(void);
+int  system_cfg_set_ntp_auto(int on);
+
+const char *system_cfg_ntp_server(void);
+int  system_cfg_set_ntp_server(const char *host);
+
+const char *system_cfg_ntp_last_status(void);
+const char *system_cfg_ntp_last_time(void);
+int  system_cfg_set_ntp_last(const char *status, const char *time_text);
+
 #endif /* SYSTEM_CFG_H */

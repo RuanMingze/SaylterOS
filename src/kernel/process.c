@@ -38,6 +38,8 @@
 #include "vbe.h"
 #include "svc_proto.h"
 #include "gui_pe.h"
+#include "sgds.h"
+#include "gpu.h"
 
 /* 文件访问全部经过 VFS 层：句柄表按进程隔离，缓存与后端切换
  * 都由 VFS 负责。process 不再直接依赖 SlyzFS 桥接函数。 */
@@ -1534,7 +1536,7 @@ static uint64_t sys_blk_io(struct Process *p, uint64_t lba, uint64_t va,
     }
 
     uint32_t bytes = (uint32_t)count * SAYLTER_BLK_SECTOR;
-    uint8_t *buf = (uint8_t *)kmalloc(bytes);
+    uint8_t *buf = (uint8_t *)kmalloc_tag(bytes, "proc-blk");
     if (!buf) return (uint64_t)(int64_t)SAYLTER_ENOSPC;
 
     int err = 0;
@@ -1794,7 +1796,8 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
         if (cap > 32u) cap = 32u;
 
         struct VfsDirEntry *ents =
-            (struct VfsDirEntry *)kmalloc((uint32_t)(sizeof(struct VfsDirEntry) * cap));
+            (struct VfsDirEntry *)kmalloc_tag((uint32_t)(sizeof(struct VfsDirEntry) * cap),
+                                              "proc-dir");
         if (!ents) {
             f->rax = (uint64_t)(int64_t)SAYLTER_ENOSPC;
             break;
@@ -2049,12 +2052,17 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
             }
         }
 
+        /* 一帧的脏矩形一次性聚合提交：cmpd 每次最多给 64 个矩形，
+         * 逐条提交会让每条都吃一次宿主往返延迟，这里必须批处理。
+         * 批处理窗口之外的行为完全不变（见 gpu.h 的说明）。 */
+        gpu_batch_begin();
         for (uint32_t i = 0; i < (uint32_t)count; i++) {
             const int32_t *r = &rects[i * 4u];
             if (r[2] <= 0 || r[3] <= 0) continue;
             vbe_swap_rect((uint16_t)r[0], (uint16_t)r[1],
                           (uint16_t)r[2], (uint16_t)r[3]);
         }
+        gpu_batch_end();
         f->rax = 0;
         break;
     }
@@ -2083,6 +2091,87 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
 
     case SYS_GUI_CURSOR:
         f->rax = (uint64_t)gui_pe_sys_cursor(p, f->rdi);
+        break;
+
+    /* ---- 离屏表面（DX 式渲染） ---- */
+    case SYS_WIN_SURFACE:
+        f->rax = (uint64_t)gui_pe_sys_surface(p, f->rdi);
+        break;
+
+    case SYS_WIN_COMMIT:
+        f->rax = (uint64_t)gui_pe_sys_commit(p, f->rdi, f->rsi, f->rdx, f->r10);
+        break;
+
+    /* ---- 系统文本渲染（应用不自带字模） ---- */
+    case SYS_TEXT_DRAW:
+        f->rax = (uint64_t)gui_pe_sys_text(p, f->rdi);
+        break;
+
+    /* ---- SGDS：Saylter Graphics Display Subsystem ----
+     * ABI 见 src/include/sgds.h，规格见 docs/sgds.md。
+     * 骨架阶段只有 48 / 61 / 62 落到实处，其余号段一律 EIO：
+     * 返回成功却什么都不做，会让 libsgds 的每条判断都失去意义。 */
+    case SYS_SGDS_QUERY: {
+        struct sgds_query q;
+
+        if (!p) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        sgds_query(&q);
+        if (user_write_buf(p, f->rdi, (const char *)&q, (int)sizeof(q)) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        f->rax = 0;
+        break;
+    }
+
+    case SYS_SGDS_STATUS: {
+        struct sgds_status st;
+
+        if (!p) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        sgds_status(&st);
+        if (user_write_buf(p, f->rdi, (const char *)&st, (int)sizeof(st)) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        f->rax = 0;
+        break;
+    }
+
+    case SYS_SGDS_RESET:
+        if (!p) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        /* 复位会拆掉 GPU 后端并让整机回落到 CPU 渲染，属于管理操作 */
+        if (!(p->caps & SAYLTER_CAP_ADMIN)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        f->rax = (uint64_t)(int64_t)sgds_reset((uint32_t)f->rdi, (uint32_t)f->rsi);
+        break;
+
+    case SYS_SGDS_DEVICE_OPEN:
+    case SYS_SGDS_DEVICE_CLOSE:
+    case SYS_SGDS_CONTEXT_CREATE:
+    case SYS_SGDS_CONTEXT_DESTROY:
+    case SYS_SGDS_ALLOC:
+    case SYS_SGDS_FREE:
+    case SYS_SGDS_QUEUE_CREATE:
+    case SYS_SGDS_QUEUE_DESTROY:
+    case SYS_SGDS_SUBMIT:
+    case SYS_SGDS_FENCE_WAIT:
+    case SYS_SGDS_SCANOUT_BIND:
+    case SYS_SGDS_FLIP:
+        /* 未实现的号段统一 EIO。先查能力位再回 EIO 没有意义：
+         * 现在无论调用方是谁都拿不到服务，把 EPERM 排在前面只会
+         * 让调试者误以为"提权就能用"。 */
+        f->rax = (uint64_t)(int64_t)SAYLTER_EIO;
         break;
 
     default:
@@ -2947,15 +3036,34 @@ int process_service_rpc(const char *name, const void *req, uint32_t req_len,
     int rc = proc_port_send(0, (uint32_t)pid, (const uint8_t *)req, req_len);
 
     /* 服务刚启动、还没执行到 SYS_PORT_OPEN 时邮箱是关闭的。这不是
-     * 错误，而是启动竞态：先借给它一个切片完成初始化，再重发。
-     * 重试上限很小，避免服务反复崩溃时把 RPC 拖成死循环。 */
-    for (int i = 0; i < 4 && rc == SAYLTER_ENOENT; i++) {
-        process_service_run_slice(name, PROC_SVC_RUN_TICKS);
-        if (process_service_pid(name) != pid) break;
-        rc = proc_port_send(0, (uint32_t)pid, (const uint8_t *)req, req_len);
+     * 错误而是启动竞态：fsd 在打开端口前要读入 SlyzFS 模块并挂载卷，
+     * 那一步的耗时远不止几个时间片。这里按调用方给的超时预算反复借
+     * 切片推进服务，直到端口就绪、服务进程消失或预算用完。
+     * 固定次数的重试会把“还在初始化”误判成“服务不可用”，调用方随即
+     * 关闭服务并回退内核后端，表现为整个文件系统降级。 */
+    if (rc == SAYLTER_ENOENT) {
+        uint64_t send_deadline = g_uptime_ms +
+                                 (uint64_t)(timeout_ms ? timeout_ms : 2000u);
+        while (rc == SAYLTER_ENOENT) {
+            struct Process *svc = proc_by_pid((uint32_t)pid);
+            if (!svc || svc->state == PROC_EXITED ||
+                svc->state == PROC_FAULTED) {
+                break;
+            }
+            if (process_service_pid(name) != pid) break;
+            process_service_run_slice(name, PROC_SVC_RUN_TICKS);
+            rc = proc_port_send(0, (uint32_t)pid, (const uint8_t *)req, req_len);
+            if (rc != SAYLTER_ENOENT) break;
+            if (g_uptime_ms >= send_deadline) break;
+            __asm__ volatile ("pause");
+        }
     }
 
     if (rc != 0) {
+        struct Process *svc = proc_by_pid((uint32_t)pid);
+        printk("[RPC] %s: send failed rc=%d pid=%d proc=%s port=%d\n",
+               name, rc, pid, svc ? "live" : "gone",
+               svc ? (int)svc->port.open : -1);
         rpc_lock_release();
         g_rpc_active[cpu] = 0;
         return rc;
@@ -3039,6 +3147,16 @@ int process_service_count(struct ProcServiceInfo *out, int cap) {
 }
 
 /* 服务宿主自测：崩溃重启、重启间隔、重启上限、正常退出不重启。 */
+/* 服务表里可能已经常驻 fsd / netd，自测不能再假设"下标 0 就是本次
+ * 登记的服务"。所有断言统一按名字定位，计数只作诊断输出。 */
+static int svc_index_of(const struct ProcServiceInfo *list, int count,
+                        const char *name) {
+    for (int i = 0; i < count; i++) {
+        if (svc_name_eq(list[i].name, name)) return i;
+    }
+    return -1;
+}
+
 int process_service_selftest(void) {
     uint32_t crash_len = (uint32_t)(userdemo_blob_end - userdemo_blob);
     uint32_t once_len = (uint32_t)(fdtest_blob_end - fdtest_blob);
@@ -3069,10 +3187,14 @@ int process_service_selftest(void) {
         return 0;
     }
 
-    if (process_service_count(info, PROC_SVC_MAX) != 1) {
-        printk("svctest: service count %d (expect 1)\n",
-               process_service_count(info, PROC_SVC_MAX));
-        pass = 0;
+    /* fsd / netd 是常驻服务，服务表里本来就不止一条：这里只确认
+     * crash 服务已经登记进来，不再用"总数等于 1"当断言。 */
+    {
+        int count = process_service_count(info, PROC_SVC_MAX);
+        if (svc_index_of(info, count, "svctest-crash") < 0) {
+            printk("svctest: crash service missing (count %d)\n", count);
+            pass = 0;
+        }
     }
 
     /* 反复 poll 直到服务放弃。中间记录每次启动被观察到的时刻，
@@ -3084,11 +3206,14 @@ int process_service_selftest(void) {
         int cnt = process_service_count(snap, PROC_SVC_MAX);
         if (cnt < 1) break;
 
-        if (snap[0].starts > seen_starts && snap[0].starts <= 4) {
-            start_ms[snap[0].starts - 1] = g_uptime_ms;
-            seen_starts = snap[0].starts;
+        int si = svc_index_of(snap, cnt, "svctest-crash");
+        if (si < 0) break;
+
+        if (snap[si].starts > seen_starts && snap[si].starts <= 4) {
+            start_ms[snap[si].starts - 1] = g_uptime_ms;
+            seen_starts = snap[si].starts;
         }
-        if (snap[0].state == PROC_SVC_FAILED) break;
+        if (snap[si].state == PROC_SVC_FAILED) break;
 
         svc_wait_ms(20);
     }
@@ -3097,21 +3222,30 @@ int process_service_selftest(void) {
         printk("svctest: service disappeared\n");
         return 0;
     }
-    if (info[0].state != PROC_SVC_FAILED) {
-        printk("svctest: state %d (expect FAILED %d)\n",
-               info[0].state, PROC_SVC_FAILED);
-        pass = 0;
+    {
+        int count = process_service_count(info, PROC_SVC_MAX);
+        int si = svc_index_of(info, count, "svctest-crash");
+        if (si < 0) {
+            printk("svctest: crash service vanished after polling\n");
+            return 0;
+        }
+        if (info[si].state != PROC_SVC_FAILED) {
+            printk("svctest: state %d (expect FAILED %d)\n",
+                   info[si].state, PROC_SVC_FAILED);
+            pass = 0;
+        }
+        if (info[si].starts != 3) {
+            printk("svctest: starts %u (expect 3)\n",
+                   (unsigned int)info[si].starts);
+            pass = 0;
+        }
+        if (info[si].restarts != 2) {
+            printk("svctest: restarts %u (expect 2)\n",
+                   (unsigned int)info[si].restarts);
+            pass = 0;
+        }
     }
-    if (info[0].starts != 3) {
-        printk("svctest: starts %u (expect 3)\n",
-               (unsigned int)info[0].starts);
-        pass = 0;
-    }
-    if (info[0].restarts != 2) {
-        printk("svctest: restarts %u (expect 2)\n",
-               (unsigned int)info[0].restarts);
-        pass = 0;
-    }    if (start_ms[0] == 0 || start_ms[1] == 0) {
+    if (start_ms[0] == 0 || start_ms[1] == 0) {
         printk("svctest: restart timestamps missing\n");
         pass = 0;
     } else {

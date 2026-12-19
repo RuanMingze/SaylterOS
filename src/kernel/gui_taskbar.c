@@ -1,6 +1,20 @@
 /* gui_taskbar.c - taskbar: layout, clock, search panel, start/power/network menus, running indicators. */
 
 #include "gui_internal.h"
+#include "a11y.h"
+
+/* 串口诊断：任务栏/桌面启动应用的路径也要能看见，
+ * 否则"点了图标但窗口没出现"只能靠猜。 */
+extern void kserial_puts(const char *s);
+extern void kserial_dec32(uint32_t v);
+
+static void tb_log_app(const char *tag, int win) {
+    kserial_puts("[GUI] ");
+    kserial_puts(tag);
+    kserial_puts(" win=");
+    kserial_dec32((uint32_t)(win < 0 ? 0 : win));
+    kserial_puts("\r\n");
+}
 
 int g_search_open = 0;
 char g_search[64];
@@ -42,22 +56,17 @@ static int g_drag_active = 0;
 static int g_tb_menu_kind = 0;     /* 1=固定应用，2=运行窗口 */
 static int g_tb_menu_slot = 0;
 static int g_tb_menu_win = -1;
-struct GuiAppDef {
-    const char *name;
-    const char *desc;
-    int         win;
-    int         hidden;   /* 1 = 不在任务栏显示，只在搜索面板出现 */
-};
 
 const struct GuiAppDef g_apps[GUI_APP_COUNT] = {
-    { "Files",        "Browse your home directory",      WIN_FILES,    0 },
-    { "Text Editor",  "Create and edit text files",       WIN_EDITOR,   0 },
-    { "Terminal",     "Run shell commands in a window",   WIN_TERM,     0 },
-    { "Browser",      "Browse http pages (HTML + CSS)",   WIN_BROWSER,  0 },
-    { "Settings",     "Boot mode, clock and account",     WIN_SETTINGS, 0 },
-    { "Task Manager", "CPU, memory, disk and processes",  WIN_TASKMGR,  0 },
-    { "Calculator",   "Arithmetic with divide-by-zero guard", WIN_CALC, 0 },
-    { "SylFault",     "Crash, dump and memory leak lab",  WIN_SLYZ,     1 }
+    { "Files",        "Browse your home directory",      "files",      WIN_FILES,    0 },
+    { "Text Editor",  "Create and edit text files",       "editor",     WIN_EDITOR,   0 },
+    { "Terminal",     "Run shell commands in a window",   "terminal",   WIN_TERM,     0 },
+    { "Browser",      "Browse http pages (HTML + CSS)",   "browser",    WIN_BROWSER,  0 },
+    { "Settings",     "Boot mode, clock and account",     "settings",   WIN_SETTINGS, 0 },
+    { "Task Manager", "CPU, memory, disk and processes",  "taskmgr",    WIN_TASKMGR,  0 },
+    { "Calculator",   "Arithmetic with divide-by-zero guard", "calculator", WIN_CALC, 0 },
+    { "About",        "Version, license and system build",    "slyzver",    WIN_SLYZVER, 0 },
+    { "SylFault",     "Crash, dump and memory leak lab",  "sylfault",   WIN_SLYZ,     1 }
 };
 
 /* ============================================================
@@ -79,6 +88,12 @@ static int g_tb_pos = GUI_TB_BOTTOM;
 
 int gui_tb_pos(void) { return g_tb_pos; }
 
+/* 竖向任务栏的左边（LEFT 贴 0，RIGHT 贴 gW - GUI_TASKBAR_W）。
+ * 竖向布局的所有坐标都从这里推导，避免左右两套代码分叉。 */
+static int tb_vx(void) {
+    return (g_tb_pos == GUI_TB_RIGHT) ? gW - GUI_TASKBAR_W : 0;
+}
+
 int gui_taskbar_bar_y(void) {
     if (g_tb_pos == GUI_TB_TOP) return 0;
     if (g_tb_pos == GUI_TB_BOTTOM) return gH - GUI_TASKBAR_H;
@@ -94,7 +109,7 @@ int gui_work_top(void) {
 }
 
 int gui_work_right(void) {
-    return gW;
+    return (g_tb_pos == GUI_TB_RIGHT) ? gW - GUI_TASKBAR_W : gW;
 }
 
 int gui_work_bottom(void) {
@@ -103,12 +118,23 @@ int gui_work_bottom(void) {
 
 int gui_in_taskbar(int x, int y) {
     if (g_tb_pos == GUI_TB_LEFT) return x < GUI_TASKBAR_W;
+    if (g_tb_pos == GUI_TB_RIGHT) return x >= gW - GUI_TASKBAR_W;
     if (g_tb_pos == GUI_TB_TOP) return y < GUI_TASKBAR_H;
     return y >= gH - GUI_TASKBAR_H;
 }
 
 static int tb_horizontal(void) {
-    return g_tb_pos != GUI_TB_LEFT;
+    return g_tb_pos != GUI_TB_LEFT && g_tb_pos != GUI_TB_RIGHT;
+}
+
+/* 竖向任务栏里弹出菜单的左边：LEFT 时贴在任务栏右侧，RIGHT 时
+ * 贴在任务栏左侧，否则菜单会跑到屏幕外面去。 */
+static int tb_menu_x(int w) {
+    if (g_tb_pos == GUI_TB_RIGHT) {
+        int x = tb_vx() - w - 8;
+        return (x < 8) ? 8 : x;
+    }
+    return GUI_TASKBAR_W + 8;
 }
 
 /* SlyzFS 桥接层导出的接口（与 gui.c 使用同一套） */
@@ -168,6 +194,8 @@ void gui_taskbar_prefs_load(void) {
                 g_tb_pos = GUI_TB_TOP;
             } else if (tb_prefix(line, "taskbar=left")) {
                 g_tb_pos = GUI_TB_LEFT;
+            } else if (tb_prefix(line, "taskbar=right")) {
+                g_tb_pos = GUI_TB_RIGHT;
             } else if (tb_prefix(line, "pin=")) {
                 char *p = line + 4;
                 while (*p && g_pin_count < TB_MAX_PIN) {
@@ -215,6 +243,7 @@ static void tb_pin_save(void) {
     int p = 0;
     const char *tb = (g_tb_pos == GUI_TB_TOP) ? "taskbar=top\n" :
                      (g_tb_pos == GUI_TB_LEFT) ? "taskbar=left\n" :
+                     (g_tb_pos == GUI_TB_RIGHT) ? "taskbar=right\n" :
                                                  "taskbar=bottom\n";
     while (*tb && p < 60) out[p++] = *tb++;
     const char *head = "pin=";
@@ -235,7 +264,7 @@ static void tb_pin_save(void) {
 }
 
 void gui_taskbar_set_pos(int pos) {
-    if (pos < GUI_TB_BOTTOM || pos > GUI_TB_LEFT) return;
+    if (pos < GUI_TB_BOTTOM || pos > GUI_TB_RIGHT) return;
     if (pos == g_tb_pos) return;
     g_tb_pos = pos;
     tb_pin_save();
@@ -298,7 +327,7 @@ ui_rect tb_pin_rect(int slot) {
         int x0 = tb_h_group_x0(g_pin_count);
         return (ui_rect){ x0 + slot * 48, gui_taskbar_bar_y() + 8, 40, 40 };
     }
-    return (ui_rect){ 16, TB_PIN_Y0 + slot * TB_PIN_STEP, 56, TB_PIN_H };
+    return (ui_rect){ tb_vx() + 16, TB_PIN_Y0 + slot * TB_PIN_STEP, 56, TB_PIN_H };
 }
 
 ui_rect tb_more_rect(void) {
@@ -306,7 +335,7 @@ ui_rect tb_more_rect(void) {
         int x0 = tb_h_group_x0(g_pin_count);
         return (ui_rect){ x0 + g_pin_count * 48, gui_taskbar_bar_y() + 8, 40, 40 };
     }
-    return (ui_rect){ 16, tb_net_rect().y - 56, 56, 48 };
+    return (ui_rect){ tb_vx() + 16, tb_net_rect().y - 56, 56, 48 };
 }
 
 /* 当前需要在任务栏"运行中窗口"区域列出的窗口（排除已固定的）。
@@ -355,14 +384,14 @@ static ui_rect tb_avatar_rect(void) {
     if (tb_horizontal()) {
         return (ui_rect){ 16, gui_taskbar_bar_y() + 8, 40, 40 };
     }
-    return (ui_rect){ 16, 20, 56, 56 };
+    return (ui_rect){ tb_vx() + 16, 20, 56, 56 };
 }
 
 static ui_rect tb_search_rect(void) {
     if (tb_horizontal()) {
         return (ui_rect){ 64, gui_taskbar_bar_y() + 8, 220, 40 };
     }
-    return (ui_rect){ 16, 88, 56, 56 };
+    return (ui_rect){ tb_vx() + 16, 88, 56, 56 };
 }
 
 /* 参数是运行中窗口列表里的槽位序号（0..n-1），不是窗口 id。 */
@@ -372,15 +401,15 @@ static ui_rect tb_win_rect(int slot) {
         int x0 = tb_h_group_x0(g_pin_count) + shown * 48 + 8;
         return (ui_rect){ x0 + slot * 48, gui_taskbar_bar_y() + 8, 40, 40 };
     }
-    return (ui_rect){ 12 + (slot % 2) * 34, tb_win_base() + (slot / 2) * 30,
-                      30, 26 };
+    return (ui_rect){ tb_vx() + 12 + (slot % 2) * 34,
+                      tb_win_base() + (slot / 2) * 30, 30, 26 };
 }
 
 ui_rect tb_net_rect(void) {
     if (tb_horizontal()) {
         return (ui_rect){ gW - 224, gui_taskbar_bar_y() + 8, 40, 40 };
     }
-    return (ui_rect){ 16, gH - 200, 56, 48 };
+    return (ui_rect){ tb_vx() + 16, gH - 200, 56, 48 };
 }
 
 /* 任务栏日期文本：MM-DD，固定 5 字符，和 "HH:MM" 等宽对齐。 */
@@ -404,15 +433,23 @@ ui_rect tb_clock_rect(void) {
         return (ui_rect){ gW - 124, gui_taskbar_bar_y() + 8, 104, 40 };
     }
     /* 单行 "HH:MM" 需要 80px（16px/字符），竖排任务栏宽度 88。
-     * 留出左右各 2px 内边距，避免最后一个字符被圆角面板裁掉。 */
-    return (ui_rect){ 2, gH - 156, 84, 88 };
+     * 留出左右各 2px 内边距，避免最后一个字符被圆角面板裁掉。
+     * 收起态只显示时间，卡片压到单行高度；日期属于日历卡片的详情，
+     * 只有点开后才需要第二行，那时高度回到 88。底部恒对齐电源按钮
+     * 上方，展开时向上生长，卡片不会整体跳动。 */
+    /* 收起态卡片锚在原两行卡片区间的垂直中心：上下到网络/电源按钮
+     * 各留一段匀称的间距，不会出现"顶部空一大块、底部贴死"。 */
+    if (g_time_menu) {
+        return (ui_rect){ tb_vx() + 2, gH - 156, 84, 88 };
+    }
+    return (ui_rect){ tb_vx() + 2, gH - 136, 84, 48 };
 }
 
 static ui_rect tb_power_rect(void) {
     if (tb_horizontal()) {
         return (ui_rect){ gW - 172, gui_taskbar_bar_y() + 8, 40, 40 };
     }
-    return (ui_rect){ 16, gH - 64, 56, 48 };
+    return (ui_rect){ tb_vx() + 16, gH - 64, 56, 48 };
 }
 
 static int tb_menu_y(int h) {
@@ -436,32 +473,36 @@ ui_rect search_panel_rect(void) {
     if (tb_horizontal()) {
         return (ui_rect){ (gW - 440) / 2, tb_menu_y(h), 440, h };
     }
-    return (ui_rect){ GUI_TASKBAR_W + 10, 96, 440, h };
+    return (ui_rect){ tb_menu_x(440), 96, 440, h };
 }
 
 ui_rect user_menu_rect(void) {
     if (tb_horizontal()) {
         return (ui_rect){ 16, tb_menu_y(176), 300, 176 };
     }
-    return (ui_rect){ GUI_TASKBAR_W + 8, 20, 300, 176 };
+    return (ui_rect){ tb_menu_x(300), 20, 300, 176 };
 }
 
 ui_rect power_menu_rect(void) {
     if (tb_horizontal()) {
         return (ui_rect){ gW - 316, tb_menu_y(230), 300, 230 };
     }
-    return (ui_rect){ GUI_TASKBAR_W + 8, gH - 250, 300, 230 };
+    return (ui_rect){ tb_menu_x(300), gH - 250, 300, 230 };
 }
 
 ui_rect net_menu_rect(void) {
+    /* 高度按内容算：标题 14、状态行 56、音量 96、滑块 136、分隔线 168、
+     * 八个字段 190..446、底部链路提示最多两行到 550。旧高度 520 会把
+     * "No link" 说明画到面板外（表现为“说明文字不见”）。 */
     if (tb_horizontal()) {
-        return (ui_rect){ gW - 536, tb_menu_y(520), 520, 520 };
+        return (ui_rect){ gW - 536, tb_menu_y(576), 520, 576 };
     }
-    return (ui_rect){ GUI_TASKBAR_W + 8, gH - 560, 520, 520 };
+    return (ui_rect){ tb_menu_x(520), gH - 616, 520, 576 };
 }
 
 static ui_rect volume_slider_rect(const ui_rect *p) {
-    return (ui_rect){ p->x + 20, p->y + 128, p->w - 40, 14 };
+    /* 与 "VOLUME" 标签留 8px 呼吸，旧坐标 y+128 正好贴住 32px 字底。 */
+    return (ui_rect){ p->x + 20, p->y + 136, p->w - 40, 14 };
 }
 
 /* ---------- 搜索 ---------- */
@@ -481,11 +522,14 @@ void launch_app(int win) {
     /* 已打开的应用只恢复并聚焦，不能重新初始化（否则终端内容、
      * 编辑器缓冲会被清空）。 */
     if (win >= 0 && win < GUI_WIN_MAX && g_wins[win].open) {
+        tb_log_app("launch existing", win);
         if (g_wins[win].minimized) win_restore_from_min(win);
         win_focus(win);
         g_search_open = 0;
         return;
     }
+
+    tb_log_app("launch new", win);
 
     if (win == WIN_FILES) {
         const struct AuthUser *u = auth_current();
@@ -508,6 +552,9 @@ void launch_app(int win) {
         gui_app_start(WIN_SETTINGS, "system\\apps\\settings.slyz");
     } else if (win == WIN_TASKMGR) {
         gui_app_start(WIN_TASKMGR, "system\\apps\\taskmgr.slyz");
+    } else if (win == WIN_SLYZVER) {
+        /* 关于本机：独立 Slyz3 应用，窗口内部自行声明固定尺寸。 */
+        gui_app_start(WIN_SLYZVER, "system\\apps\\slyzver.slyz");
     } else if (win == WIN_SLYZ) {
         /* SylFault：开发工具，不在任务栏出现，只能从搜索启动。
          * 镜像缺失时窗口仍会打开并显示通用 Slyz 页，便于诊断系统盘。 */
@@ -515,6 +562,7 @@ void launch_app(int win) {
     }
     win_open(win);
     g_search_open = 0;
+    tb_log_app("launch done", win);
 }
 int gui_hover_id(void) {
     int x = g_mx;
@@ -550,7 +598,7 @@ int gui_hover_id(void) {
         return g_point_in(&p, x, y) ? 67 : 0;
     }
 
-    if (x < GUI_TASKBAR_W) {
+    if (x >= tb_vx() && x < tb_vx() + GUI_TASKBAR_W) {
         ui_rect av = tb_avatar_rect();
         if (g_point_in(&av, x, y)) return 1;
         ui_rect sr = tb_search_rect();
@@ -610,7 +658,7 @@ int gui_hover_rect(int id, ui_rect *out) {
         return 1;
     }
     if (id == 4) {
-        *out = (ui_rect){ 0, 0, GUI_TASKBAR_W, gH };
+        *out = (ui_rect){ tb_vx(), 0, GUI_TASKBAR_W, gH };
         return 1;
     }
     if (id >= 10 && id < 10 + TB_MAX_PIN) {
@@ -677,34 +725,27 @@ int gui_hover_rect(int id, ui_rect *out) {
 
 /* ---------- 任务栏渲染 ---------- */
 
-/* 应用图标：任务栏固定区与运行列表共用 */
+/* 应用图标：任务栏固定区与运行列表共用。
+ * 具体来源由 gui_icon_draw 决定：内嵌 ICON 段 → 同名 .slyo/.png →
+ * system\icons → 内置矢量回退。 */
 static void tb_draw_app_icon(int win, int x, int y, int s, uint32_t color) {
-    if (win == WIN_FILES) {
-        icon_folder(x, y, s, color);
-    } else if (win == WIN_EDITOR) {
-        icon_editor(x, y, s, color);
-    } else if (win == WIN_TERM) {
-        icon_terminal(x, y, s, color);
-    } else if (win == WIN_BROWSER) {
-        icon_globe(x, y, s, color);
-    } else if (win == WIN_TASKMGR) {
-        icon_chart(x, y, s, color);
-    } else if (win == WIN_CALC) {
-        icon_calc(x, y, s, color);
-    } else if (win == WIN_EXTERNAL) {
-        icon_editor(x, y, s, color);
-    } else {
-        icon_settings(x, y, s, color);
-    }
+    gui_icon_draw(win, x, y, s, color);
 }
 
 /* Windows 11 风格横向任务栏：头像/搜索在左，应用居中，托盘在右。 */
 static void gui_taskbar_render_h(void) {
     int bar_y = gui_taskbar_bar_y();
     ui_rect bar = { 0, bar_y, gW, GUI_TASKBAR_H };
-    ui_gradient_v(bar, C_BAR_TOP, C_BAR_BOT);
-    ui_hline(0, (g_tb_pos == GUI_TB_TOP) ? bar_y + GUI_TASKBAR_H - 1 : bar_y,
-             gW, C_BORDER);
+    /* Win11 任务栏是平涂 + 一道极细高光，不用垂直渐变：上下渐变是
+     * 2010 年网页按钮的语汇，套在系统外壳上立刻显廉价。 */
+    ui_rect_fill(bar, C_BAR_TOP);
+    if (g_tb_pos == GUI_TB_TOP) {
+        ui_hline(0, bar_y + GUI_TASKBAR_H - 1, gW, C_BORDER);
+        ui_hline(0, bar_y, gW, C_PANEL3);
+    } else {
+        ui_hline(0, bar_y, gW, C_BORDER);
+        ui_hline(0, bar_y + 1, gW, C_PANEL3);
+    }
 
     const struct AuthUser *u = auth_current();
     const char *uname = u ? u->name : "?";
@@ -717,9 +758,10 @@ static void gui_taskbar_render_h(void) {
     ui_rect sr = tb_search_rect();
     int sr_hover = g_point_in(&sr, g_mx, g_my);
     hunt_add(sr);
-    ui_round_panel(sr, 8, sr_hover ? C_ACCENT : C_BORDER,
-                   g_search_open ? C_SEL : C_PANEL2);
-    icon_search(sr.x + 16, sr.y + 20, 10, sr_hover ? C_ACCENT3 : C_DIM);
+    /* Win11 搜索是胶囊形、无描边，靠背景明度区分 hover 与展开 */
+    ui_round_fill(sr, sr.h / 2,
+                  (sr_hover || g_search_open) ? C_PANEL3 : C_PANEL2);
+    icon_search(sr.x + 20, sr.y + sr.h / 2, 12, sr_hover ? C_TEXT : C_DIM);
     ui_text_transparent(sr.x + 36, sr.y + 4, "Search", C_DIM);
 
     int shown = g_pin_count < tb_pin_slots() ? g_pin_count : tb_pin_slots();
@@ -729,13 +771,16 @@ static void gui_taskbar_render_h(void) {
         int hover = g_point_in(&r, g_mx, g_my);
         int open = (win >= 0 && win < GUI_WIN_MAX && g_wins[win].open);
         hunt_add(r);
-        ui_round_panel(r, 8, hover ? C_ACCENT : (open ? C_ACCENT2 : C_BORDER),
-                       hover ? C_HOVER : C_PANEL2);
-        tb_draw_app_icon(win, r.x + 10, r.y + 10, 20,
-                         open ? C_ACCENT3 : C_DIM);
+        /* Win11 图标零容器：常态完全透明，只有 hover 才浮出圆角块。
+         * 运行状态用底部小条表达，不再给每个图标套固定边框。 */
+        if (hover) {
+            ui_round_fill(r, 6, C_HOVER);
+        }
+        tb_draw_app_icon(win, r.x + (r.w - 24) / 2, r.y + (r.h - 24) / 2,
+                         24, C_TEXT);
         if (open) {
-            vbe_fill_rect((uint16_t)(r.x + 12), (uint16_t)(r.y + r.h - 3),
-                          16, 3, C_ACCENT);
+            ui_round_fill((ui_rect){ r.x + (r.w - 6) / 2, r.y + r.h - 5, 6, 3 },
+                          1, C_ACCENT3);
         }
     }
 
@@ -743,8 +788,9 @@ static void gui_taskbar_render_h(void) {
         ui_rect mr = tb_more_rect();
         int hover = g_point_in(&mr, g_mx, g_my);
         hunt_add(mr);
-        ui_round_panel(mr, 8, hover ? C_ACCENT : C_BORDER,
-                       g_tb_overflow ? C_SEL : C_PANEL2);
+        if (hover || g_tb_overflow) {
+            ui_round_fill(mr, 6, g_tb_overflow ? C_SEL : C_HOVER);
+        }
         vbe_fill_rect((uint16_t)(mr.x + 12), (uint16_t)(mr.y + 17), 16, 3,
                       hover ? C_ACCENT3 : C_DIM);
         vbe_fill_rect((uint16_t)(mr.x + 12), (uint16_t)(mr.y + 23), 10, 3,
@@ -760,40 +806,71 @@ static void gui_taskbar_render_h(void) {
         int active = (g_focus == i);
         int minimized = g_wins[i].minimized;
         hunt_add(r);
-        ui_round_panel(r, 8, active ? C_ACCENT : (hover ? C_ACCENT2 : C_BORDER),
-                       minimized ? C_PANEL : (active ? C_SEL : C_PANEL2));
-        tb_draw_app_icon(i, r.x + 10, r.y + 10, 20,
-                         minimized ? C_DIM : (active ? C_TEXT : C_DIM));
         if (active) {
-            vbe_fill_rect((uint16_t)(r.x + 12), (uint16_t)(r.y + r.h - 3),
-                          16, 3, C_ACCENT);
+            ui_round_fill(r, 6, C_SEL);
+        } else if (hover) {
+            ui_round_fill(r, 6, C_HOVER);
+        }
+        tb_draw_app_icon(i, r.x + (r.w - 24) / 2, r.y + (r.h - 24) / 2, 24,
+                         minimized ? C_DIM : C_TEXT);
+        if (active) {
+            ui_round_fill((ui_rect){ r.x + (r.w - 10) / 2, r.y + r.h - 5, 10, 3 },
+                          1, C_ACCENT3);
         }
     }
 
     ui_rect nr = tb_net_rect();
     int nr_hover = g_point_in(&nr, g_mx, g_my);
     hunt_add(nr);
-    ui_round_panel(nr, 8, nr_hover ? C_ACCENT : C_BORDER,
-                   nr_hover ? C_HOVER : C_PANEL2);
-    icon_net(nr.x + 10, nr.y + 12, 20, nr_hover ? C_ACCENT3 : C_DIM);
+    if (nr_hover) {
+        ui_round_fill(nr, 6, C_HOVER);
+    }
+    icon_net(nr.x + 10, nr.y + 12, 20, nr_hover ? C_TEXT : C_DIM);
     ui_round_fill((ui_rect){ nr.x + 26, nr.y + 28, 7, 7 }, 3,
                   net_ready() ? C_OK : C_ERR);
 
     ui_rect pr = tb_power_rect();
     int pr_hover = g_point_in(&pr, g_mx, g_my);
     hunt_add(pr);
-    ui_round_panel(pr, 8, pr_hover ? C_ERR : C_BORDER,
-                   pr_hover ? C_HOVER : C_PANEL2);
+    if (pr_hover) {
+        ui_round_fill(pr, 6, C_HOVER);
+    }
     icon_power(pr.x + 20, pr.y + 20, 9, pr_hover ? C_ERR : C_DIM);
+
+    /* 无障碍状态徽章：只画已开启的功能，固定在时钟左侧。
+     * 顺序恒为 粘滞键(S) / 筛选键(F) / 鼠标键(M)，位置不随开关变化，
+     * 避免用户每次都要重新找。 */
+    {
+        ui_rect cb = tb_clock_rect();
+        int bx = cb.x - 4;
+        if (a11y_mousekeys()) {
+            bx -= 30;
+            ui_rect b = { bx, cb.y + 2, 26, 30 };
+            ui_round_fill(b, 7, C_PANEL3);
+            ui_text_transparent(b.x + 5, b.y - 1, "M", C_OK);
+        }
+        if (a11y_filter()) {
+            bx -= 30;
+            ui_rect b = { bx, cb.y + 2, 26, 30 };
+            ui_round_fill(b, 7, C_PANEL3);
+            ui_text_transparent(b.x + 5, b.y - 1, "F", C_WARN);
+        }
+        if (a11y_sticky()) {
+            bx -= 30;
+            ui_rect b = { bx, cb.y + 2, 26, 30 };
+            ui_round_fill(b, 7, C_PANEL3);
+            ui_text_transparent(b.x + 5, b.y - 1, "S", C_ACCENT);
+        }
+    }
 
     char clock[6];
     gui_clock_text(clock);
     ui_rect clock_box = tb_clock_rect();
     int ck_hover = g_point_in(&clock_box, g_mx, g_my);
     hunt_add(clock_box);
-    ui_round_panel(clock_box, 8,
-                   (g_time_menu || ck_hover) ? C_ACCENT : C_BORDER,
-                   (g_time_menu || ck_hover) ? C_HOVER : C_PANEL2);
+    if (g_time_menu || ck_hover) {
+        ui_round_fill(clock_box, 6, C_HOVER);
+    }
     ui_text_transparent(clock_box.x + 12, clock_box.y + 4, clock, C_TEXT);
 }
 
@@ -802,9 +879,12 @@ void gui_taskbar_render(void) {
         gui_taskbar_render_h();
         return;
     }
-    ui_rect bar = { 0, 0, GUI_TASKBAR_W, gH };
-    ui_gradient_v(bar, C_BAR_TOP, C_BAR_BOT);
-    ui_vline(GUI_TASKBAR_W - 1, 0, gH, C_BORDER);
+    int vx = tb_vx();
+    ui_rect bar = { vx, 0, GUI_TASKBAR_W, gH };
+    /* 与横向任务栏一致：平涂 + 单侧高光，不用渐变 */
+    ui_rect_fill(bar, C_BAR_TOP);
+    ui_vline(vx + GUI_TASKBAR_W - 1, 0, gH, C_BORDER);
+    ui_vline(vx + GUI_TASKBAR_W - 2, 0, gH, C_PANEL3);
 
     const struct AuthUser *u = auth_current();
     const char *uname = u ? u->name : "?";
@@ -815,9 +895,9 @@ void gui_taskbar_render(void) {
     ui_rect sr = tb_search_rect();
     int sr_hover = g_point_in(&sr, g_mx, g_my);
     hunt_add(sr);
-    ui_round_panel(sr, 14, sr_hover ? C_ACCENT : C_BORDER,
-                   g_search_open ? C_SEL : C_PANEL2);
-    icon_search(sr.x + 28, sr.y + 26, 12, sr_hover ? C_ACCENT3 : C_DIM);
+    ui_round_fill(sr, sr.w / 2,
+                  (sr_hover || g_search_open) ? C_PANEL3 : C_PANEL2);
+    icon_search(sr.x + sr.w / 2, sr.y + 26, 14, sr_hover ? C_TEXT : C_DIM);
 
     /* 固定应用：只画前 N 个能放下的槽位 */
     int shown = g_pin_count < tb_pin_slots() ? g_pin_count : tb_pin_slots();
@@ -828,20 +908,21 @@ void gui_taskbar_render(void) {
         int open = (win >= 0 && win < GUI_WIN_MAX && g_wins[win].open);
 
         hunt_add(r);
-        ui_round_panel(r, 14, hover ? C_ACCENT : (open ? C_ACCENT2 : C_BORDER),
-                       hover ? C_HOVER : C_PANEL2);
+        if (hover) {
+            ui_round_fill(r, 10, C_HOVER);
+        }
 
-        int ix = r.x + 14;
-        int iy = r.y + 10;
+        int ix = r.x + (r.w - 32) / 2;
+        int iy = r.y + (r.h - 32) / 2;
         if (g_drag_active && g_drag_slot == s) {
             ix += 4;
             iy += 4;
         }
-        tb_draw_app_icon(win, ix, iy, 28, open ? C_ACCENT3 : C_DIM);
+        tb_draw_app_icon(win, ix, iy, 32, C_TEXT);
 
         if (open) {
-            vbe_fill_rect((uint16_t)(r.x + 8), (uint16_t)(r.y + r.h - 4),
-                          40, 3, C_ACCENT);
+            ui_round_fill((ui_rect){ r.x + (r.w - 6) / 2, r.y + r.h - 4, 6, 3 },
+                          1, C_ACCENT3);
         }
     }
 
@@ -850,8 +931,9 @@ void gui_taskbar_render(void) {
         ui_rect mr = tb_more_rect();
         int hover = g_point_in(&mr, g_mx, g_my);
         hunt_add(mr);
-        ui_round_panel(mr, 14, hover ? C_ACCENT : C_BORDER,
-                       g_tb_overflow ? C_SEL : C_PANEL2);
+        if (hover || g_tb_overflow) {
+            ui_round_fill(mr, 10, g_tb_overflow ? C_SEL : C_HOVER);
+        }
         vbe_fill_rect((uint16_t)(mr.x + 18), (uint16_t)(mr.y + 22), 20, 3,
                       hover ? C_ACCENT3 : C_DIM);
         vbe_fill_rect((uint16_t)(mr.x + 18), (uint16_t)(mr.y + 29), 12, 3,
@@ -873,14 +955,16 @@ void gui_taskbar_render(void) {
         int minimized = g_wins[i].minimized;
 
         hunt_add(r);
-        ui_round_panel(r, 9,
-                       active ? C_ACCENT : (hover ? C_ACCENT2 : C_BORDER),
-                       minimized ? C_PANEL : (active ? C_SEL : C_PANEL2));
+        if (active) {
+            ui_round_fill(r, 8, C_SEL);
+        } else if (hover) {
+            ui_round_fill(r, 8, C_HOVER);
+        }
 
-        int ix = r.x + 7;
-        int iy = r.y + 5;
+        int ix = r.x + (r.w - 20) / 2;
+        int iy = r.y + (r.h - 20) / 2;
         uint32_t ic = minimized ? C_DIM : (active ? C_TEXT : C_DIM);
-        tb_draw_app_icon(i, ix, iy, 16, ic);
+        tb_draw_app_icon(i, ix, iy, 20, ic);
     }
 
     /* 网络状态：绿点 = 链路就绪且已配置，红点 = 不可用 */
@@ -889,32 +973,43 @@ void gui_taskbar_render(void) {
     hunt_add(nr);
     int netok = net_ready();
     uint32_t net_color = netok ? C_OK : C_ERR;
-    ui_round_panel(nr, 14, nr_hover ? C_ACCENT : C_BORDER,
-                   nr_hover ? C_HOVER : C_PANEL2);
-    icon_net(nr.x + 14, nr.y + 8, 28, nr_hover ? C_ACCENT3 : C_DIM);
+    if (nr_hover) {
+        ui_round_fill(nr, 10, C_HOVER);
+    }
+    icon_net(nr.x + 14, nr.y + 8, 28, nr_hover ? C_TEXT : C_DIM);
     ui_round_fill((ui_rect){ nr.x + 36, nr.y + 34, 9, 9 }, 4, net_color);
 
     ui_rect pr = tb_power_rect();
     int pr_hover = g_point_in(&pr, g_mx, g_my);
     hunt_add(pr);
-    ui_round_panel(pr, 14, pr_hover ? C_ERR : C_BORDER,
-                   pr_hover ? C_HOVER : C_PANEL2);
+    if (pr_hover) {
+        ui_round_fill(pr, 10, C_HOVER);
+    }
     icon_power(pr.x + 28, pr.y + 24, 10, pr_hover ? C_ERR : C_DIM);
 
     /* 任务栏时钟：上时间、下日期。竖排任务栏只有 88px 宽，
      * "HH:MM" 80px 正好占满，日期用 MM-DD 保持对齐。 */
     char clock[6];
     gui_clock_text(clock);
-    char date[6];
-    tb_date_text(date);
     ui_rect clock_box = tb_clock_rect();
     int ck_hover = g_point_in(&clock_box, g_mx, g_my);
     hunt_add(clock_box);
-    ui_round_panel(clock_box, 12,
-                   (g_time_menu || ck_hover) ? C_ACCENT : C_BORDER,
-                   (g_time_menu || ck_hover) ? C_HOVER : C_PANEL2);
-    ui_text_transparent(clock_box.x + 2, clock_box.y + 4, clock, C_TEXT);
-    ui_text_transparent(clock_box.x + 2, clock_box.y + 48, date, C_DIM);
+    if (g_time_menu || ck_hover) {
+        ui_round_fill(clock_box, 10, C_HOVER);
+    }
+    /* 竖排任务栏收起时只有 "HH:MM"：日期是日历卡片的详情，不点开不出现，
+     * 否则两行字挤在窄条里会和时钟粘成一片。收起态按卡片高度垂直居中，
+     * 展开态沿用原来的两行间距。 */
+    if (g_time_menu) {
+        char date[6];
+        tb_date_text(date);
+        ui_text_transparent(clock_box.x + 2, clock_box.y + 4, clock, C_TEXT);
+        ui_text_transparent(clock_box.x + 2, clock_box.y + 48, date, C_DIM);
+    } else {
+        ui_text_transparent(clock_box.x + 2,
+                            clock_box.y + (clock_box.h - 32) / 2,
+                            clock, C_TEXT);
+    }
 }
 
 /* ---------- 窗口渲染 ---------- */
@@ -956,19 +1051,8 @@ void gui_search_panel_render(void) {
         }
 
         ui_rect icon = { row.x + 12, row.y + 16, 32, 32 };
-        if (a->win == WIN_FILES) {
-            icon_folder(icon.x, icon.y, 32, C_ACCENT3);
-        } else if (a->win == WIN_EDITOR) {
-            icon_editor(icon.x, icon.y, 32, C_ACCENT3);
-        } else if (a->win == WIN_TASKMGR) {
-            icon_chart(icon.x, icon.y, 32, C_ACCENT3);
-        } else if (a->win == WIN_CALC) {
-            icon_calc(icon.x, icon.y, 32, C_ACCENT3);
-        } else if (a->hidden) {
-            icon_fault(icon.x, icon.y, 32, C_WARN);
-        } else {
-            icon_settings(icon.x, icon.y, 32, C_ACCENT3);
-        }
+        gui_icon_draw(a->win, icon.x, icon.y, 32,
+                      a->hidden ? C_WARN : C_ACCENT3);
 
         ui_text_transparent(row.x + 60, row.y + 4, LTR(a->name), C_TEXT);
         gui_text_n(row.x + 60, row.y + 34, LTR(a->desc), 20, C_DIM);
@@ -1027,9 +1111,10 @@ static ui_rect net_menu_close_rect(const ui_rect *p) {
     return (ui_rect){ p->x + p->w - 132, p->y + 10, 116, 34 };
 }
 
-/* 飞行模式开关：状态行右侧，与 Close 按钮错开一行 */
+/* 飞行模式开关：状态行右侧，垂直居中对齐状态文字。
+ * 旧坐标 y = p.y+48 会让按钮上沿盖住 y+52 的分隔线（"按钮穿墙"）。 */
 static ui_rect flight_toggle_rect(const ui_rect *p) {
-    return (ui_rect){ p->x + p->w - 228, p->y + 48, 88, 38 };
+    return (ui_rect){ p->x + p->w - 228, p->y + 54, 88, 36 };
 }
 
 void gui_net_menu_render(void) {
@@ -1063,6 +1148,9 @@ void gui_net_menu_render(void) {
 
     int fr_hover = g_point_in(&fr, g_mx, g_my);
     hunt_add(fr);
+    /* 单独一个 "OFF" 没有任何上下文，看起来像误插进来的按钮；
+     * 在它左侧补一行 FLIGHT 标签，用户才知道这是飞行模式开关。 */
+    ui_text_transparent(p.x + 188, p.y + 56, "FLIGHT", C_DIM);
     gui_button(fr, flight ? "ON" : "OFF", fr_hover, flight);
 
     /* 音量：软件增益，控制所有 MP3 播放 */
@@ -1088,7 +1176,7 @@ void gui_net_menu_render(void) {
     if (kx > vs.x + vs.w - 7) kx = vs.x + vs.w - 7;
     ui_round_fill((ui_rect){ kx - 7, vs.y - 3, 14, 20 }, 7, C_ACCENT3);
 
-    ui_hline(p.x + 16, p.y + 160, p.w - 32, C_BORDER);
+    ui_hline(p.x + 16, p.y + 166, p.w - 32, C_BORDER);
 
     char line[96];
     char ip_text[16];
@@ -1097,7 +1185,7 @@ void gui_net_menu_render(void) {
     if (ni) {
         /* 单列布局：两列在窄面板里会让右侧文本越过边界。
          * 全部字段一行一个，统一按面板宽度限字符数。 */
-        int y = p.y + 182;
+        int y = p.y + 188;
 
         net_format_ipv4(ni->ip, ip_text);
         g_copy(line, "IP      ", sizeof(line));
@@ -1415,7 +1503,7 @@ ui_rect time_menu_rect(void) {
     }
     int y = gH - TIME_MENU_H - 24;
     if (y < 16) y = 16;
-    return (ui_rect){ GUI_TASKBAR_W + 8, y, TIME_MENU_W, TIME_MENU_H };
+    return (ui_rect){ tb_menu_x(TIME_MENU_W), y, TIME_MENU_W, TIME_MENU_H };
 }
 
 /* 0=Sunday 的星期计算（Howard Hinnant 公式） */
@@ -1571,7 +1659,7 @@ ui_rect tb_overflow_rect(void) {
     int y = tb_more_rect().y + 48 - h;
     if (y < 16) y = 16;
     if (y + h > gH - 16) y = gH - 16 - h;
-    return (ui_rect){ GUI_TASKBAR_W + 8, y, TB_OVF_W, h };
+    return (ui_rect){ tb_menu_x(TB_OVF_W), y, TB_OVF_W, h };
 }
 
 void gui_tb_overflow_render(void) {
@@ -1735,7 +1823,7 @@ void gui_tb_menu_close(void) {
 
 void gui_taskbar_rclick(int x, int y) {
     if (tb_horizontal()) return;   /* 横向任务栏暂不提供右键菜单 */
-    if (x >= GUI_TASKBAR_W) return;
+    if (x >= tb_vx() + GUI_TASKBAR_W || x < tb_vx()) return;
     if (g_time_menu || g_tb_overflow) {
         g_time_menu = 0;
         g_tb_overflow = 0;

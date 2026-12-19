@@ -1,114 +1,268 @@
 # ============================================================
-# settings3.slyz3 - 桌面设置（SLYZ v3）
+# settings3.slyz3 - SaylterOS 设置（SLYZ v3 声明式 + 侧边导航）
 # ------------------------------------------------------------
-# 读写 etc\system.cfg：启动模式、语言、主题、时区、壁纸、头像。
-# 壁纸/头像支持 bmp/jpg/jpeg/png/svg，可从文件系统任意目录选择，
-# 也可以一键还原为镜像自带的默认素材。
+# 这是系统里唯一的设置实现：内核内嵌的旧设置页已删除。
+#
+# 结构参考 Win11：左侧固定宽度的侧边导航（个性化 / 任务栏 /
+# 桌面与图标 / 显示 / Config 管理器），右侧内容区。
+# 页面切换用 ui.show 隐藏其它页；导航项的选中态用 ui.value。
+#
+# 界面由脚本拼字符串后交给 ui.markup：Config 管理器的条目数量
+# 取决于磁盘内容，静态 screen 块无法表达，所以整棵树都走运行时
+# 生成，避免维护两套写法。
+#
+# 持久化分工：
+#   etc\system.cfg  主题/语言/壁纸/头像/动画/启动模式/时区
+#   etc\desktop.cfg 任务栏位置与固定应用 + 桌面图标选项
+#   etc\display.cfg 分辨率与 DPI（重启后生效）
 # ============================================================
 
-state W = 760
-state H = 660
+state page = "personal"
+state msg = ""
 
-state LEFT_X = 20
-state LEFT_W = 320
-state RIGHT_X = 356
-state RIGHT_W = 384
-
-state mode = "tty"
-state lang = "en"
 state theme = "dark"
+state lang = "en"
 state anim = "off"
 state taskbar = "bottom"
-state tz = 8
 state wallpaper = ""
 state avatar = ""
+
+state icon_size = 120
+state show_icons = 1
+state align_grid = 1
+
+state dpi = 100
+state res_w = 1600
+state res_h = 900
+
+# ---- 日期与时间 ----
+# tz 是整小时偏移（-12..14），与 etc\system.cfg 的 timezone 键一致。
+state tz = 8
+state ntp_auto = 1
+state ntp_server = "ntp.ntsc.ac.cn"
+state ntp_result = ""
+state ntp_busy = 0
+state ntp_servers = []
+state ntp_labels = []
+state clock_text = "正在读取系统时钟…"
+
 state walls = []
 state avatars = []
-state msg = ""
-state msg_until = 0
+state pins = []
 
-# 文件选择器：0 关闭，1 选壁纸，2 选头像
-state picker = 0
-state pick_dir = ""
-state pick_off = 0
-state pick_sel = -1
-state pick_rows = 8
+state pick_mode = 0
+state pick_dir = "system"
+state pick_entries = []
 
-# ---- 主题调色板（由 load_palette 按 theme 填充） ----
-state c_bg = 0x0B1017
-state c_bg2 = 0x141C27
-state c_card = 0x141C27
-state c_field = 0x0C141E
-state c_border = 0x2B3949
-state c_text = 0xE9EFF7
-state c_dim = 0x8EA0B4
-state c_accent = 0xFF7A18
-state c_accent2 = 0xD85B05
-state c_hover = 0x2B1F13
+state cfg_files = []
+state cfg_file = ""
+state cfg_lines = []
+state cfg_keys = []
+state cfg_vals = []
+state cfg_edit = 0
+state cfg_page = 0
 
-fn load_palette() {
-    if theme == "light" {
-        c_bg = 0xF3F3F3
-        c_bg2 = 0xFAFAFA
-        c_card = 0xFFFFFF
-        c_field = 0xF6F6F6
-        c_border = 0xD0D0D0
-        c_text = 0x1A1A1A
-        c_dim = 0x5F5F5F
-        c_accent = 0x0067C0
-        c_accent2 = 0x005A9E
-        c_hover = 0xEAEAEA
-    } else {
-        c_bg = 0x202020
-        c_bg2 = 0x2B2B2B
-        c_card = 0x2B2B2B
-        c_field = 0x323232
-        c_border = 0x454545
-        c_text = 0xF5F5F5
-        c_dim = 0xA8A8A8
-        c_accent = 0x4CC2FF
-        c_accent2 = 0x2D8CC0
-        c_hover = 0x383838
+state drag_sel = -1
+
+style {
+    .title { font-size: 34; color: #FF7A18; }
+    .h1 { font-size: 26; color: #E9EFF7; }
+    .label { color: #8EA0B4; }
+    .muted { color: #5A6B7E; }
+
+    #sidebar { background: #0E1620; }
+
+    panel {
+        background: #141C27;
+        border: 1px solid #2B3949;
+        border-radius: 12px;
+        padding: 12px 16px;
+    }
+
+    button {
+        background: #1B2532;
+        border: 1px solid #2B3949;
+        border-radius: 10px;
+        padding: 8px 12px;
+        color: #E9EFF7;
+        transition: 120;
+    }
+    button:hover { background: #22384F; border-color: #FF7A18; }
+    button:pressed { background: #D85B05; border-color: #FF7A18; }
+    button.nav { background: #101A24; border-color: #1E2A38; color: #C8D4E2; }
+    button.nav:hover { background: #1A2635; }
+    button.sel { background: #FF7A18; border-color: #FF7A18; color: #141C27; }
+    button.primary { background: #FF7A18; border-color: #FF7A18; color: #141C27; }
+
+    input {
+        background: #0C141E;
+        border: 1px solid #2B3949;
+        border-radius: 8px;
+        color: #E9EFF7;
+        padding: 6px 8px;
     }
 }
 
-fn is_image(name) {
-    let n = lower(name)
-    if index_of(n, ".bmp") > 0 { return 1 }
-    if index_of(n, ".jpg") > 0 { return 1 }
-    if index_of(n, ".jpeg") > 0 { return 1 }
-    if index_of(n, ".png") > 0 { return 1 }
-    if index_of(n, ".svg") > 0 { return 1 }
-    return 0
+# ------------------------------------------------------------
+# 小工具
+# ------------------------------------------------------------
+
+# 标记解析器会把 \ 当转义符，来自磁盘的值（路径、配置项）必须
+# 先把反斜杠与双引号转义，否则 C:\system 会变成 C:system。
+fn esc(s) {
+    let t = replace(s, "\\", "\\\\")
+    t = replace(t, '"', "\\\"")
+    return t
 }
 
-fn list_images(dir) {
-    let out = []
+fn sel(v) {
+    if v == 1 {
+        return "sel"
+    }
+    return "nav"
+}
+
+fn btn(id, label, cls) {
+    return 'button id="' + id + '" text="' + esc(label) + '" class="' + cls + '"'
+}
+
+fn nav(id, label, active) {
+    let cls = "nav"
+    if active == 1 {
+        cls = "nav sel"
+    }
+    return 'button id="' + id + '" text="' + esc(label) + '" class="' + cls + '"'
+}
+
+fn line_of(text, cls) {
+    return 'text "' + esc(text) + '" class="' + cls + '"'
+}
+
+fn read_kv(path, want, fallback) {
+    let text = fs.read(path)
+    if text == "" {
+        return fallback
+    }
+    let i = 0
+    let n = len(text)
+    while i < n {
+        let head = i
+        while i < n && str_at(text, i) != "\n" {
+            i = i + 1
+        }
+        let line = substr(text, head, i - head)
+        let eq = index_of(line, "=")
+        if eq > 0 {
+            let k = substr(line, 0, eq)
+            let v = substr(line, eq + 1, len(line) - eq - 1)
+            if trim(k) == want {
+                return trim(v)
+            }
+        }
+        i = i + 1
+    }
+    return fallback
+}
+
+# ------------------------------------------------------------
+# 日期与时间：文本格式化、时钟刷新、错误码翻译
+# ------------------------------------------------------------
+# 这些函数必须在 load_all 之前定义：脚本编译器按出现顺序解析标识符，
+# 后置定义的函数在 load_all 里会被当成未知调用（不报错、不生效），
+# 表现为"当前时间"永远停在占位文本。
+
+fn pad2(v) {
+    if v < 0 {
+        return "00"
+    }
+    if v < 10 {
+        return "0" + str(v)
+    }
+    return str(v)
+}
+
+# 读取 RTC + 时区得到本地时间；失败时保留上一次的文本。
+fn refresh_clock() {
+    let p = time.local()
+    if len(p) >= 6 {
+        clock_text = str(p.at(0)) + "-" + pad2(p.at(1)) + "-" + pad2(p.at(2)) +
+                     "  " + pad2(p.at(3)) + ":" + pad2(p.at(4)) + ":" + pad2(p.at(5))
+    }
+}
+
+# 授时错误码 -> 中文说明。负值与 net.h 的 NET_NTP_ERR_* 一一对应。
+fn sync_error(code) {
+    if code == -1 {
+        return "网络未就绪，请检查连接或关闭飞行模式。"
+    }
+    if code == -2 {
+        return "服务器域名解析失败。"
+    }
+    if code == -3 {
+        return "授时请求发送失败。"
+    }
+    if code == -4 {
+        return "服务器无响应（超时）。"
+    }
+    if code == -5 {
+        return "服务器返回的报文无效。"
+    }
+    if code == -6 {
+        return "系统时钟写入失败。"
+    }
+    return "同步失败（错误码 " + str(code) + "）。"
+}
+
+# 时区按钮的显示名，避免直接显示数字偏移时对不齐。
+fn tz_label(v) {
+    if v > 0 {
+        return "UTC+" + str(v)
+    }
+    if v < 0 {
+        return "UTC" + str(v)
+    }
+    return "UTC+0"
+}
+
+# 把服务器地址加入候选列表（自定义地址保存后也要能高亮）。
+fn ensure_server_listed(host) {
+    let i = 0
+    while i < ntp_servers.length {
+        if ntp_servers.at(i) == host {
+            return
+        }
+        i = i + 1
+    }
+    push(ntp_servers, host)
+    push(ntp_labels, host)
+}
+
+fn load_images(dir, out) {
     let items = fs.entries(dir)
     let i = 0
     while i < items.length {
         let row = items.at(i)
         let name = row.at(0)
-        if row.at(1) == 1 && is_image(name) == 1 {
-            push(out, name)
+        if row.at(1) == 1 {
+            let low = lower(name)
+            if index_of(low, ".bmp") > 0 || index_of(low, ".jpg") > 0 ||
+               index_of(low, ".jpeg") > 0 || index_of(low, ".png") > 0 ||
+               index_of(low, ".svg") > 0 {
+                push(out, name)
+            }
         }
         i = i + 1
     }
-    return out
 }
 
 fn load_all() {
-    mode = cfg.get("boot.mode")
-    if mode == "" {
-        mode = "tty"
+    theme = cfg.get("theme")
+    if theme == "" {
+        theme = "dark"
     }
     lang = cfg.get("lang")
     if lang == "" {
         lang = "en"
-    }
-    theme = cfg.get("theme")
-    if theme == "" {
-        theme = "dark"
     }
     anim = cfg.get("anim")
     if anim == "" {
@@ -118,717 +272,1008 @@ fn load_all() {
     if taskbar == "" {
         taskbar = "bottom"
     }
-    load_palette()
-
-    tz = int(cfg.get("timezone"))
     wallpaper = cfg.get("wallpaper")
     avatar = cfg.get("avatar")
-    walls = list_images("system\\wallpapers")
-    avatars = list_images("system\\avatars")
+
+    # ---- 日期与时间 ----
+    let z = cfg.get("timezone")
+    if z != "" {
+        tz = int(z)
+    }
+    ntp_auto = 1
+    if cfg.get("ntp.auto") == "0" {
+        ntp_auto = 0
+    }
+    let srv = cfg.get("ntp.server")
+    if srv != "" {
+        ntp_server = srv
+    }
+
+    # 候选列表：国家授时中心作为默认，其后三家境内公共授时服务。
+    # 自定义服务器保存后追加到末尾，保证选中态可以落在它上面。
+    ntp_servers = []
+    ntp_labels = []
+    push(ntp_servers, "ntp.ntsc.ac.cn")
+    push(ntp_labels, "国家授时中心")
+    push(ntp_servers, "ntp.aliyun.com")
+    push(ntp_labels, "阿里云")
+    push(ntp_servers, "time.cloud.tencent.com")
+    push(ntp_labels, "腾讯云")
+    push(ntp_servers, "ntp.tuna.tsinghua.edu.cn")
+    push(ntp_labels, "清华 TUNA")
+    ensure_server_listed(ntp_server)
+
+    let last_time = cfg.get("ntp.last_time")
+    let last_status = cfg.get("ntp.last_status")
+    if last_status == "ok" && last_time != "" {
+        ntp_result = "上次同步成功：" + last_time
+    } else if last_status == "fail" {
+        ntp_result = "上次同步失败。"
+    } else {
+        ntp_result = "尚未同步过。"
+    }
+    ntp_busy = 0
+    refresh_clock()
+
+    let sz = read_kv("etc\\desktop.cfg", "iconsize", "")
+    if sz != "" {
+        icon_size = int(sz)
+    }
+    let si = read_kv("etc\\desktop.cfg", "showicons", "")
+    if si == "0" {
+        show_icons = 0
+    }
+    let ag = read_kv("etc\\desktop.cfg", "aligngrid", "")
+    if ag == "0" {
+        align_grid = 0
+    }
+
+    let dp = read_kv("etc\\display.cfg", "dpi", "")
+    if dp != "" {
+        dpi = int(dp)
+    }
+    let rw = read_kv("etc\\display.cfg", "width", "")
+    if rw != "" {
+        res_w = int(rw)
+    }
+    let rh = read_kv("etc\\display.cfg", "height", "")
+    if rh != "" {
+        res_h = int(rh)
+    }
+
+    walls = []
+    avatars = []
+    pins = []
+    load_images("system\\wallpapers", walls)
+    load_images("system\\avatars", avatars)
+
+    let pinline = read_kv("etc\\desktop.cfg", "pin", "")
+    if pinline != "" {
+        let i = 0
+        let n = len(pinline)
+        let cur = ""
+        while i <= n {
+            if i == n || str_at(pinline, i) == "," {
+                if len(cur) > 0 {
+                    push(pins, cur)
+                }
+                cur = ""
+            } else {
+                cur = cur + str_at(pinline, i)
+            }
+            i = i + 1
+        }
+    }
+
+    cfg_files = []
+    let items = fs.entries("etc")
+    let k = 0
+    while k < items.length {
+        let row = items.at(k)
+        let name = row.at(0)
+        if row.at(1) == 1 && index_of(lower(name), ".cfg") > 0 {
+            push(cfg_files, name)
+        }
+        k = k + 1
+    }
 }
 
-fn notice(text) {
+# 把一行 key=value 写回文件：其它行（注释、未知内容）原样保留。
+fn write_kv(path, want, value) {
+    let text = fs.read(path)
+    let out = ""
+    let done = 0
+    let i = 0
+    let n = len(text)
+    while i <= n {
+        let head = i
+        while i < n && str_at(text, i) != "\n" {
+            i = i + 1
+        }
+        let line = substr(text, head, i - head)
+        let eq = index_of(line, "=")
+        if eq > 0 && trim(substr(line, 0, eq)) == want {
+            out = out + want + "=" + value + "\n"
+            done = 1
+        } else {
+            if i <= n && head < n {
+                out = out + line + "\n"
+            }
+        }
+        i = i + 1
+    }
+    if done == 0 {
+        out = out + want + "=" + value + "\n"
+    }
+    fs.write(path, out)
+}
+
+fn notify(text) {
     msg = text
-    msg_until = time.ms() + 2600
 }
 
-fn pjoin(base, name) {
-    if base == "" {
-        return name
+# ------------------------------------------------------------
+# 页面：个性化
+# ------------------------------------------------------------
+
+fn page_personal() {
+    let m = line_of("个性化", "h1")
+    m = m + 'panel { column gap=10 {'
+    m = m + line_of("壁纸", "label")
+    m = m + 'row gap=8 {'
+    m = m + btn("wall-default", "默认", sel(wallpaper == ""))
+    let i = 0
+    while i < walls.length && i < 4 {
+        let name = walls.at(i)
+        m = m + btn("wall-" + str(i), name, sel(wallpaper == "system\\wallpapers\\" + name))
+        i = i + 1
     }
-    return base + "\\" + name
+    m = m + btn("wall-browse", "浏览...", "nav")
+    m = m + '}'
+
+    m = m + line_of("头像", "label")
+    m = m + 'row gap=8 {'
+    m = m + btn("ava-default", "默认", sel(avatar == ""))
+    let j = 0
+    while j < avatars.length && j < 4 {
+        let name = avatars.at(j)
+        m = m + btn("ava-" + str(j), name, sel(avatar == "system\\avatars\\" + name))
+        j = j + 1
+    }
+    m = m + btn("ava-browse", "浏览...", "nav")
+    m = m + '}'
+
+    m = m + line_of("主题", "label")
+    m = m + 'row gap=8 {'
+    m = m + btn("theme-dark", "Orange", sel(theme != "light"))
+    m = m + btn("theme-light", "Green", sel(theme == "light"))
+    m = m + '}'
+
+    m = m + line_of("动画", "label")
+    m = m + 'row gap=8 {'
+    m = m + btn("anim-on", "开", sel(anim == "on"))
+    m = m + btn("anim-off", "关", sel(anim != "on"))
+    m = m + '}'
+    m = m + '} }'
+    return m
 }
 
-fn parent_of(p) {
-    let i = len(p) - 1
-    while i >= 0 && str_at(p, i) != "\\" {
-        i = i - 1
+# ------------------------------------------------------------
+# 页面：任务栏
+# ------------------------------------------------------------
+
+fn page_taskbar() {
+    let m = line_of("任务栏", "h1")
+    m = m + 'panel { column gap=10 {'
+    m = m + line_of("位置", "label")
+    m = m + 'row gap=8 {'
+    m = m + btn("tb-bottom", "底部", sel(taskbar == "bottom"))
+    m = m + btn("tb-top", "顶部", sel(taskbar == "top"))
+    m = m + btn("tb-left", "左侧", sel(taskbar == "left"))
+    m = m + btn("tb-right", "右侧", sel(taskbar == "right"))
+    m = m + '}'
+
+    m = m + line_of("固定应用（点击取消固定）", "label")
+    m = m + 'row gap=8 {'
+    let i = 0
+    while i < pins.length && i < 8 {
+        m = m + btn("pin-" + str(i), pins.at(i), "nav")
+        i = i + 1
     }
-    if i <= 0 {
-        return ""
+    if pins.length == 0 {
+        m = m + line_of("（没有固定应用）", "muted")
     }
-    return substr(p, 0, i)
+    m = m + '}'
+    m = m + 'row gap=8 {'
+    m = m + btn("pin-reset", "恢复默认固定", "nav")
+    m = m + '}'
+    m = m + '} }'
+    return m
 }
 
-fn fit(s, maxchars) {
-    if len(s) <= maxchars {
-        return s
-    }
-    if maxchars <= 3 {
-        return substr(s, 0, maxchars)
-    }
-    return substr(s, 0, maxchars - 3) + "..."
+# ------------------------------------------------------------
+# 页面：桌面与图标
+# ------------------------------------------------------------
+
+fn page_desktop() {
+    let m = line_of("桌面与图标", "h1")
+    m = m + 'panel { column gap=10 {'
+    m = m + line_of("图标大小", "label")
+    m = m + 'row gap=8 {'
+    m = m + btn("icon-96", "小", sel(icon_size == 96))
+    m = m + btn("icon-120", "中", sel(icon_size == 120))
+    m = m + btn("icon-144", "大", sel(icon_size == 144))
+    m = m + 'input id="iconsize" text="' + str(icon_size) + '" width=90'
+    m = m + btn("icon-apply", "应用自定义", "nav")
+    m = m + '}'
+
+    m = m + line_of("显示桌面图标", "label")
+    m = m + 'row gap=8 {'
+    m = m + btn("show-on", "显示", sel(show_icons == 1))
+    m = m + btn("show-off", "隐藏", sel(show_icons == 0))
+    m = m + '}'
+
+    m = m + line_of("将图标与网格对齐", "label")
+    m = m + 'row gap=8 {'
+    m = m + btn("align-on", "开", sel(align_grid == 1))
+    m = m + btn("align-off", "关", sel(align_grid == 0))
+    m = m + '}'
+    m = m + line_of("图标大小范围 64..192；隐藏图标后桌面右键仍可用。", "muted")
+    m = m + '} }'
+    return m
 }
 
-fn pick_mode(value) {
-    if cfg.set("boot.mode", value) == 0 {
-        mode = value
-        notice("Startup mode saved. Reboot to apply.")
-    } else {
-        notice("Cannot write etc\\system.cfg")
-    }
+# ------------------------------------------------------------
+# 页面：显示
+# ------------------------------------------------------------
+
+fn page_display() {
+    let m = line_of("显示", "h1")
+    m = m + 'panel { column gap=10 {'
+    m = m + line_of("DPI 缩放（界面元素比例，与分辨率互不影响）", "label")
+    m = m + 'row gap=8 {'
+    m = m + btn("dpi-100", "100%", sel(dpi == 100))
+    m = m + btn("dpi-125", "125%", sel(dpi == 125))
+    m = m + btn("dpi-150", "150%", sel(dpi == 150))
+    m = m + '}'
+
+    m = m + line_of("分辨率", "label")
+    m = m + 'row gap=8 {'
+    m = m + btn("res-1280x720", "1280 x 720", sel(res_w == 1280))
+    m = m + btn("res-1600x900", "1600 x 900", sel(res_w == 1600 && res_h == 900))
+    m = m + btn("res-1920x1080", "1920 x 1080", sel(res_w == 1920))
+    m = m + '}'
+    m = m + line_of("当前：" + str(res_w) + " x " + str(res_h) + "，DPI " + str(dpi) + "%", "muted")
+    m = m + line_of("两项都写入 etc\\display.cfg，重启后生效。", "muted")
+    m = m + '} }'
+    return m
 }
 
-fn pick_lang(value) {
-    if cfg.set("lang", value) == 0 {
-        lang = value
-        notice("Language saved. Reboot to apply.")
-    } else {
-        notice("Cannot write etc\\system.cfg")
+# ------------------------------------------------------------
+# 页面：日期与时间
+# ------------------------------------------------------------
+# 三块内容：
+#   1. 当前本地时间（RTC + 时区，每秒刷新，只更新这个节点）
+#   2. 时区（整小时，-12..14）
+#   3. 网络授时：自动开关、候选服务器、自定义地址、立即同步
+# 同步走内核后台任务，点按钮只是提交请求，界面不会卡住。
+# ------------------------------------------------------------
+
+fn page_datetime() {
+    let m = line_of("日期与时间", "h1")
+    m = m + 'panel { column gap=10 {'
+
+    m = m + line_of("当前时间", "label")
+    m = m + 'text "' + esc(clock_text) + '" id="clock" class="h1"'
+
+    m = m + line_of("时区（UTC 偏移，整小时）", "label")
+    m = m + 'row gap=8 {'
+    m = m + btn("tz-m8", "UTC-8", sel(tz == -8))
+    m = m + btn("tz-m5", "UTC-5", sel(tz == -5))
+    m = m + btn("tz-0", "UTC+0", sel(tz == 0))
+    m = m + btn("tz-3", "UTC+3", sel(tz == 3))
+    m = m + btn("tz-8", "UTC+8", sel(tz == 8))
+    m = m + btn("tz-9", "UTC+9", sel(tz == 9))
+    m = m + '}'
+    m = m + 'row gap=8 {'
+    m = m + 'input id="tzcustom" text="' + str(tz) + '" width=90'
+    m = m + btn("tz-apply", "应用时区", "nav")
+    m = m + line_of("当前：" + tz_label(tz), "muted")
+    m = m + '}'
+
+    m = m + line_of("开机自动同步", "label")
+    m = m + 'row gap=8 {'
+    m = m + btn("ntp-auto-on", "开", sel(ntp_auto == 1))
+    m = m + btn("ntp-auto-off", "关", sel(ntp_auto == 0))
+    m = m + line_of("开启后进入桌面即校时一次，失败自动切换候选服务器。", "muted")
+    m = m + '}'
+
+    m = m + line_of("授时服务器", "label")
+    m = m + 'row gap=8 {'
+    let i = 0
+    while i < ntp_servers.length && i < 6 {
+        m = m + btn("ntp-srv-" + str(i), ntp_labels.at(i), sel(ntp_server == ntp_servers.at(i)))
+        i = i + 1
     }
+    m = m + '}'
+    m = m + 'row gap=8 {'
+    m = m + 'input id="ntpcustom" text="' + esc(ntp_server) + '" grow=1'
+    m = m + btn("ntp-apply", "使用该服务器", "nav")
+    m = m + '}'
+    m = m + line_of("当前服务器：" + ntp_server, "muted")
+
+    m = m + 'row gap=8 {'
+    m = m + btn("ntp-sync", "立即同步", "primary")
+    m = m + line_of(ntp_result, "muted")
+    m = m + '}'
+    if ntp_busy == 1 {
+        m = m + line_of("同步进行中，可以继续操作其他设置项。", "muted")
+    }
+    m = m + '} }'
+    return m
 }
 
-fn pick_theme(value) {
-    if cfg.set("theme", value) == 0 {
-        theme = value
-        load_palette()
-        notice("Theme applied.")
-    } else {
-        notice("Cannot write etc\\system.cfg")
-    }
-}
-
-fn pick_anim(value) {
-    if cfg.set("anim", value) == 0 {
-        anim = value
-        notice("Animation saved.")
-    } else {
-        notice("Cannot write etc\\system.cfg")
-    }
-}
-
-fn pick_taskbar(value) {
-    if cfg.set("taskbar", value) == 0 {
-        taskbar = value
-        notice("Taskbar position saved.")
-    } else {
-        notice("Cannot move taskbar.")
-    }
-}
-
-fn shift_tz(delta) {
-    let next = tz + delta
-    if next < -12 {
-        next = -12
-    }
-    if next > 14 {
-        next = 14
-    }
-    if cfg.set("timezone", str(next)) == 0 {
-        tz = next
-        notice("Timezone saved.")
-    } else {
-        notice("Cannot write etc\\system.cfg")
-    }
-}
-
-fn pick_wallpaper(path) {
-    if cfg.set("wallpaper", path) == 0 {
-        wallpaper = path
-        notice("Wallpaper applied.")
-    } else {
-        notice("Cannot write etc\\system.cfg")
-    }
-}
-
-fn pick_avatar(path) {
-    if cfg.set("avatar", path) == 0 {
-        avatar = path
-        notice("Avatar applied.")
-    } else {
-        notice("Cannot write etc\\system.cfg")
-    }
-}
-
-fn draw_tab(x, y, w, h, label, active) {
-    let bg = c_field
-    let fg = c_dim
-    if active != 0 {
-        bg = c_accent
-        fg = 0xFFFFFF
-    }
-    gfx.rect(x, y, w, h, bg)
-    gfx.frame(x, y, w, h, c_border, 1)
-    let lw = gfx.text_width(label)
-    gfx.text(x + (w - lw) / 2, y + (h - 32) / 2, label, fg)
-}
-
-fn draw_card(x, y, w, h) {
-    gfx.rect(x, y, w, h, c_card)
-    gfx.frame(x, y, w, h, c_border, 1)
-}
-
-fn draw_avatar_option(cx, cy, r, index, selected) {
-    if selected != 0 {
-        gfx.circle(cx, cy, r + 3, c_accent)
-    }
-
-    if index == 0 {
-        gfx.circle(cx, cy, r, c_field)
-        gfx.circle(cx, cy - 4, 5, c_text)
-        gfx.rect(cx - 8, cy + 4, 16, 8, c_text)
+# 日期与时间页的点击处理。抽成独立函数有两个原因：
+#   1. on click 已经很长，VM 只有 64 个寄存器，合并会编译失败；
+#   2. 本页的按钮 id 规则集中在一处，增删服务器候选不用改主分发。
+fn datetime_click(id) {
+    if id == "tz-m8" || id == "tz-m5" || id == "tz-0" ||
+       id == "tz-3" || id == "tz-8" || id == "tz-9" {
+        let v = int(substr(id, 3, len(id) - 3))
+        cfg.set("timezone", str(v))
+        tz = v
+        refresh_clock()
+        notify("时区已设为 " + tz_label(v) + "。")
+        refresh()
         return
     }
 
-    let path = "system\\avatars\\" + avatars.at(index - 1)
-    let handle = img.load(path)
-    if handle >= 0 {
-        img.draw_circle(handle, cx, cy, r)
-    } else {
-        gfx.circle(cx, cy, r, c_hover)
-    }
-}
-
-fn draw_wallpaper_card() {
-    draw_card(RIGHT_X, 80, RIGHT_W, 268)
-    gfx.text(RIGHT_X + 16, 94, "Wallpaper", c_text)
-    gfx.text(RIGHT_X + 16, 126, "BMP / JPG / PNG / SVG", c_dim)
-
-    let active = 0
-    if wallpaper == "" {
-        active = 1
-    }
-    draw_tab(RIGHT_X + 14, 156, RIGHT_W - 28, 30, "Default (bundled)", active)
-
-    let i = 0
-    while i < walls.length && i < 3 {
-        let name = walls.at(i)
-        let path = "system\\wallpapers\\" + name
-        let picked = 0
-        if path == wallpaper {
-            picked = 1
+    if id == "tz-apply" {
+        let v = int(trim(ui.get("tzcustom")))
+        if v < -12 {
+            v = -12
         }
-        draw_tab(RIGHT_X + 14, 190 + i * 32, RIGHT_W - 28, 30,
-                 fit(name, 22), picked)
-        i = i + 1
+        if v > 14 {
+            v = 14
+        }
+        cfg.set("timezone", str(v))
+        tz = v
+        refresh_clock()
+        notify("时区已设为 " + tz_label(v) + "。")
+        refresh()
+        return
     }
 
-    if walls.length == 0 {
-        gfx.text(RIGHT_X + 16, 196, "No wallpapers in system.", c_dim)
-    }
-
-    draw_tab(RIGHT_X + 14, 300, RIGHT_W - 28, 32, "Browse file system...", 0)
-}
-
-fn draw_avatar_card() {
-    draw_card(RIGHT_X, 360, RIGHT_W, 200)
-    gfx.text(RIGHT_X + 16, 374, "Avatar", c_text)
-    gfx.text(RIGHT_X + 16, 406, "Portrait image", c_dim)
-
-    let pcx = RIGHT_X + 54
-    let pcy = 468
-    if avatar == "" {
-        gfx.circle(pcx, pcy, 36, c_field)
-        gfx.circle(pcx, pcy - 6, 9, c_text)
-        gfx.rect(pcx - 14, pcy + 7, 28, 14, c_text)
-    } else {
-        let handle = img.load(avatar)
-        if handle >= 0 {
-            gfx.circle(pcx, pcy, 39, c_accent)
-            img.draw_circle(handle, pcx, pcy, 36)
+    if id == "ntp-auto-on" || id == "ntp-auto-off" {
+        let word = "关闭"
+        if id == "ntp-auto-on" {
+            ntp_auto = 1
+            word = "开启"
         } else {
-            gfx.circle(pcx, pcy, 36, c_hover)
+            ntp_auto = 0
         }
+        cfg.set("ntp.auto", str(ntp_auto))
+        notify("开机自动同步已" + word + "。")
+        refresh()
+        return
     }
 
-    let i = 0
-    while i < avatars.length + 1 && i < 4 {
-        let cx = RIGHT_X + 126 + i * 44
-        let cy = 460
-        let sel = 0
-        if i == 0 && avatar == "" {
-            sel = 1
+    if index_of(id, "ntp-srv-") == 0 {
+        let idx = int(substr(id, 8, len(id) - 8))
+        if idx >= 0 && idx < ntp_servers.length {
+            ntp_server = ntp_servers.at(idx)
+            cfg.set("ntp.server", ntp_server)
+            notify("授时服务器已设为 " + ntp_server)
+            refresh()
         }
-        if i > 0 {
-            let p = "system\\avatars\\" + avatars.at(i - 1)
-            if p == avatar {
-                sel = 1
+        return
+    }
+
+    if id == "ntp-apply" {
+        let host = trim(ui.get("ntpcustom"))
+        if len(host) == 0 {
+            notify("请输入授时服务器地址。")
+        } else {
+            ntp_server = host
+            cfg.set("ntp.server", host)
+            ensure_server_listed(host)
+            notify("授时服务器已设为 " + host)
+        }
+        refresh()
+        return
+    }
+
+    if id == "ntp-sync" {
+        if ntp_busy == 1 {
+            notify("已有同步任务在进行。")
+            return
+        }
+        ntp_busy = 1
+        ntp_result = "正在连接 " + ntp_server + " ..."
+        let rc = time.sync_start(ntp_server)
+        if rc != 0 {
+            ntp_busy = 0
+            if rc == -1 {
+                ntp_result = "已有同步任务在进行。"
+            } else if rc == -2 {
+                ntp_result = "网络未就绪，请检查连接或关闭飞行模式。"
+            } else {
+                ntp_result = "无法启动同步任务（后台任务槽已满）。"
             }
         }
-        draw_avatar_option(cx, cy, 14, i, sel)
+        refresh()
+        return
+    }
+}
+
+# ------------------------------------------------------------
+# 页面：Config 管理器（仅 root）
+# ------------------------------------------------------------
+
+fn page_config() {
+    if os.uid() != 0 {
+        return line_of("Config 管理器仅对 root 开放。", "muted")
+    }
+    if cfg_file == "" {
+        let m = line_of("Config 管理器", "h1")
+        m = m + line_of("etc 目录下的配置文件：", "label")
+        m = m + 'panel { column gap=6 {'
+        let i = 0
+        while i < cfg_files.length && i < 12 {
+            let name = cfg_files.at(i)
+            m = m + btn("cfg-open-" + str(i), name, "nav")
+            i = i + 1
+        }
+        if cfg_files.length == 0 {
+            m = m + line_of("（etc 下没有 .cfg 文件）", "muted")
+        }
+        m = m + '} }'
+        return m
+    }
+
+    let m = line_of(cfg_file, "h1")
+    m = m + line_of("修改后点保存；注释与未知键原样保留。", "muted")
+    m = m + 'panel { column gap=8 {'
+    let per = 8
+    let head = cfg_page * per
+    let i = head
+    let end = head + per
+    if end > cfg_keys.length {
+        end = cfg_keys.length
+    }
+    while i < end {
+        m = m + 'row gap=8 { text "' + cfg_keys.at(i) + '" class="label" spacer grow=1 input id="cfgedit-' + str(i) + '" text="' + cfg_vals.at(i) + '" width=320 }'
         i = i + 1
     }
-
-    draw_tab(RIGHT_X + 14, 514, RIGHT_W - 28, 32, "Browse file system...", 0)
+    m = m + '}'
+    m = m + 'row gap=8 {'
+    if cfg_page > 0 {
+        m = m + btn("cfg-prev", "上一页", "nav")
+    }
+    if end < cfg_keys.length {
+        m = m + btn("cfg-next", "下一页", "nav")
+    }
+    m = m + btn("cfg-save", "保存", "primary")
+    m = m + btn("cfg-close", "返回文件列表", "nav")
+    m = m + '}'
+    return m
 }
 
-fn draw_taskbar_card() {
-    draw_card(RIGHT_X, 552, RIGHT_W, 84)
-    gfx.text(RIGHT_X + 16, 564, "Taskbar position", c_text)
+# ------------------------------------------------------------
+# 页面：文件浏览（壁纸/头像）
+# ------------------------------------------------------------
 
-    let b = 0
-    let t = 0
-    let l = 0
-    if taskbar == "bottom" { b = 1 }
-    if taskbar == "top" { t = 1 }
-    if taskbar == "left" { l = 1 }
-    draw_tab(RIGHT_X + 16, 594, 104, 32, "Bottom", b)
-    draw_tab(RIGHT_X + 130, 594, 104, 32, "Top", t)
-    draw_tab(RIGHT_X + 244, 594, 104, 32, "Left", l)
+fn page_browse() {
+    let title = "选择壁纸"
+    if pick_mode == 2 {
+        title = "选择头像"
+    }
+    let m = line_of(title, "h1")
+    m = m + line_of(pick_dir, "muted")
+    m = m + 'row gap=8 {'
+    m = m + btn("pick-up", "上一级", "nav")
+    m = m + btn("pick-cancel", "取消", "nav")
+    m = m + '}'
+    m = m + 'panel { column gap=6 {'
+    let i = 0
+    while i < pick_entries.length && i < 10 {
+        m = m + btn("pick-item-" + str(i), pick_entries.at(i), "nav")
+        i = i + 1
+    }
+    if pick_entries.length == 0 {
+        m = m + line_of("（空目录）", "muted")
+    }
+    m = m + '} }'
+    return m
 }
 
-fn draw_theme_card() {
-    draw_card(LEFT_X, 344, LEFT_W, 150)
-    gfx.text(LEFT_X + 16, 358, "Theme", c_text)
-    gfx.text(LEFT_X + 16, 390, "Dark / light", c_dim)
+# ------------------------------------------------------------
+# 组装整棵树
+# ------------------------------------------------------------
 
-    let dark_active = 0
-    if theme != "light" {
-        dark_active = 1
+fn content() {
+    if page == "personal" {
+        return page_personal()
     }
-    let light_active = 0
-    if theme == "light" {
-        light_active = 1
+    if page == "taskbar" {
+        return page_taskbar()
     }
-    draw_tab(LEFT_X + 16, 416, 140, 32, "Orange", dark_active)
-    draw_tab(LEFT_X + 164, 416, 140, 32, "Green", light_active)
-
-    gfx.text(LEFT_X + 16, 458, "Animation", c_dim)
-    let on_active = 0
-    if anim == "on" {
-        on_active = 1
+    if page == "desktop" {
+        return page_desktop()
     }
-    let off_active = 0
-    if anim != "on" {
-        off_active = 1
+    if page == "display" {
+        return page_display()
     }
-    draw_tab(LEFT_X + 164, 456, 66, 32, "On", on_active)
-    draw_tab(LEFT_X + 238, 456, 66, 32, "Off", off_active)
+    if page == "datetime" {
+        return page_datetime()
+    }
+    if page == "config" {
+        return page_config()
+    }
+    if page == "browse" {
+        return page_browse()
+    }
+    return page_personal()
 }
 
-fn draw_picker() {
-    gfx.rect(8, 8, W - 16, H - 16, c_bg2)
-    gfx.frame(8, 8, W - 16, H - 16, c_border, 2)
-
-    let title = "Choose wallpaper"
-    if picker == 2 {
-        title = "Choose avatar"
+fn build() {
+    let m = 'row gap=0 padding=0 {'
+    m = m + 'column id="sidebar" width=230 padding=16 gap=6 {'
+    m = m + line_of("设置", "title")
+    m = m + nav("nav-personal", "个性化", page == "personal")
+    m = m + nav("nav-taskbar", "任务栏", page == "taskbar")
+    m = m + nav("nav-desktop", "桌面与图标", page == "desktop")
+    m = m + nav("nav-display", "显示", page == "display")
+    m = m + nav("nav-datetime", "日期与时间", page == "datetime")
+    if os.uid() == 0 {
+        let cls = "nav"
+        if page == "config" {
+            cls = "nav sel"
+        }
+        m = m + 'button id="nav-config" text="Config 管理器" class="' + cls + '"'
     }
-    gfx.text(24, 22, title, c_text)
-    gfx.text(24, 56, fit(pick_dir, 40), c_dim)
+    m = m + 'spacer grow=1'
+    m = m + line_of("SaylterOS", "muted")
+    m = m + '}'
+    m = m + 'column grow=1 padding=20 gap=12 {'
+    m = m + content()
+    m = m + 'spacer grow=1'
+    m = m + 'text "' + esc(msg) + '" id="msg" class="muted"'
+    m = m + '}'
+    m = m + '}'
+    return m
+}
 
-    draw_tab(24, 92, 90, 32, "Up", 0)
-    draw_tab(122, 92, 110, 32, "Cancel", 0)
+fn refresh() {
+    ui.markup(build())
+}
 
-    let items = fs.entries(pick_dir)
-    let shown = []
+fn open_browse(mode, dir) {
+    pick_mode = mode
+    pick_dir = dir
+    pick_entries = []
+    let items = fs.entries(dir)
     let i = 0
     while i < items.length {
         let row = items.at(i)
         let name = row.at(0)
-        if row.at(1) == 2 || is_image(name) == 1 {
-            push(shown, name)
+        if row.at(1) == 2 {
+            push(pick_entries, "[" + name + "]")
+        } else {
+            let low = lower(name)
+            if index_of(low, ".bmp") > 0 || index_of(low, ".jpg") > 0 ||
+               index_of(low, ".jpeg") > 0 || index_of(low, ".png") > 0 ||
+               index_of(low, ".svg") > 0 {
+                push(pick_entries, name)
+            }
         }
         i = i + 1
     }
-
-    if pick_off > shown.length - pick_rows {
-        pick_off = shown.length - pick_rows
-    }
-    if pick_off < 0 {
-        pick_off = 0
-    }
-
-    let y = 142
-    i = 0
-    while i < pick_rows {
-        let idx = pick_off + i
-        if idx < shown.length {
-            let name = shown.at(idx)
-            let isdir = 0
-            let j = 0
-            while j < items.length {
-                if items.at(j).at(0) == name && items.at(j).at(1) == 2 {
-                    isdir = 1
-                }
-                j = j + 1
-            }
-            let bg = c_card
-            if idx == pick_sel {
-                bg = c_hover
-            }
-            gfx.rect(24, y, W - 48, 34, bg)
-            let fg = c_text
-            let label = fit(name, 40)
-            if isdir == 1 {
-                fg = c_accent
-                label = "[" + label + "]"
-            }
-            gfx.text(36, y + 2, label, fg)
-        }
-        y = y + 38
-        i = i + 1
-    }
-
-    if shown.length == 0 {
-        gfx.text(36, 160, "No images or folders here.", c_dim)
-    }
-
-    gfx.text(24, H - 44, "Click a folder to enter, an image to apply.", c_dim)
+    page = "browse"
+    refresh()
 }
 
-fn draw() {
-    gfx.clear(c_bg)
-
-    if picker != 0 {
-        draw_picker()
-        gfx.flush()
+fn parse_config(path) {
+    cfg_lines = []
+    cfg_keys = []
+    cfg_vals = []
+    cfg_page = 0
+    let text = fs.read(path)
+    if text == "" {
         return
-    }
-
-    gfx.text(LEFT_X, 16, "Settings", c_text)
-    gfx.text(LEFT_X, 48, "Values are written to etc\\system.cfg", c_dim)
-
-    draw_card(LEFT_X, 80, LEFT_W, 120)
-    gfx.text(LEFT_X + 16, 94, "Startup mode", c_text)
-    gfx.text(LEFT_X + 16, 126, "Startup session", c_dim)
-    let gui_active = 0
-    if mode == "gui" {
-        gui_active = 1
-    }
-    draw_tab(LEFT_X + 16, 158, 140, 32, "Desktop", gui_active)
-    let tty_active = 0
-    if mode == "tty" {
-        tty_active = 1
-    }
-    draw_tab(LEFT_X + 164, 158, 140, 32, "Shell", tty_active)
-
-    draw_card(LEFT_X, 212, LEFT_W, 120)
-    gfx.text(LEFT_X + 16, 226, "Language", c_text)
-    gfx.text(LEFT_X + 16, 258, "UI language", c_dim)
-    let en_active = 0
-    if lang == "en" {
-        en_active = 1
-    }
-    draw_tab(LEFT_X + 16, 290, 140, 32, "English", en_active)
-    let zh_active = 0
-    if lang == "zh" {
-        zh_active = 1
-    }
-    draw_tab(LEFT_X + 164, 290, 140, 32, "Chinese", zh_active)
-
-    draw_theme_card()
-
-    draw_card(LEFT_X, 504, LEFT_W, 88)
-    gfx.text(LEFT_X + 16, 514, "Timezone", c_text)
-    let sign = ""
-    if tz >= 0 {
-        sign = "+"
-    }
-    let tzv = "UTC " + sign + str(tz)
-    gfx.text(LEFT_X + LEFT_W - 16 - gfx.text_width(tzv), 516, tzv, c_text)
-    draw_tab(LEFT_X + 16, 552, 48, 28, "-", 0)
-    draw_tab(LEFT_X + 72, 552, 48, 28, "+", 0)
-
-    draw_wallpaper_card()
-    draw_avatar_card()
-    draw_taskbar_card()
-
-    if msg != "" && time.ms() < msg_until {
-        gfx.text(LEFT_X, 608, fit(msg, 40), c_accent)
-    }
-
-    gfx.flush()
-}
-
-fn hit_mode(px, py) {
-    if py < 158 || py > 190 {
-        return ""
-    }
-    if px >= LEFT_X + 16 && px < LEFT_X + 156 {
-        return "gui"
-    }
-    if px >= LEFT_X + 164 && px < LEFT_X + 304 {
-        return "tty"
-    }
-    return ""
-}
-
-fn hit_lang(px, py) {
-    if py < 290 || py > 322 {
-        return ""
-    }
-    if px >= LEFT_X + 16 && px < LEFT_X + 156 {
-        return "en"
-    }
-    if px >= LEFT_X + 164 && px < LEFT_X + 304 {
-        return "zh"
-    }
-    return ""
-}
-
-fn hit_theme(px, py) {
-    if py < 416 || py > 448 {
-        return ""
-    }
-    if px >= LEFT_X + 16 && px < LEFT_X + 156 {
-        return "dark"
-    }
-    if px >= LEFT_X + 164 && px < LEFT_X + 304 {
-        return "light"
-    }
-    return ""
-}
-
-fn hit_taskbar(px, py) {
-    if py < 594 || py > 626 {
-        return ""
-    }
-    if px >= RIGHT_X + 16 && px < RIGHT_X + 120 {
-        return "bottom"
-    }
-    if px >= RIGHT_X + 130 && px < RIGHT_X + 234 {
-        return "top"
-    }
-    if px >= RIGHT_X + 244 && px < RIGHT_X + 348 {
-        return "left"
-    }
-    return ""
-}
-
-fn hit_anim(px, py) {
-    if py < 456 || py > 488 {
-        return ""
-    }
-    if px >= LEFT_X + 164 && px < LEFT_X + 230 {
-        return "on"
-    }
-    if px >= LEFT_X + 238 && px < LEFT_X + 304 {
-        return "off"
-    }
-    return ""
-}
-
-fn hit_wallpaper(px, py) {
-    if px < RIGHT_X + 14 || px > RIGHT_X + RIGHT_W - 14 {
-        return -1
-    }
-    if py >= 156 && py < 186 {
-        return 0
-    }
-    if py >= 190 && py < 286 {
-        return 1 + (py - 190) / 32
-    }
-    if py >= 300 && py < 332 {
-        return 90
-    }
-    return -1
-}
-
-fn hit_avatar(px, py) {
-    if px >= RIGHT_X + 14 && py >= 514 && py < 546 {
-        return 90
     }
     let i = 0
-    while i < 4 {
-        let cx = RIGHT_X + 126 + i * 44
-        let cy = 460
-        let dx = px - cx
-        let dy = py - cy
-        if dx * dx + dy * dy <= 324 {
-            return i
+    let n = len(text)
+    while i < n {
+        let head = i
+        while i < n && str_at(text, i) != "\n" {
+            i = i + 1
         }
-        i = i + 1
-    }
-    return -1
-}
-
-fn open_picker(kind) {
-    picker = kind
-    pick_off = 0
-    pick_sel = -1
-    if kind == 1 {
-        pick_dir = "system\\wallpapers"
-    } else {
-        pick_dir = "system\\avatars"
-    }
-    if fs.exists(pick_dir) == 0 {
-        pick_dir = ""
-    }
-}
-
-fn picker_click(px, py) {
-    if px >= 24 && px < 114 && py >= 92 && py < 124 {
-        let up = parent_of(pick_dir)
-        if up != pick_dir {
-            pick_dir = up
-            pick_off = 0
-            pick_sel = -1
-        }
-        return
-    }
-    if px >= 122 && px < 232 && py >= 92 && py < 124 {
-        picker = 0
-        return
-    }
-
-    let items = fs.entries(pick_dir)
-    let shown = []
-    let i = 0
-    while i < items.length {
-        let row = items.at(i)
-        if row.at(1) == 2 || is_image(row.at(0)) == 1 {
-            push(shown, row.at(0))
-        }
-        i = i + 1
-    }
-
-    if px < 24 || px > W - 24 {
-        return
-    }
-    if py < 142 || py >= 142 + pick_rows * 38 {
-        return
-    }
-    let idx = pick_off + (py - 142) / 38
-    if idx >= shown.length {
-        return
-    }
-    pick_sel = idx
-    let name = shown.at(idx)
-
-    let isdir = 0
-    i = 0
-    while i < items.length {
-        if items.at(i).at(0) == name && items.at(i).at(1) == 2 {
-            isdir = 1
-        }
-        i = i + 1
-    }
-
-    if isdir == 1 {
-        pick_dir = pjoin(pick_dir, name)
-        pick_off = 0
-        pick_sel = -1
-        return
-    }
-
-    let full = pjoin(pick_dir, name)
-    if picker == 1 {
-        pick_wallpaper(full)
-    } else {
-        pick_avatar(full)
-    }
-    picker = 0
-}
-
-fn handle_click(px, py) {
-    if picker != 0 {
-        picker_click(px, py)
-        return
-    }
-
-    let m = hit_mode(px, py)
-    if m != "" {
-        pick_mode(m)
-    }
-
-    let l = hit_lang(px, py)
-    if l != "" {
-        pick_lang(l)
-    }
-
-    let t = hit_theme(px, py)
-    if t != "" {
-        pick_theme(t)
-    }
-
-    let a = hit_anim(px, py)
-    if a != "" {
-        pick_anim(a)
-    }
-
-    let tb = hit_taskbar(px, py)
-    if tb != "" {
-        pick_taskbar(tb)
-    }
-
-    if py >= 552 && py <= 580 {
-        if px >= LEFT_X + 16 && px < LEFT_X + 64 {
-            shift_tz(-1)
-        }
-        if px >= LEFT_X + 72 && px < LEFT_X + 120 {
-            shift_tz(1)
-        }
-    }
-
-    let wi = hit_wallpaper(px, py)
-    if wi >= 0 {
-        if wi == 90 {
-            open_picker(1)
-        } else if wi == 0 {
-            pick_wallpaper("")
-        } else if wi - 1 < walls.length {
-            pick_wallpaper("system\\wallpapers\\" + walls.at(wi - 1))
-        }
-    }
-
-    let ai = hit_avatar(px, py)
-    if ai >= 0 {
-        if ai == 90 {
-            open_picker(2)
-        } else if ai == 0 {
-            pick_avatar("")
-        } else if ai - 1 < avatars.length {
-            pick_avatar("system\\avatars\\" + avatars.at(ai - 1))
-        }
-    }
-}
-
-fn scroll(delta) {
-    if picker == 0 {
-        return
-    }
-    let items = fs.entries(pick_dir)
-    let n = 0
-    let i = 0
-    while i < items.length {
-        let row = items.at(i)
-        if row.at(1) == 2 || is_image(row.at(0)) == 1 {
-            n = n + 1
-        }
-        i = i + 1
-    }
-    let max_offset = n - pick_rows
-    if max_offset < 0 {
-        max_offset = 0
-    }
-    pick_off = pick_off - delta
-    if pick_off < 0 {
-        pick_off = 0
-    }
-    if pick_off > max_offset {
-        pick_off = max_offset
-    }
-}
-
-fn main() {
-    let handle = win.open("Settings", W, H)
-    if handle < 0 {
-        return
-    }
-
-    load_all()
-
-    let running = 1
-    while running == 1 {
-        draw()
-
-        let ev = event.poll()
-        if ev != nil {
-            let kind = ev.at(0)
-            if kind == 3 {
-                handle_click(ev.at(1), ev.at(2))
-            }
-            if kind == 4 {
-                scroll(ev.at(1))
-            }
-            if kind == 5 {
-                running = 0
+        let line = substr(text, head, i - head)
+        push(cfg_lines, line)
+        let t = trim(line)
+        if len(t) > 0 && str_at(t, 0) != "#" {
+            let eq = index_of(t, "=")
+            if eq > 0 {
+                push(cfg_keys, trim(substr(t, 0, eq)))
+                push(cfg_vals, trim(substr(t, eq + 1, len(t) - eq - 1)))
             }
         }
+        i = i + 1
     }
 }
+
+fn save_config() {
+    let out = ""
+    let k = 0
+    while k < cfg_keys.length {
+        let v = ui.get("cfgedit-" + str(k))
+        if v == "" {
+            v = cfg_vals.at(k)
+        }
+        out = out + cfg_keys.at(k) + "=" + v + "\n"
+        k = k + 1
+    }
+    fs.write("etc\\" + cfg_file, out)
+    notify("已保存 " + cfg_file)
+}
+
+# ------------------------------------------------------------
+# 事件
+# ------------------------------------------------------------
 
 on start {
-    main()
+    win.title(0, "设置")
+    # 设置内容是多页长表单，"日期与时间"页需要容纳时间、时区、
+    # 授时服务器与同步状态，默认窗口高度不够会把下半页裁掉。
+    # win.open 的宽高参数会调整窗口外框（标题另由 win.title 设置）。
+    win.open("设置", 600, 620)
+    load_all()
+    refresh()
+}
+
+on click(id) {
+    if id == "nav-personal" {
+        page = "personal"
+        refresh()
+        return
+    }
+    if id == "nav-taskbar" {
+        page = "taskbar"
+        refresh()
+        return
+    }
+    if id == "nav-desktop" {
+        page = "desktop"
+        refresh()
+        return
+    }
+    if id == "nav-display" {
+        page = "display"
+        refresh()
+        return
+    }
+    if id == "nav-datetime" {
+        page = "datetime"
+        refresh_clock()
+        refresh()
+        return
+    }
+    if id == "nav-config" {
+        page = "config"
+        cfg_file = ""
+        refresh()
+        return
+    }
+
+    # ---- 日期与时间 ----
+    # 该页按钮较多，处理逻辑抽到独立函数，避免 on click 的
+    # 寄存器用量超过 VM 的 64 个上限（编译器会直接报错）。
+    if page == "datetime" {
+        datetime_click(id)
+        return
+    }
+
+    # ---- 个性化 ----
+    if id == "wall-default" {
+        cfg.set("wallpaper", "")
+        wallpaper = ""
+        notify("壁纸已还原为默认。")
+        refresh()
+        return
+    }
+    if index_of(id, "wall-") == 0 && id != "wall-browse" {
+        let idx = int(substr(id, 5, len(id) - 5))
+        if idx >= 0 && idx < walls.length {
+            let path = "system\\wallpapers\\" + walls.at(idx)
+            cfg.set("wallpaper", path)
+            wallpaper = path
+            notify("壁纸已应用。")
+            refresh()
+        }
+        return
+    }
+    if id == "wall-browse" {
+        open_browse(1, "system\\wallpapers")
+        return
+    }
+    if id == "ava-default" {
+        cfg.set("avatar", "")
+        avatar = ""
+        notify("头像已还原为默认。")
+        refresh()
+        return
+    }
+    if index_of(id, "ava-") == 0 && id != "ava-browse" {
+        let idx = int(substr(id, 4, len(id) - 4))
+        if idx >= 0 && idx < avatars.length {
+            let path = "system\\avatars\\" + avatars.at(idx)
+            cfg.set("avatar", path)
+            avatar = path
+            notify("头像已应用。")
+            refresh()
+        }
+        return
+    }
+    if id == "ava-browse" {
+        open_browse(2, "system\\avatars")
+        return
+    }
+    if id == "theme-dark" {
+        cfg.set("theme", "dark")
+        theme = "dark"
+        notify("主题已切换。")
+        refresh()
+        return
+    }
+    if id == "theme-light" {
+        cfg.set("theme", "light")
+        theme = "light"
+        notify("主题已切换。")
+        refresh()
+        return
+    }
+    if id == "anim-on" {
+        cfg.set("anim", "on")
+        anim = "on"
+        notify("动画已开启。")
+        refresh()
+        return
+    }
+    if id == "anim-off" {
+        cfg.set("anim", "off")
+        anim = "off"
+        notify("动画已关闭。")
+        refresh()
+        return
+    }
+
+    # ---- 任务栏 ----
+    if id == "tb-bottom" || id == "tb-top" || id == "tb-left" ||
+       id == "tb-right" {
+        let pos = substr(id, 3, len(id) - 3)
+        cfg.set("taskbar", pos)
+        taskbar = pos
+        notify("任务栏位置已保存。")
+        refresh()
+        return
+    }
+    if index_of(id, "pin-") == 0 && id != "pin-reset" {
+        let idx = int(substr(id, 4, len(id) - 4))
+        if idx >= 0 && idx < pins.length {
+            let name = pins.at(idx)
+            let out = ""
+            let i = 0
+            while i < pins.length {
+                if i != idx {
+                    if len(out) > 0 {
+                        out = out + ","
+                    }
+                    out = out + pins.at(i)
+                }
+                i = i + 1
+            }
+            write_kv("etc\\desktop.cfg", "pin", out)
+            load_all()
+            notify("已取消固定：" + name)
+            refresh()
+        }
+        return
+    }
+    if id == "pin-reset" {
+        write_kv("etc\\desktop.cfg", "pin", "Files,Terminal,Settings,Browser")
+        load_all()
+        notify("已恢复默认固定应用。")
+        refresh()
+        return
+    }
+
+    # ---- 桌面与图标 ----
+    if id == "icon-96" || id == "icon-120" || id == "icon-144" {
+        icon_size = int(substr(id, 5, len(id) - 5))
+        write_kv("etc\\desktop.cfg", "iconsize", str(icon_size))
+        notify("图标大小已保存。")
+        refresh()
+        return
+    }
+    if id == "icon-apply" {
+        let v = int(ui.get("iconsize"))
+        if v < 64 {
+            v = 64
+        }
+        if v > 192 {
+            v = 192
+        }
+        icon_size = v
+        write_kv("etc\\desktop.cfg", "iconsize", str(v))
+        notify("图标大小已设为 " + str(v) + "。")
+        refresh()
+        return
+    }
+    if id == "show-on" || id == "show-off" {
+        if id == "show-on" {
+            show_icons = 1
+        } else {
+            show_icons = 0
+        }
+        write_kv("etc\\desktop.cfg", "showicons", str(show_icons))
+        notify("桌面图标显示设置已保存。")
+        refresh()
+        return
+    }
+    if id == "align-on" || id == "align-off" {
+        if id == "align-on" {
+            align_grid = 1
+        } else {
+            align_grid = 0
+        }
+        write_kv("etc\\desktop.cfg", "aligngrid", str(align_grid))
+        notify("网格对齐设置已保存。")
+        refresh()
+        return
+    }
+
+    # ---- 显示 ----
+    if id == "dpi-100" || id == "dpi-125" || id == "dpi-150" {
+        dpi = int(substr(id, 4, len(id) - 4))
+        write_kv("etc\\display.cfg", "dpi", str(dpi))
+        notify("DPI 已保存，重启后生效。")
+        refresh()
+        return
+    }
+    if id == "res-1280x720" || id == "res-1600x900" || id == "res-1920x1080" {
+        if id == "res-1280x720" {
+            res_w = 1280
+            res_h = 720
+        }
+        if id == "res-1600x900" {
+            res_w = 1600
+            res_h = 900
+        }
+        if id == "res-1920x1080" {
+            res_w = 1920
+            res_h = 1080
+        }
+        write_kv("etc\\display.cfg", "width", str(res_w))
+        write_kv("etc\\display.cfg", "height", str(res_h))
+        notify("分辨率已保存，重启后生效。")
+        refresh()
+        return
+    }
+
+    # ---- Config 管理器 ----
+    if index_of(id, "cfg-open-") == 0 {
+        let idx = int(substr(id, 9, len(id) - 9))
+        if idx >= 0 && idx < cfg_files.length {
+            cfg_file = cfg_files.at(idx)
+            parse_config("etc\\" + cfg_file)
+            notify("已打开 " + cfg_file)
+            refresh()
+        }
+        return
+    }
+    if id == "cfg-prev" {
+        if cfg_page > 0 {
+            cfg_page = cfg_page - 1
+            refresh()
+        }
+        return
+    }
+    if id == "cfg-next" {
+        cfg_page = cfg_page + 1
+        refresh()
+        return
+    }
+    if id == "cfg-save" {
+        save_config()
+        parse_config("etc\\" + cfg_file)
+        refresh()
+        return
+    }
+    if id == "cfg-close" {
+        cfg_file = ""
+        refresh()
+        return
+    }
+
+    # ---- 文件浏览 ----
+    if id == "pick-cancel" {
+        page = "personal"
+        refresh()
+        return
+    }
+    if id == "pick-up" {
+        let i = len(pick_dir) - 1
+        while i >= 0 && str_at(pick_dir, i) != "\\" {
+            i = i - 1
+        }
+        if i > 0 {
+            pick_dir = substr(pick_dir, 0, i)
+        } else {
+            pick_dir = "system"
+        }
+        open_browse(pick_mode, pick_dir)
+        return
+    }
+    if index_of(id, "pick-item-") == 0 {
+        let idx = int(substr(id, 10, len(id) - 10))
+        if idx >= 0 && idx < pick_entries.length {
+            let name = pick_entries.at(idx)
+            if str_at(name, 0) == "[" {
+                let dir = substr(name, 1, len(name) - 2)
+                let next = pick_dir + "\\" + dir
+                open_browse(pick_mode, next)
+            } else {
+                let path = pick_dir + "\\" + name
+                if pick_mode == 1 {
+                    cfg.set("wallpaper", path)
+                    wallpaper = path
+                    notify("壁纸已应用。")
+                } else {
+                    cfg.set("avatar", path)
+                    avatar = path
+                    notify("头像已应用。")
+                }
+                page = "personal"
+                refresh()
+            }
+        }
+        return
+    }
+}
+
+on key(ch) {
+    if ch == 27 {
+        win.close(0)
+    }
+}
+
+on tick {
+    if len(msg) > 0 {
+        ui.set("msg", msg)
+    }
+
+    # 日期与时间页：每秒刷新一次时钟文本（只在文本变化时写回节点，
+    # 避免每帧都触发一次控件更新）；同步任务进行中则轮询结果。
+    if page == "datetime" {
+        let prev = clock_text
+        refresh_clock()
+        if clock_text != prev {
+            ui.set("clock", clock_text)
+        }
+
+        if ntp_busy == 1 {
+            let st = time.sync_poll()
+            if st == 1 {
+                ntp_busy = 0
+                refresh_clock()
+                ntp_result = "同步成功，当前时间 " + clock_text
+                refresh()
+            } else if st != 0 {
+                ntp_busy = 0
+                ntp_result = sync_error(st)
+                refresh()
+            }
+        }
+    }
 }

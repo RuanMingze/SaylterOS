@@ -349,7 +349,12 @@ enum {
 
 static int node_alloc(struct SlyzUi *ui) {
     if (ui->node_count >= SLYZUI_MAX_NODES) {
-        s_copy(ui->err, "too many elements (limit 192)", SLYZUI_ERR_MAX);
+        extern void kserial_puts(const char *s);
+        extern void kserial_dec32(uint32_t v);
+        kserial_puts("[UI] too many elements, limit=");
+        kserial_dec32((uint32_t)SLYZUI_MAX_NODES);
+        kserial_puts("\r\n");
+        s_copy(ui->err, "too many elements", SLYZUI_ERR_MAX);
         return -1;
     }
     int id = ui->node_count++;
@@ -399,6 +404,50 @@ static void attr_apply(struct UiStyle *st, const char *key, const char *val) {
     else if (s_eq(key, "cols")) style_set(st, P_COLS, parse_int(val));
     else if (s_eq(key, "visible")) style_set(st, P_VISIBLE, parse_bool(val));
     else if (s_eq(key, "value")) style_set(st, P_VALUE, parse_int(val));
+}
+
+/* 跳过行内空白与注释，但**不跨行**。
+ * 标记是行导向的：换行代表一个没有花括号的元素声明到此结束。
+ * 旧的属性循环复用 skip_ws_comments，换行在入口就被吞掉，
+ * 于是"没有花括号的元素"会一路吃到下一个兄弟元素的属性，
+ * 再把父容器的闭合括号也吃掉，整棵树错位。 */
+static void skip_inline_ws(const char *s, int len, int *pos) {
+    for (;;) {
+        while (*pos < len && (s[*pos] == ' ' || s[*pos] == '\t' || s[*pos] == '\r')) {
+            (*pos)++;
+        }
+        if (*pos + 1 < len && s[*pos] == '/' && s[*pos + 1] == '/') {
+            while (*pos < len && s[*pos] != '\n') (*pos)++;
+            return;
+        }
+        if (*pos + 1 < len && s[*pos] == '/' && s[*pos + 1] == '*') {
+            *pos += 2;
+            while (*pos + 1 < len && !(s[*pos] == '*' && s[*pos + 1] == '/')) (*pos)++;
+            if (*pos + 1 < len) *pos += 2;
+            continue;
+        }
+        break;
+    }
+}
+
+/* 换行之后是否仍是同一个元素的属性（续行写法 `key=value`）。
+ * 支持多行属性，同时保证真正的行结束能终止自闭合元素。 */
+static int continue_attr_line(const char *s, int len, int *pos) {
+    int probe = *pos;
+    while (probe < len && (s[probe] == '\n' || s[probe] == '\r' ||
+                           s[probe] == ' ' || s[probe] == '\t')) {
+        probe++;
+    }
+    int q = probe;
+    while (q < len && s[q] != ' ' && s[q] != '\t' && s[q] != '\r' &&
+           s[q] != '\n' && s[q] != '{' && s[q] != '}' && s[q] != '=') {
+        q++;
+    }
+    if (q < len && s[q] == '=') {
+        *pos = probe;
+        return 1;
+    }
+    return 0;
 }
 
 static void skip_ws_comments(const char *s, int len, int *pos) {
@@ -494,19 +543,24 @@ static int parse_element(struct SlyzUi *ui, int parent, const char *s, int len, 
 
     int has_brace = 0;
     for (;;) {
-        skip_ws_comments(s, len, pos);
+        skip_inline_ws(s, len, pos);
         if (*pos >= len) break;
+
+        if (s[*pos] == '\n') {
+            if (continue_attr_line(s, len, pos)) continue;
+            (*pos)++;
+            break;
+        }
+
         if (s[*pos] == '{') {
             (*pos)++;
             has_brace = 1;
             break;
         }
         if (s[*pos] == '}') {
-            (*pos)++;
-            return 0;
-        }
-        if (s[*pos] == '\n') {
-            (*pos)++;
+            /* 不消耗父容器的闭合括号：交给 parse_children 处理。
+             * 旧代码在这里 `(*pos)++` 后返回，父容器被提前关闭，
+             * 后面的兄弟节点会被挂到父级的父级上，整棵树错位。 */
             break;
         }
 
@@ -518,6 +572,7 @@ static int parse_element(struct SlyzUi *ui, int parent, const char *s, int len, 
             continue;
         }
 
+        int word_start = *pos;
         if (!read_word(s, len, pos, key, (int)sizeof(key))) {
             (*pos)++;
             continue;
@@ -525,7 +580,19 @@ static int parse_element(struct SlyzUi *ui, int parent, const char *s, int len, 
 
         int save = *pos;
         skip_ws_comments(s, len, pos);
-        if (*pos < len && s[*pos] == '=') {
+        int is_assign = (*pos < len && s[*pos] == '=');
+
+        /* 没有 key=value 形式，且这个单词恰好是另一个元素的标签，
+         * 说明当前元素声明到此结束。脚本是把整棵树拼成一个长字符串
+         * 交给 ui.markup 的，元素之间只有属性文本、没有换行分隔：
+         * 旧代码会把下一个元素的 id/text/class 当成自己的属性，
+         * 逐项覆盖后多个控件合并成一个，侧边栏只剩一个可见项。 */
+        if (!is_assign && markup_type(key) != 0) {
+            *pos = word_start;
+            break;
+        }
+
+        if (is_assign) {
             (*pos)++;
             skip_ws_comments(s, len, pos);
             if (*pos < len && (s[*pos] == '"' || s[*pos] == '\'')) {
@@ -576,7 +643,19 @@ int slyzui_set_markup(struct SlyzUi *ui, const char *text, int len) {
         while (pos < len) {
             skip_ws_comments(text, len, &pos);
             if (pos >= len) break;
+            int before = pos;
             if (parse_element(ui, root, text, len, &pos) != 0) {
+                /* 解析中止时留下已建节点数与出错偏移，便于定位是
+                 * 上限溢出还是语法不认识。 */
+                extern void kserial_puts(const char *s);
+                extern void kserial_dec32(uint32_t v);
+                kserial_puts("[UI] parse abort pos=");
+                kserial_dec32((uint32_t)before);
+                kserial_puts(" nodes=");
+                kserial_dec32((uint32_t)ui->node_count);
+                kserial_puts(" err=");
+                kserial_puts(ui->err);
+                kserial_puts("\r\n");
                 ui->style_dirty = 1;
                 return -1;
             }
@@ -1425,25 +1504,54 @@ static void draw_text_lines(struct SlyzUi *ui, struct UiNode *n, int x, int y,
     const char *p = n->text;
 
     (void)ui;
+
+    /* 绘制范围钉在节点矩形内：长路径、长单词没有可断行位置时，
+     * 文字会直接冲出按钮边界盖到相邻控件上（Files 的"上一级"按钮
+     * 就是这种情况）。裁剪是底线，省略号负责让用户知道被截断了。 */
+    vbe_push_clip(n->x, n->y, n->w, n->h);
+
     while (*p && line < 200) {
         int nb = 0, lw = 0;
+        int ell_w = 3 * 16 * (sc > 1 ? sc : 1);
         p = wrap_next(p, w, c->font, &nb, &lw);
         if (nb > 0) {
             char tmp[SLYZUI_TEXT_MAX];
             int k = 0;
             while (k < nb && k < (int)sizeof(tmp) - 1) { tmp[k] = p[-nb + k]; k++; }
             tmp[k] = '\0';
+
+            /* 单行仍超宽：按字符回退到能放下省略号的位置。
+             * 与 HTML 的 text-overflow: ellipsis 行为一致。 */
+            int truncated = 0;
+            if (lw > w && w > ell_w) {
+                while (k > 0 && text_width_px(tmp, c->font) + ell_w > w) {
+                    k--;
+                    while (k > 0 && ((unsigned char)tmp[k] & 0xC0) == 0x80) k--;
+                    tmp[k] = '\0';
+                }
+                lw = text_width_px(tmp, c->font);
+                truncated = 1;
+            }
+
+            int draw_w = lw + (truncated ? ell_w : 0);
             int tx = x;
-            if (center) tx = x + (w - lw) / 2;
+            if (center) tx = x + (w - draw_w) / 2;
             int ascii = 1;
             for (int q = 0; q < k; q++) {
                 if ((unsigned char)tmp[q] >= 0x80) { ascii = 0; break; }
             }
             if (sc == 2 && ascii) ui_text_big(tx, y + line * lh, tmp, c->fg);
             else ui_text_transparent(tx, y + line * lh + (lh - 32) / 2, tmp, c->fg);
+            if (truncated) {
+                int ey = y + line * lh + (lh - 32) / 2;
+                if (sc == 2 && ascii) ui_text_big(tx + lw, y + line * lh, "...", c->fg);
+                else ui_text_transparent(tx + lw, ey, "...", c->fg);
+            }
         }
         line++;
     }
+
+    vbe_pop_clip();
 }
 
 static void draw_node(struct SlyzUi *ui, int id);
@@ -1481,6 +1589,12 @@ static void draw_node(struct SlyzUi *ui, int id) {
     if (n->type == UT_TEXT) {
         draw_text_lines(ui, n, n->cx, n->cy, n->cw, c->align == 2 || c->align == 3);
     } else if (n->type == UT_BUTTON) {
+        /* 选中态：侧边导航项用 value=1 表示当前页，左侧画 3px 指示条。 */
+        if (c->value > 0) {
+            ui_round_fill((ui_rect){ n->x, n->y, n->w, n->h }, radius, 0x1B2A3A);
+            vbe_fill_rect((uint16_t)n->x, (uint16_t)n->y, 3, (uint16_t)n->h,
+                          0x4F8EF7);
+        }
         int lh = line_height(c->font);
         int text_h = n->ch;
         int ty = n->cy + (text_h - lh) / 2;
@@ -1608,6 +1722,13 @@ static void queue_event(struct SlyzUi *ui, int type, int code, const char *id) {
 
 void slyzui_mouse(struct SlyzUi *ui, int x, int y, int down) {
     if (!ui) return;
+
+    /* 布局与绘制都以视图绝对坐标（vx/vy）为原点，宿主转发进来的是
+     * 内容区局部坐标。这里统一补齐视图偏移，否则命中测试会拿
+     * "局部坐标"去比对"绝对坐标"，永远落空：按钮有 hover 但点不动。 */
+    x += ui->vx;
+    y += ui->vy;
+
     ui->mouse_x = x;
     ui->mouse_y = y;
 
@@ -1732,7 +1853,8 @@ void slyzui_key(struct SlyzUi *ui, int ch) {
  * ============================================================ */
 
 struct SlyzUi *slyzui_create(int x, int y, int w, int h) {
-    struct SlyzUi *ui = (struct SlyzUi *)kmalloc((uint32_t)sizeof(struct SlyzUi));
+    struct SlyzUi *ui = (struct SlyzUi *)kmalloc_tag((uint32_t)sizeof(struct SlyzUi),
+                                                     "slyz-ui");
     if (!ui) return 0;
     __builtin_memset(ui, 0, sizeof(*ui));
     ui->vx = x;
@@ -1768,6 +1890,35 @@ int slyzui_set_text(struct SlyzUi *ui, const char *id, const char *text, int len
         if (n > SLYZUI_TEXT_MAX - 1) n = SLYZUI_TEXT_MAX - 1;
         for (int k = 0; k < n; k++) ui->nodes[i].text[k] = text[k];
         ui->nodes[i].text[n] = '\0';
+        ui->need_redraw = 1;
+        return 0;
+    }
+    return -1;
+}
+
+int slyzui_set_value(struct SlyzUi *ui, const char *id, int value) {
+    if (!ui || !id || !id[0]) return -1;
+    for (int i = 0; i < ui->node_count; i++) {
+        if (!s_eq(ui->nodes[i].id, id)) continue;
+        struct UiStyle *inl = &ui->nodes[i].inl;
+        if (inl->set[P_VALUE] && inl->val[P_VALUE] == value) return 0;
+        style_set(inl, P_VALUE, value);
+        ui->style_dirty = 1;
+        ui->need_redraw = 1;
+        return 0;
+    }
+    return -1;
+}
+
+int slyzui_set_visible(struct SlyzUi *ui, const char *id, int on) {
+    if (!ui || !id || !id[0]) return -1;
+    for (int i = 0; i < ui->node_count; i++) {
+        if (!s_eq(ui->nodes[i].id, id)) continue;
+        struct UiStyle *inl = &ui->nodes[i].inl;
+        int want = on ? 1 : 0;
+        if (inl->set[P_VISIBLE] && inl->val[P_VISIBLE] == want) return 0;
+        style_set(inl, P_VISIBLE, want);
+        ui->style_dirty = 1;
         ui->need_redraw = 1;
         return 0;
     }

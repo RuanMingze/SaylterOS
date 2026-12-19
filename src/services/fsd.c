@@ -803,6 +803,13 @@ void _start(void) {
     int port;
     int stage;
 
+    /* 端口必须最先打开：内核 RPC 的握手请求会在模块加载与卷挂载
+     * 期间就到达，端口未开时发送方只能拿到 ENOENT，而那次握手一旦
+     * 失败，VFS 会直接停掉本服务并回退到内核后端，整套文件服务就此
+     * 下线。提前打开端口后，请求在队列里等初始化完成即可。 */
+    port = (int)(int64_t)fsd_sys(SYS_PORT_OPEN, 0, 0, 0);
+    if (port < 0) fsd_exit(5);
+
     /* 块设备能力确认：没有这个能力位，后面的所有读写都会 EPERM。 */
     fsd_memset(&info, 0, sizeof(info));
     if ((int64_t)fsd_sys(SYS_BLK_INFO, (uint64_t)(uintptr_t)&info, 0, 0) < 0) {
@@ -837,9 +844,6 @@ void _start(void) {
     fsd_puts("[FSD] online, volumes=");
     fsd_putdec(g_mounted_mask);
     fsd_puts("\r\n");
-
-    port = (int)(int64_t)fsd_sys(SYS_PORT_OPEN, 0, 0, 0);
-    if (port < 0) fsd_exit(5);
 
     for (;;) {
         int64_t got = (int64_t)fsd_sys(SYS_PORT_RECV,

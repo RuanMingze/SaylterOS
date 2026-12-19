@@ -17,11 +17,34 @@
 #include "io.h"
 #include "mouse.h"
 #include "i2c_tp.h"
+#include "usb_msc.h"
 #include "net.h"
 #include "tty.h"
 
 #define STATUS_PORT  0x64
 #define DATA_PORT    0x60
+
+/* 串口诊断：按钮包是"点了没反应"这类问题的第一现场，
+ * 必须能在日志里看到内核到底收没收到按钮位变化。 */
+extern void kserial_puts(const char *s);
+extern void kserial_dec32(uint32_t v);
+
+static int g_log_last_buttons = -1;
+
+static void ms_log_buttons(const char *src, uint8_t btn, int dx, int dy) {
+    if ((int)btn == g_log_last_buttons) return;
+    g_log_last_buttons = (int)btn;
+
+    kserial_puts("[MOUSE] ");
+    kserial_puts(src);
+    kserial_puts(" btn=");
+    kserial_dec32((uint32_t)btn);
+    kserial_puts(" dx=");
+    kserial_dec32((uint32_t)(dx < 0 ? -dx : dx));
+    kserial_puts(" dy=");
+    kserial_dec32((uint32_t)(dy < 0 ? -dy : dy));
+    kserial_puts("\r\n");
+}
 
 /* ---------------- 触控板手势参数 ---------------- */
 #define TP_TOUCH_Z        25      /* 压力 >= 该值视为手指接触 */
@@ -377,6 +400,8 @@ void tp_input_packet(int x, int y, int z, int w, int phys, uint32_t now) {
     int fingers = 0;
     uint8_t buttons;
 
+    ms_log_buttons("touchpad", (uint8_t)phys, x, y);
+
     /* W 编码（W 模式）：0 = 两指，1 = 三指，其余 = 单指（2 为常规单指） */
     if (touch && !palm) {
         if (w == 0) fingers = 2;
@@ -626,6 +651,7 @@ static void legacy_packet(void) {
     }
 
     ev_push(dx, dy, wheel, (uint8_t)(g_mouse_pkt[0] & 0x07));
+    ms_log_buttons("legacy", (uint8_t)(g_mouse_pkt[0] & 0x07), dx, dy);
 }
 
 /* 把 8042 输出缓冲里所有鼠标字节吃干净，产出 0..N 个事件。 */
@@ -753,6 +779,15 @@ uint8_t ps2_mouse_init(void) {
     flush_output();
 
     initialized = 1;
+
+    /* 记录最终协商出的包格式：3 字节标准 / 4 字节滚轮 / 6 字节触控板绝对模式。
+     * 出问题时这一行能立刻区分"设备被误判成触控板"还是"按钮包没到"。 */
+    kserial_puts("[MOUSE] init pkt=");
+    kserial_dec32((uint32_t)g_pkt_size);
+    kserial_puts(" touchpad=");
+    kserial_dec32((uint32_t)g_is_touchpad);
+    kserial_puts("\r\n");
+
     if (!mouse_command(0xF4)) return 0;
     return 1;
 }
@@ -772,6 +807,21 @@ void ps2_mouse_disable(void) {
  * 返回 1 表示拿到一个事件；0 表示当前没有任何新数据。 */
 uint8_t ps2_mouse_poll_ex(int8_t *out_dx, int8_t *out_dy, uint8_t *out_buttons,
                           int8_t *out_wheel) {
+    /* USB HID 鼠标优先：每轮都必须读一次。它读到报告后要立刻重新挂
+     * 中断 IN 传输，只在队列空时读会让设备在队列积压期间停住上报。 */
+    {
+        uint8_t rep[4];
+        int rlen = 0;
+        if (usb_mouse_poll_report(rep, &rlen)) {
+            int dx = (int)rep[1];
+            int dy = -(int)rep[2];     /* HID 向上为正，屏幕向下为正 */
+            int wheel = (rlen >= 4) ? (int)(int8_t)rep[3] : 0;
+            if (dx >= -128 && dx <= 127 && dy >= -128 && dy <= 127) {
+                ev_push(dx, dy, wheel, (uint8_t)(rep[0] & 0x07u));
+            }
+        }
+    }
+
     if (g_q_tail == g_q_head) {
         i2c_tp_poll();          /* I2C HID 触控板（笔记本内置） */
     }

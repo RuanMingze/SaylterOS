@@ -18,6 +18,8 @@
 #include "html.h"
 #include "ui.h"
 #include "vbe.h"
+#include "image.h"
+#include "net.h"
 
 /* ============================================================
  * 基础工具
@@ -576,6 +578,182 @@ static uint32_t g_page_fg = 0;
 static int      g_page_fg_set = 0;
 static int      g_page_max_w = 0;
 
+/* ============================================================
+ * 远程图片
+ * ------------------------------------------------------------
+ * <img src> 的字节流由后台任务下载，主循环只在完成时解码一次并把
+ * 结果放进 image 缓存；绘制帧直接按句柄贴图。
+ *
+ * 布局约束：图片未就绪时按固定占位高度排版，就绪后下一帧换成真实
+ * 尺寸（网页本身也是渐进加载，允许高度有一次收敛）。
+ * 下载串行：net 层只有一套 TCP/TLS 状态，同时只能有一个请求在飞，
+ * 所以每帧只提交队列里第一张未开始的图片。
+ * ============================================================ */
+
+#define HTML_IMG_MAX      6
+#define HTML_IMG_BYTES    (768 * 1024)
+
+struct HtmlImg {
+    int used;
+    char url[512];
+    int ticket;      /* -1 = 未提交；>=0 = 异步请求槽位 */
+    int handle;      /* image 缓存句柄；IMAGE_NONE = 未就绪 */
+    int failed;
+};
+
+static struct HtmlImg g_html_img[HTML_IMG_MAX];
+static uint8_t g_html_img_buf[HTML_IMG_BYTES];
+static char g_html_base[512];
+
+void html_set_base_url(const char *url) {
+    h_copy(g_html_base, url, (int)sizeof(g_html_base));
+}
+
+void html_img_reset(void) {
+    for (int i = 0; i < HTML_IMG_MAX; i++) {
+        if (g_html_img[i].used && g_html_img[i].ticket >= 0) {
+            net_async_release(g_html_img[i].ticket);
+        }
+        g_html_img[i].used = 0;
+        g_html_img[i].ticket = -1;
+        g_html_img[i].handle = IMAGE_NONE;
+        g_html_img[i].failed = 0;
+        g_html_img[i].url[0] = '\0';
+    }
+}
+
+/* 把 <img src> 解析成绝对 URL：绝对地址原样，站点相对补 scheme+host，
+ * 路径相对补当前目录。页面 URL 为空时只能处理绝对地址。 */
+static void html_img_resolve(const char *src, char *out, int cap) {
+    int pos = 0;
+    out[0] = '\0';
+    if (!src || !src[0] || cap < 16) return;
+
+    int has_scheme = 0;
+    for (int i = 0; src[i] && src[i] != '/' && src[i] != ':'; i++) {
+        if (src[i] == ':') has_scheme = 1;
+    }
+    if (has_scheme) {
+        while (src[pos] && pos < cap - 1) {
+            out[pos] = src[pos];
+            pos++;
+        }
+        out[pos] = '\0';
+        return;
+    }
+
+    if (src[0] == '/' && src[1] == '/') {
+        /* 协议相对：沿用页面的 scheme（http:// 页面就补 http:） */
+        const char *scheme = "https:";
+        if (g_html_base[0] == 'h' && g_html_base[1] == 't' &&
+            g_html_base[2] == 't' && g_html_base[3] == 'p' &&
+            g_html_base[4] == ':' && g_html_base[5] == '/' &&
+            g_html_base[6] == '/') {
+            scheme = "http:";
+        }
+        for (int i = 0; scheme[i] && pos < cap - 1; i++) out[pos++] = scheme[i];
+        for (int i = 0; src[i] && pos < cap - 1; i++) out[pos++] = src[i];
+        out[pos] = '\0';
+        return;
+    }
+
+    /* 页面 URL 的 scheme://host 前缀 */
+    int base_end = 0;
+    for (int i = 0; g_html_base[i]; i++) {
+        if (g_html_base[i] == ':' && g_html_base[i + 1] == '/' &&
+            g_html_base[i + 2] == '/') {
+            base_end = i + 3;
+            while (g_html_base[base_end] && g_html_base[base_end] != '/') {
+                base_end++;
+            }
+            break;
+        }
+    }
+
+    if (src[0] == '/') {
+        for (int i = 0; i < base_end && pos < cap - 1; i++) {
+            out[pos++] = g_html_base[i];
+        }
+        for (int i = 0; src[i] && pos < cap - 1; i++) out[pos++] = src[i];
+        out[pos] = '\0';
+        return;
+    }
+
+    /* 相对路径：保留 base 到最后一个 '/' */
+    int cut = 0;
+    for (int i = 0; g_html_base[i]; i++) {
+        if (g_html_base[i] == '/') cut = i + 1;
+    }
+    if (cut == 0) cut = base_end;
+    for (int i = 0; i < cut && pos < cap - 1; i++) out[pos++] = g_html_base[i];
+    for (int i = 0; src[i] && pos < cap - 1; i++) out[pos++] = src[i];
+    out[pos] = '\0';
+}
+
+static int html_img_slot(const char *src) {
+    char url[512];
+    html_img_resolve(src, url, (int)sizeof(url));
+    if (!url[0]) return -1;
+
+    for (int i = 0; i < HTML_IMG_MAX; i++) {
+        if (!g_html_img[i].used) continue;
+        int same = 1;
+        for (int k = 0; url[k] || g_html_img[i].url[k]; k++) {
+            if (url[k] != g_html_img[i].url[k]) { same = 0; break; }
+        }
+        if (same) return i;
+    }
+
+    for (int i = 0; i < HTML_IMG_MAX; i++) {
+        if (g_html_img[i].used) continue;
+        g_html_img[i].used = 1;
+        g_html_img[i].ticket = -1;
+        g_html_img[i].handle = IMAGE_NONE;
+        g_html_img[i].failed = 0;
+        h_copy(g_html_img[i].url, url, (int)sizeof(g_html_img[i].url));
+        return i;
+    }
+    return -1;
+}
+
+/* 每帧推进一次：下载完成就解码入缓存。返回 1 表示有状态变化，
+ * 调用方应重绘（图片就绪后版面高度会从占位收敛到真实尺寸）。 */
+int html_img_tick(void) {
+    for (int i = 0; i < HTML_IMG_MAX; i++) {
+        struct HtmlImg *im = &g_html_img[i];
+        if (!im->used || im->ticket < 0) continue;
+
+        int st = net_async_state(im->ticket);
+        if (st == NET_ASYNC_PENDING || st == NET_ASYNC_RUNNING) return 0;
+        if (st == NET_ASYNC_FREE) {
+            im->ticket = -1;
+            im->failed = 1;
+            return 1;
+        }
+
+        int code = 0;
+        int len = 0;
+        uint32_t total = 0;
+        net_async_take(im->ticket, &code, &len, &total);
+        im->ticket = -1;
+
+        if (len <= 0) {
+            im->failed = 1;
+            return 1;
+        }
+
+        int h = image_load_memory(im->url, g_html_img_buf, len);
+        if (h == IMAGE_NONE) {
+            im->failed = 1;
+        } else {
+            im->handle = h;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+
 static void html_parse_css(const char *src, int len);
 
 static int html_rule_is_page(const char *sel) {
@@ -837,6 +1015,7 @@ struct HtmlAttrs {
     char id[24];
     char style[192];
     char alt[48];
+    char src[512];
     int  align_set;
     int  js_id;
 };
@@ -847,6 +1026,7 @@ static void html_attrs_clear(struct HtmlAttrs *a) {
     a->id[0] = '\0';
     a->style[0] = '\0';
     a->alt[0] = '\0';
+    a->src[0] = '\0';
     a->align_set = 0;
     a->js_id = 0;
 }
@@ -926,6 +1106,13 @@ static int html_parse_attrs(const char *s, int n, struct HtmlAttrs *a) {
                 k++;
             }
             a->alt[k] = '\0';
+        } else if (html_attr_eq(name, nl, "src")) {
+            int k = 0;
+            while (k < vlen && k < (int)sizeof(a->src) - 1) {
+                a->src[k] = val[k];
+                k++;
+            }
+            a->src[k] = '\0';
         } else if (html_attr_eq(name, nl, "align")) {
             if (h_icontains_n(val, vlen, "center")) a->align_set = 1;
             else if (h_icontains_n(val, vlen, "right")) a->align_set = 2;
@@ -1020,19 +1207,69 @@ static void html_start_tag(const char *tag, const struct HtmlAttrs *at) {
     }
 
     if (h_ieq(tag, "img")) {
-        if (at->alt[0]) {
-            char tmp[56];
-            int p = 0;
-            tmp[p++] = '[';
-            for (int i = 0; at->alt[i] && p < (int)sizeof(tmp) - 3; i++) {
-                tmp[p++] = at->alt[i];
+        /* 远程图片：未就绪时排成占位框并提交后台下载；就绪后按原始
+         * 尺寸等比缩放到内容宽度内。下载与解码都不在主循环里做，
+         * 这里只负责布局与贴图。 */
+        int slot = (at->src[0]) ? html_img_slot(at->src) : -1;
+        int iw = 0;
+        int ih = 0;
+
+        if (slot >= 0) {
+            struct HtmlImg *im = &g_html_img[slot];
+            if (im->handle != IMAGE_NONE) {
+                iw = image_width(im->handle);
+                ih = image_height(im->handle);
+            } else if (im->ticket < 0 && !im->failed) {
+                im->ticket = net_async_submit(NET_ASYNC_GET, im->url, 0, 0,
+                                              (char *)g_html_img_buf,
+                                              (int)sizeof(g_html_img_buf) - 1, 0);
+                if (im->ticket < 0) im->failed = 1;
             }
-            tmp[p++] = ']';
-            tmp[p] = '\0';
-            html_put_word(tmp, p, html_top_style());
-        } else {
-            html_put_word("[image]", 7, html_top_style());
         }
+
+        if (iw > 0 && ih > 0) {
+            int maxw = g_w - g_indent;
+            if (maxw < 64) maxw = 64;
+            if (iw > maxw) {
+                ih = ih * maxw / iw;
+                iw = maxw;
+            }
+            if (ih > 480) {
+                iw = iw * 480 / ih;
+                ih = 480;
+            }
+            if (iw < 16) iw = 16;
+            if (ih < 16) ih = 16;
+
+            if (g_line_n > 0) html_flush_line();
+            g_cy += 8;
+            if (g_draw) {
+                int y = g_cy - g_scroll;
+                image_draw_scaled(g_html_img[slot].handle,
+                                  g_x + g_indent, y, iw, ih);
+            }
+            g_cy += ih + 10;
+        } else {
+            /* 占位：测量遍与绘制遍用同一高度，避免滚动条跳动 */
+            const char *label = at->alt[0] ? at->alt : "[image]";
+            if (at->alt[0]) {
+                char tmp[56];
+                int p = 0;
+                tmp[p++] = '[';
+                for (int i = 0; at->alt[i] && p < (int)sizeof(tmp) - 3; i++) {
+                    tmp[p++] = at->alt[i];
+                }
+                tmp[p++] = ']';
+                tmp[p] = '\0';
+                html_put_word(tmp, p, html_top_style());
+            } else {
+                html_put_word("[image]", 7, html_top_style());
+            }
+            (void)label;
+            g_cy += 96;
+        }
+
+        if (g_cy > g_max_y) g_max_y = g_cy;
         return;
     }
 

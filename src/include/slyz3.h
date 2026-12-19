@@ -74,6 +74,32 @@
 #define SLYZ3_HDR_SRCSIZE   40
 #define SLYZ3_HDR_RESERVED  44
 
+/* offset 44 在旧镜像里固定写 0；带图标的镜像在这里存 ICON 段偏移。
+ * 运行时（slyz3vm_create）不读该字段，因此新镜像对旧解释器透明。 */
+#define SLYZ3_HDR_ICON      44
+
+/* ---------------- ICON 段 ----------------
+ * 追加在 code 之后，不参与入口校验和（校验和只覆盖 const+code）。
+ * 布局：
+ *   offset 0  u8[4] "SICO"
+ *   offset 4  u16   version   1
+ *   offset 6  u16   format    1=SLYO 2=PNG 3=ICO 4=SVG
+ *   offset 8  u32   length    载荷字节数
+ *   offset 12 ...   载荷（原始文件字节，不改写）
+ * 段可能不存在（头部偏移为 0）。 */
+#define SLYZ3_ICON_MAGIC0   'S'
+#define SLYZ3_ICON_MAGIC1   'I'
+#define SLYZ3_ICON_MAGIC2   'C'
+#define SLYZ3_ICON_MAGIC3   'O'
+#define SLYZ3_ICON_VERSION  1
+#define SLYZ3_ICON_HEADER   12
+#define SLYZ3_ICON_MAX      (4u * 1024u * 1024u)
+
+#define SLYZ3_ICON_FMT_SLYO 1
+#define SLYZ3_ICON_FMT_PNG  2
+#define SLYZ3_ICON_FMT_ICO  3
+#define SLYZ3_ICON_FMT_SVG  4
+
 #define SLYZ3_FLAG_GUI      0x0001u
 
 /* ---------------- 操作码 ----------------

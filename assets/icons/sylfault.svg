@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SylFault：警示三角外框 + 镂空内三角 + 感叹号。
+     外三角覆盖 1 次（填充）、内三角 2 次（挖空）必须写成同一条 path 的
+     两个子路径，evenodd 才是逐子路径生效的；感叹号拆成独立元素填白色，
+     这样红环 + 白感叹号，不再依赖三重叠的奇偶计数。 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M12 2 L22 20 L2 20 Z
+           M12 7 L18 17.5 L6 17.5 Z"
+        fill-rule="evenodd" fill="#E8453C"/>
+  <rect x="11" y="8.5" width="2" height="5" fill="#FFFFFF"/>
+  <rect x="11" y="14.8" width="2" height="2" fill="#FFFFFF"/>
+</svg>

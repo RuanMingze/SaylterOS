@@ -23,6 +23,11 @@ void tty_set_color(uint8_t color);
 /* 启动阶段静音屏幕输出：串口日志照常，屏幕不被文字覆盖。 */
 void tty_set_screen_output(int on);
 int  tty_screen_output(void);
+/* GUI 独占：进入图形会话时置 1。此后 tty_set_screen_output(1) 与
+ * tty_clear() 全部失效，所有 TTY 输出只走串口，图形画面不受打扰。
+ * 必须在 gui_main() 返回后解除，否则切回 TTY 会一片空白。 */
+void tty_set_gui_exclusive(int on);
+int  tty_gui_exclusive(void);
 void tty_set_cursor(uint16_t x, uint16_t y);
 void tty_set_cursor_shape(uint8_t start_scanline, uint8_t end_scanline);
 uint16_t tty_get_cursor_x(void);

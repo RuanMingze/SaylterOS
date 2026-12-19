@@ -1,0 +1,154 @@
+# ============================================================
+# slyzver3.slyz3 - 关于 SaylterOS（winver 风格）
+# ------------------------------------------------------------
+# 版式对齐 Windows 的 winver：logo + 产品名、分隔线、版本与内部
+# 构建号、版权、许可声明、许可用户、右下角"确定"。
+#
+# 所有版本与文案都通过 ver.info(key) 从内核读取，脚本里没有一处
+# 硬编码版本号——换工作树变种时只改 saylter_version.h 即可。
+#
+# 窗口用 win.fixed(1) 声明固定尺寸：禁边缘缩放、禁最大化，
+# 与 winver 的对话框行为一致。
+# ============================================================
+
+state W = 560
+state H = 470
+
+# ---- 主题色（启动时从系统主题载入） ----
+state c_bg = 0x0B1017
+state c_text = 0xE9EFF7
+state c_dim = 0x8EA0B4
+state c_border = 0x2B3949
+state c_link = 0x2F6FE0
+state c_btn = 0x1B2532
+
+# ---- 从内核读取的版本文案 ----
+state s_product = ""
+state s_version = ""
+state s_build = ""
+state s_copyright = ""
+state s_note = ""
+
+state logo = -1
+
+fn load_theme() {
+    c_bg = ui.theme(0)
+    c_text = ui.theme(6)
+    c_dim = ui.theme(7)
+    c_border = ui.theme(5)
+    c_link = ui.theme(9)
+    c_btn = ui.theme(3)
+}
+
+fn load_text() {
+    s_product = ver.info(1)
+    s_version = ver.info(2)
+    s_build = ver.info(3)
+    s_copyright = ver.info(6)
+    s_note = ver.info(7)
+}
+
+fn in_rect(px, py, x, y, w, h) {
+    if px < x { return 0 }
+    if py < y { return 0 }
+    if px >= x + w { return 0 }
+    if py >= y + h { return 0 }
+    return 1
+}
+
+fn ok_button_x() { return W - 32 - 96 }
+fn ok_button_y() { return H - 32 - 36 }
+
+fn draw() {
+    gfx.clear(c_bg)
+
+    # ---- logo 与产品名 ----
+    if logo >= 0 {
+        img.draw_scaled(logo, 32, 28, 88, 88)
+    }
+    gfx.text(136, 52, s_product, c_text)
+
+    # ---- 分隔线 ----
+    gfx.line(32, 132, W - 32, 132, c_border)
+
+    # ---- 版本与内部构建号 ----
+    gfx.text(32, 152, "版本 " + s_version, c_text)
+    gfx.text(32, 186, "内部版本 " + s_build, c_dim)
+
+    # ---- 版权 ----
+    gfx.text(32, 228, s_copyright, c_text)
+
+    # ---- 许可声明（一行，过长时由字体层自动截断在窗口内） ----
+    gfx.text(32, 270, s_note, c_text)
+
+    # ---- 许可条款链接：蓝色可点，点击用文本编辑器打开全文 ----
+    gfx.text(32, 322, "根据 SaylterOS 软件许可条款，许可以下用户使用本产品：", c_link)
+
+    # ---- 固定用户行（winver 用缩进对齐，这里同样缩进两格字符） ----
+    gfx.text(64, 358, "个人使用", c_text)
+    gfx.text(64, 390, "个人组织", c_text)
+
+    # ---- 确定按钮 ----
+    let bx = ok_button_x()
+    let by = ok_button_y()
+    gfx.rect(bx, by, 96, 36, c_btn)
+    gfx.frame(bx, by, 96, 36, c_border, 1)
+    let lw = gfx.text_width("确定")
+    gfx.text(bx + (96 - lw) / 2, by + 10, "确定", c_text)
+
+    gfx.flush()
+}
+
+fn main() {
+    let handle = win.open("关于 SaylterOS", W, H)
+    if handle < 0 {
+        return
+    }
+    # 固定尺寸对话框：禁缩放禁最大化
+    win.fixed(1)
+
+    load_theme()
+    load_text()
+    logo = img.load("system\\logo.png")
+
+    let running = 1
+    while running == 1 {
+        draw()
+
+        let ev = event.poll()
+        if ev != nil {
+            let kind = ev.at(0)
+
+            # 点击：确定按钮关闭，许可条款打开编辑器
+            if kind == 3 {
+                let px = ev.at(1)
+                let py = ev.at(2)
+                if in_rect(px, py, ok_button_x(), ok_button_y(), 96, 36) {
+                    running = 0
+                }
+                if in_rect(px, py, 32, 314, W - 64, 32) {
+                    os.open("system\\docs\\license.txt")
+                }
+            }
+
+            # Esc 关闭，与普通对话框一致
+            if kind == 1 && ev.at(1) == 27 {
+                running = 0
+            }
+
+            # 标题栏关闭按钮
+            if kind == 5 {
+                running = 0
+            }
+        }
+    }
+
+    if logo >= 0 {
+        img.free(logo)
+    }
+    win.close(0)
+}
+
+on start {
+    main()
+}

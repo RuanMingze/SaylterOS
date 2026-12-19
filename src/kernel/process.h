@@ -29,6 +29,12 @@
 #define USER_STACK_SIZE    (64u * 1024u)
 #define USER_STACK_TOP     (USER_BASE + 0x00800000ull)
 
+/* 图形表面窗口：窗口内容区的离屏表面映射在这里，与帧缓冲窗口
+ * （512MB）和堆（32MB~256MB）都不重叠。128MB 足够容纳 8K 级别
+ * 的单窗口表面，多个应用也各有独立地址空间，互不干扰。 */
+#define USER_SURF_BASE     (USER_BASE + 0x30000000ull)
+#define USER_SURF_LIMIT    (USER_BASE + 0x38000000ull)
+
 #define PROC_MAX           8
 #define PROC_KSTACK_SIZE   8192u
 #define PROC_QUOTA_DEFAULT (4u * 1024u * 1024u)

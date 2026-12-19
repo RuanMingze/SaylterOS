@@ -35,4 +35,14 @@ int html_page_background(const char *src, int len, uint32_t *bg,
 /* 清空链接表（每次重新渲染前自动调用，也可手动调） */
 void html_reset(void);
 
+/* 设置当前页面 URL：<img src> 解析相对路径时要用。 */
+void html_set_base_url(const char *url);
+
+/* 清空远程图片槽位（新导航时调用）：未完成的下载会被取消。 */
+void html_img_reset(void);
+
+/* 每帧推进远程图片下载队列。返回 1 表示有图片就绪/失败，
+ * 调用方应重绘（占位高度会收敛到真实尺寸）。 */
+int html_img_tick(void);
+
 #endif /* HTML_H */

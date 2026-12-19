@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 用户头像：头 + 肩部剪影。
+     白色填充，由调用方 tint 成需要的颜色；底色由 gui_avatar 先画成
+     圆角矩形，这里只负责"人"，所以在彩色/深色主题下都不会糊成一团。
+     头用圆、肩用一段圆角多边形，边缘靠 SVG 解码器做抗锯齿。 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <circle cx="12" cy="8.5" r="4" fill="#FFFFFF"/>
+  <path d="M4.2 21 C4.2 16.3 7.7 13.5 12 13.5 C16.3 13.5 19.8 16.3 19.8 21 Z"
+        fill="#FFFFFF"/>
+</svg>

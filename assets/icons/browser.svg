@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 浏览器：外环 + 十字经纬线。
+     环必须写成同一条 path 里的两个子路径：fill-rule 只作用于单个元素内部的
+     子路径，两个独立 <circle> 按规范会各自填充，叠出来就是一个实心圆点。
+     彩色：环用浏览器蓝，经纬线用白色。 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M3 12 A9 9 0 0 1 21 12 A9 9 0 0 1 3 12 Z
+           M5.4 12 A6.6 6.6 0 0 1 18.6 12 A6.6 6.6 0 0 1 5.4 12 Z"
+        fill-rule="evenodd" fill="#1F8FE0"/>
+  <rect x="11" y="3" width="2" height="18" fill="#FFFFFF"/>
+  <rect x="3" y="11" width="18" height="2" fill="#FFFFFF"/>
+</svg>

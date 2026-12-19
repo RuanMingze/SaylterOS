@@ -2,6 +2,7 @@
 
 #include "gui_internal.h"
 #include "net.h"
+#include "gpu.h"
 
 /* ---- 呈现性能计数（串口诊断用，见 gui.c 主循环） ---- */
 uint32_t g_perf_render_us = 0;
@@ -10,15 +11,8 @@ uint32_t g_perf_dirty_rects = 0;
 uint32_t g_perf_dirty_px = 0;
 int      g_perf_full = 0;
 
-struct GuiWindow {
-    int     open;
-    ui_rect r;
-    int     z;
-    int     maximized;
-    int     minimized;
-    ui_rect restore;      /* 最大化前的位置，用于还原 */
-    uint32_t anim_t0;     /* 打开/还原时刻，用于淡入动画 */
-};
+/* GuiWindow 的定义在 gui_internal.h：所有 GUI 模块共用同一份布局，
+ * 这里不再重复声明，避免编译器/头文件顺序变化时出现重复定义。 */
 
 struct GuiWindow g_wins[GUI_WIN_MAX];
 int g_z_counter = 0;
@@ -101,6 +95,7 @@ void win_open(int id) {
         g_wins[id].r = win_default_rect(id);
         g_wins[id].maximized = 0;
         g_wins[id].minimized = 0;
+        g_wins[id].fixed_size = 0;
     }
     g_wins[id].minimized = 0;
     g_wins[id].z = ++g_z_counter;
@@ -215,6 +210,15 @@ void gui_external_close(void) {
 
 int gui_external_is_open(void) {
     return g_wins[WIN_EXTERNAL].open && g_ext_host != 0;
+}
+
+int gui_ext_content_bounds(int *x, int *y, int *w, int *h) {
+    if (!g_ext_content_valid) return 0;
+    if (x) *x = g_ext_content.x;
+    if (y) *y = g_ext_content.y;
+    if (w) *w = g_ext_content.w;
+    if (h) *h = g_ext_content.h;
+    return 1;
 }
 
 int gui_external_focused(void) {
@@ -346,6 +350,10 @@ static ui_rect win_max_rect(void) {
 void win_toggle_max(int id) {
     struct GuiWindow *w = &g_wins[id];
 
+    /* 固定尺寸窗口不接受最大化：winver 这类对话框的版式是按
+     * 内容算好的，铺满屏幕只会把文字拉到边角。 */
+    if (w->fixed_size) return;
+
     if (w->maximized) {
         w->r = w->restore;
         w->maximized = 0;
@@ -359,8 +367,15 @@ void win_toggle_max(int id) {
     win_focus(id);
 }
 
-ui_rect win_content_rect(const ui_rect *r) {
-    ui_rect c;
+/* 应用请求"固定尺寸"：禁止边缘缩放与最大化。
+ * winver 这类对话框的版式按内容算好，允许拉伸只会让文字贴边。
+ * 由 Slyz3 应用的 win.fixed(1) 触发，窗口重开时清零。 */
+void gui_set_window_fixed(int id, int on) {
+    if (id < 0 || id >= GUI_WIN_MAX) return;
+    g_wins[id].fixed_size = on ? 1 : 0;
+}
+
+ui_rect win_content_rect(const ui_rect *r) {    ui_rect c;
     c.x = r->x + 10;
     c.y = r->y + 56;
     c.w = r->w - 20;
@@ -436,6 +451,87 @@ int win_topmost_at(int x, int y) {
     }
     return best;
 }
+/* ============================================================
+ * 标题栏文本排版
+ * ------------------------------------------------------------
+ * 标题过长时按可用像素宽度截断并补 "..."，不再让字体被窗口
+ * 边框"硬切"（那种截断看起来像渲染坏了，而不是省略）。
+ * 字符格与桌面一致：ASCII 16px、CJK 32px。
+ * ============================================================ */
+
+static int win_title_cp_width(uint32_t cp) {
+    return (cp >= 0x2E80u) ? 32 : 16;
+}
+
+static int win_title_utf8(const char *s, uint32_t *cp) {
+    const uint8_t *p = (const uint8_t *)s;
+
+    if (p[0] < 0x80u) {
+        *cp = p[0];
+        return 1;
+    }
+    if ((p[0] & 0xE0u) == 0xC0u && p[1]) {
+        *cp = ((uint32_t)(p[0] & 0x1Fu) << 6) | (uint32_t)(p[1] & 0x3Fu);
+        return 2;
+    }
+    if ((p[0] & 0xF0u) == 0xE0u && p[1] && p[2]) {
+        *cp = ((uint32_t)(p[0] & 0x0Fu) << 12) |
+              ((uint32_t)(p[1] & 0x3Fu) << 6) | (uint32_t)(p[2] & 0x3Fu);
+        return 3;
+    }
+    if ((p[0] & 0xF8u) == 0xF0u && p[1] && p[2] && p[3]) {
+        *cp = ((uint32_t)(p[0] & 0x07u) << 18) |
+              ((uint32_t)(p[1] & 0x3Fu) << 12) |
+              ((uint32_t)(p[2] & 0x3Fu) << 6) | (uint32_t)(p[3] & 0x3Fu);
+        return 4;
+    }
+    *cp = '?';
+    return 1;
+}
+
+static void win_title_text(int x, int y, const char *s, int max_px, uint32_t color) {
+    if (!s || !s[0] || max_px <= 0) return;
+
+    int total = 0;
+    const char *p = s;
+    while (*p) {
+        uint32_t cp;
+        int b = win_title_utf8(p, &cp);
+        total += win_title_cp_width(cp);
+        p += b;
+    }
+
+    if (total <= max_px) {
+        ui_text_transparent(x, y, s, color);
+        return;
+    }
+
+    /* 给 "..." 预留三个 ASCII 字符格；预算太小时只画省略号。 */
+    int budget = max_px - 3 * 16;
+    if (budget < 0) budget = 0;
+
+    char buf[128];
+    int used = 0;
+    int out = 0;
+    p = s;
+    while (*p) {
+        uint32_t cp;
+        int b = win_title_utf8(p, &cp);
+        int w = win_title_cp_width(cp);
+        if (used + w > budget) break;
+        if (out + b >= (int)sizeof(buf) - 4) break;
+        for (int k = 0; k < b; k++) buf[out++] = p[k];
+        used += w;
+        p += b;
+    }
+    buf[out++] = '.';
+    buf[out++] = '.';
+    buf[out++] = '.';
+    buf[out] = '\0';
+
+    ui_text_transparent(x, y, buf, color);
+}
+
 void gui_window_frame(int id, const ui_theme *t) {
     ui_rect r = g_wins[id].r;
 
@@ -450,30 +546,22 @@ void gui_window_frame(int id, const ui_theme *t) {
 
     int ix = r.x + 18;
     int iy = r.y + 15;
-    if (id == WIN_FILES) {
-        icon_folder(ix, iy, 24, C_ACCENT3);
-    } else if (id == WIN_EDITOR) {
-        icon_file(ix, iy, 24, C_ACCENT3);
-    } else if (id == WIN_TERM) {
-        icon_terminal(ix, iy, 24, C_ACCENT3);
-    } else if (id == WIN_BROWSER) {
-        icon_globe(ix, iy, 24, C_ACCENT3);
-    } else if (id == WIN_SLYZ) {
-        icon_editor(ix, iy, 24, C_ACCENT3);
-    } else if (id == WIN_TASKMGR) {
-        icon_chart(ix, iy, 24, C_ACCENT3);
-    } else if (id == WIN_CALC) {
-        icon_calc(ix, iy, 24, C_ACCENT3);
-    } else if (id == WIN_MEDIA) {
-        icon_chart(ix, iy, 24, C_ACCENT3);
-    } else if (id == WIN_EXTERNAL) {
-        icon_editor(ix, iy, 24, C_ACCENT3);
-    } else {
-        icon_settings(ix, iy, 24, C_ACCENT3);
-    }
+    /* 标题栏图标与任务栏/搜索面板共用同一套查找顺序：
+     * 内嵌 ICON 段 → 同名 .slyo/.png → system\icons → 矢量回退。 */
+    gui_icon_draw(id, ix, iy, 24, C_ACCENT3);
 
-    const char *custom_title = (id == WIN_SLYZ) ? gui_app_title(WIN_SLYZ) :
-                               (id == WIN_EXTERNAL) ? g_ext_title : 0;
+    /* 标题优先取应用自己声明的名字（Slyz3 的 win.open / 外部宿主），
+     * 没有再回退到内置窗口的固定名称。
+     *
+     * 这里原来只对 WIN_SLYZ 取自定义标题，其余一律走三元链、兜底是
+     * "Settings"；新增 WIN_SLYZVER 时就会掉进兜底，About 窗口顶着
+     * "Settings" 的标题。改成"先问应用、再查内置表"，新增窗口不会
+     * 再默默继承错误标题。 */
+    const char *custom_title = gui_app_title(id);
+    if (!custom_title && id == WIN_EXTERNAL) custom_title = g_ext_title;
+    /* 浏览器是内核内嵌窗口，没有 Slyz3 应用标题，加载状态由它自己
+     * 提供：Loading/Error 时标题栏直接反映请求状态。 */
+    if (!custom_title && id == WIN_BROWSER) custom_title = gui_browser_title();
     const char *title_text = custom_title ? custom_title :
                              id == WIN_FILES ? "Files" :
                              id == WIN_EDITOR ? "Text Editor" :
@@ -482,8 +570,12 @@ void gui_window_frame(int id, const ui_theme *t) {
                              id == WIN_SLYZ ? "Slyz App" :
                              id == WIN_TASKMGR ? "Task Manager" :
                              id == WIN_CALC ? "Calculator" :
+                             id == WIN_SLYZVER ? "About" :
                              id == WIN_MEDIA ? "Media Player" : "Settings";
-    ui_text_transparent(r.x + 54, r.y + 10, title_text, C_TEXT);
+    /* 右侧最小化/最大化/关闭三连按钮占 134px，左侧图标 54px，
+     * 再留 6px 呼吸空间，剩下的才是标题的可用宽度。 */
+    int title_max = r.w - 54 - 140;
+    win_title_text(r.x + 54, r.y + 10, title_text, title_max, C_TEXT);
 
     ui_rect cr = win_close_rect(&r);
     int cr_hover = g_point_in(&cr, g_mx, g_my);
@@ -853,6 +945,8 @@ void dirty_surface_at(int x, int y) {
     if (gui_in_taskbar(x, y)) {
         if (gui_tb_pos() == GUI_TB_LEFT) {
             dirty_add(0, 0, GUI_TASKBAR_W, gH);
+        } else if (gui_tb_pos() == GUI_TB_RIGHT) {
+            dirty_add(gW - GUI_TASKBAR_W, 0, GUI_TASKBAR_W, gH);
         } else {
             dirty_add(0, gui_taskbar_bar_y(), gW, GUI_TASKBAR_H);
         }
@@ -895,8 +989,14 @@ void dirty_rect_get(int index, ui_rect *out) {
 }
 
 /* 把"旧光标 + 全部脏矩形 + 新光标"依次上屏。
- * 旧光标位置已经被 gui_cursor_erase 恢复成背景，必须单独刷一次。 */
+ * 旧光标位置已经被 gui_cursor_erase 恢复成背景，必须单独刷一次。
+ *
+ * 这里是最典型的批处理场景：一帧可能有一两个脏窗口、若干拖动附加区
+ * 和两次光标，逐条提交会让每个矩形都吃一次宿主往返。包在
+ * gpu_batch_begin/end 里之后，整帧只 notify 一次、只等一条 fence。 */
 void dirty_swap_all(int old_cx, int old_cy) {
+    gpu_batch_begin();
+
     if (old_cx >= 0) {
         vbe_swap_rect((uint16_t)old_cx, (uint16_t)old_cy,
                       GUI_CURSOR_W, GUI_CURSOR_H);
@@ -920,6 +1020,8 @@ void dirty_swap_all(int old_cx, int old_cy) {
 
     vbe_swap_rect((uint16_t)g_mx, (uint16_t)g_my,
                   GUI_CURSOR_W, GUI_CURSOR_H);
+
+    gpu_batch_end();
 }
 
 /* 对每个脏矩形重绘一次场景树，绘制被裁剪在矩形内 */
@@ -953,9 +1055,14 @@ void gui_render_dirty_surfaces(void) {
             if (under) gui_anim_end(gui_anim_alpha(t0, 170));
         }
 
-        ui_rect tb = (gui_tb_pos() == GUI_TB_LEFT)
-                         ? (ui_rect){ 0, 0, GUI_TASKBAR_W, gH }
-                         : (ui_rect){ 0, gui_taskbar_bar_y(), gW, GUI_TASKBAR_H };
+        ui_rect tb;
+        if (gui_tb_pos() == GUI_TB_LEFT) {
+            tb = (ui_rect){ 0, 0, GUI_TASKBAR_W, gH };
+        } else if (gui_tb_pos() == GUI_TB_RIGHT) {
+            tb = (ui_rect){ gW - GUI_TASKBAR_W, 0, GUI_TASKBAR_W, gH };
+        } else {
+            tb = (ui_rect){ 0, gui_taskbar_bar_y(), gW, GUI_TASKBAR_H };
+        }
         if (gui_clip_hit(&tb)) gui_taskbar_render();
 
         if (g_search_open) {
@@ -1025,8 +1132,10 @@ void gui_window_click(int id, int x, int y) {
         return;
     }
 
-    /* 边缘/角落调整大小优先于拖动与内容点击 */
-    int edge = win_resize_edge_at(&r, x, y, g_wins[id].maximized);
+    /* 边缘/角落调整大小优先于拖动与内容点击。
+     * 固定尺寸窗口把"禁止缩放"并进同一个判断，避免再抄一份分支。 */
+    int edge = win_resize_edge_at(&r, x, y,
+                                  g_wins[id].maximized || g_wins[id].fixed_size);
     if (edge) {
         win_focus(id);
         g_resizing = id;
@@ -1290,7 +1399,15 @@ void gui_present_dirty(void) {
 /* ---- 拖动窗口快速路径 ----
  * 窗口内容在拖动过程中不变，直接把上一帧画好的窗口（含阴影）
  * 从旧位置搬到新位置，只重绘让出来的旧背景。nx/ny 由调用方完成
- * 边界钳制。 */
+ * 边界钳制。
+ *
+ * 关键细节：搬移的矩形包含 20px 阴影 padding，而 padding 里同时
+ * 混着"窗口周围的旧背景"。如果整块搬到新位置并整块上屏，新位置
+ * 的 pad 环就会把旧背景（甚至是旧位置下面那个窗口的像素）当作
+ * 阴影贴上去，表现为窗口边缘一圈固定背景的残影。
+ * 因此这里只把窗口内部（内缩一圈，避开圆角与边框）当作"可直接
+ * 搬移的像素"上屏；pad 环和圆角边缘全部标脏，交给场景重绘按新
+ * 位置的真实背景重新合成。 */
 void gui_drag_apply(int id, int nx, int ny) {
     if (id < 0 || id >= GUI_WIN_MAX || !g_wins[id].open) return;
 
@@ -1310,10 +1427,24 @@ void gui_drag_apply(int id, int nx, int ny) {
     r->x = nx;
     r->y = ny;
 
-    /* 旧位置与新位置不重叠的部分需要恢复背景；
-     * 新位置整块只上屏，不走场景重绘。 */
+    /* 旧位置与新位置不重叠的部分需要恢复背景 */
     dirty_add_rect_sub(&oldp, &newp);
-    gui_present_extra_add(newp.x, newp.y, newp.w, newp.h);
+
+    /* 新位置的 pad 环 + 圆角边缘必须按新背景重绘；窗口内部保持
+     * 搬移过来的像素，单独走"只上屏"通道。内缩量取圆角半径
+     * （16px），保证圆角与边框完全落在重绘环里。 */
+    int inset = 16;
+    int iw = r->w - inset * 2;
+    int ih = r->h - inset * 2;
+
+    if (iw > 0 && ih > 0) {
+        ui_rect keep = { nx + inset, ny + inset, iw, ih };
+        dirty_add_rect_sub(&newp, &keep);
+        gui_present_extra_add(keep.x, keep.y, keep.w, keep.h);
+    } else {
+        /* 窗口太小（理论上不会出现），退回整块上屏 */
+        gui_present_extra_add(newp.x, newp.y, newp.w, newp.h);
+    }
 }
 
 /* 拖动基准：模拟窗口连续右移，每步走真实的拖动快速路径。

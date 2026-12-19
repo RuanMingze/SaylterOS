@@ -23,6 +23,7 @@
 #include "mem.h"
 #include "tty.h"
 #include "acpica_glue.h"
+#include "clock.h"
 
 #define COM1_PORT 0x3F8
 
@@ -419,7 +420,7 @@ void *AcpiOsAllocate(ACPI_SIZE Size)
     if (Size == 0 || Size > 0xFFFFFFFFu) {
         return NULL;
     }
-    return kmalloc((uint32_t)Size);
+    return kmalloc_tag((uint32_t)Size, "acpi");
 }
 
 void AcpiOsFree(void *Memory)
@@ -566,55 +567,36 @@ void AcpiOsWaitEventsComplete(void)
 }
 
 /* ============================================================
- * 时间基准：PIT 通道 0，1.193182MHz → 100ns 单位
+ * 时间基准：统一时钟（TSC 校准）→ 100ns 单位
+ * ------------------------------------------------------------
+ * 原先直接累加 PIT 通道 0 的 16 位计数器差值，前提同样是"两次取时
+ * 之间不跨圈"。抢占式调度把 PIT 重编程为 1 kHz 后计数器每 1 ms
+ * 回绕，而 ACPICA 的取时间隔经常更久，差值会漏圈，ACPI 的超时判断
+ * 随之失真（表现在 EC 事务等待、_OST 超时）。
+ * clock.c 的 TSC 时钟在 PIT 重编程之前就完成校准，之后与 PIT 无关。
  * ============================================================ */
-#define PIT_INPUT_HZ 1193182u
-
-static uint16_t g_pit_last;
-static uint64_t g_pit_total;
-static int g_pit_started;
-
-static uint16_t osl_pit_read(void)
-{
-    outb(0x43, 0x00);          /* latch channel 0 */
-    uint8_t lo = inb(0x40);
-    uint8_t hi = inb(0x40);
-    return (uint16_t)((uint16_t)lo | ((uint16_t)hi << 8));
-}
-
 UINT64 AcpiOsGetTimer(void)
 {
-    uint16_t now = osl_pit_read();
-
-    if (!g_pit_started) {
-        g_pit_last = now;
-        g_pit_started = 1;
-        return 0;
-    }
-
-    uint16_t delta = (uint16_t)(g_pit_last - now);
-    g_pit_last = now;
-    g_pit_total += (uint64_t)delta;
-
-    return (g_pit_total * 10000000ull) / (uint64_t)PIT_INPUT_HZ;
+    return (UINT64)clock_100ns();
 }
 
 void AcpiOsSleep(UINT64 Milliseconds)
 {
-    uint64_t start = AcpiOsGetTimer();
-    uint64_t target = Milliseconds * 10000ull;
+    uint64_t target = clock_100ns() + Milliseconds * 10000ull;
 
-    while ((AcpiOsGetTimer() - start) < target) {
+    /* 忙等会被时间片抢占，不会独占 CPU；GUI 主循环仍能拿到时间片。
+     * 后续可换成 sched_block(SCHED_WAIT_SLEEP, ms)，但 ACPI 初始化
+     * 阶段调度器尚未启动，这里保持通用性。 */
+    while (clock_100ns() < target) {
         __asm__ volatile ("pause");
     }
 }
 
 void AcpiOsStall(UINT32 Microseconds)
 {
-    uint64_t start = AcpiOsGetTimer();
-    uint64_t target = (uint64_t)Microseconds * 10ull;
+    uint64_t target = clock_100ns() + (uint64_t)Microseconds * 10ull;
 
-    while ((AcpiOsGetTimer() - start) < target) {
+    while (clock_100ns() < target) {
         __asm__ volatile ("pause");
     }
 }

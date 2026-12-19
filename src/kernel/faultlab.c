@@ -428,7 +428,7 @@ int faultlab_leak(int kb) {
     want = (kb + 63) / 64;
 
     for (int i = 0; i < want && g_leak_count < FL_LEAK_MAX; i++) {
-        void *p = kmalloc(FL_LEAK_BLOCK);
+        void *p = kmalloc_tag(FL_LEAK_BLOCK, "faultlab");
         if (!p) break;
         g_leak_blocks[g_leak_count++] = p;
     }
@@ -458,7 +458,7 @@ static int   g_exhaust_count = 0;
 static void fl_exhaust_memory(void) {
     g_exhaust_count = 0;
     while (g_exhaust_count < FL_EXHAUST_MAX) {
-        void *p = kmalloc(FL_LEAK_BLOCK);
+        void *p = kmalloc_tag(FL_LEAK_BLOCK, "faultlab");
         if (!p) break;
         g_exhaust_blocks[g_exhaust_count++] = p;
     }
