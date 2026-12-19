@@ -40,6 +40,7 @@
 #include "gui_pe.h"
 #include "sgds.h"
 #include "gpu.h"
+#include "task.h"
 
 /* 文件访问全部经过 VFS 层：句柄表按进程隔离，缓存与后端切换
  * 都由 VFS 负责。process 不再直接依赖 SlyzFS 桥接函数。 */
@@ -714,7 +715,14 @@ static uint64_t sched_tick_common(struct ExcFrame *f, int from_pic) {
         /* IRQ0 特定 EOI：与 pm.asm 的 isr_timer 保持一致。 */
         outb(0x20, 0x60);
         g_timer_ticks++;
-        g_uptime_ms += 55;          /* 8253/8254 默认 18.2Hz ≈ 55ms */
+        /* 内核 IDT 在 process_init 里把 0x20 换成 isr_sched_timer，
+         * 而 sched_init 早已把 PIT 编程为 1 kHz，所以一个 tick 就是
+         * 1ms。这里过去按 PIT 默认的 18.2Hz 累加 55ms，uptime 比真实
+         * 时间快 55 倍：服务重启的 600ms 门槛实测只有 ~11ms，
+         * svctest 的 restart gap 因此报出 31 秒的假数值；RPC 的 2s
+         * 超时预算也只剩 36ms，把"服务还在初始化"误判成"服务已死"。
+         * 时间基准必须与实际 tick 频率一致，否则所有超时都不可信。 */
+        g_uptime_ms += 1;
         smp_timer_tick_aps();       /* 让 AP 也按同一频率抢占 */
     } else {
         apic_eoi();                 /* AP 收到的是 LAPIC IPI，需要自己的 EOI */
@@ -3273,6 +3281,14 @@ int process_service_rpc(const char *name, const void *req, uint32_t req_len,
 
         process_service_run_slice(name, PROC_SVC_RUN_TICKS);
         round++;
+
+        /* 等待期间主动让出剩余时间片。RPC 过去是"调用方把整段
+         * CPU 借给服务"，GUI 在字体 miss、文件打开等同步点上只能
+         * 等这一轮跑完，表现就是掉帧。这里每推进一个切片就交还
+         * 一次 CPU：其它任务（渲染、输入、后台网络）立刻拿到完整
+         * 时间片，本调用方在调度器里继续保持就绪，下一轮继续推进
+         * 服务，语义仍是同步等待，只是不再独占 CPU。 */
+        task_yield();
     }
 }
 

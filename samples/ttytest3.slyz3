@@ -1,0 +1,53 @@
+# ============================================================
+# ttytest3.slyz3 - TTY 宿主能力自检（终端、按键、诊断透传）
+# ------------------------------------------------------------
+# 覆盖 tty.clear / tty.cursor / tty.color / tty.scroll /
+# tty.info / tty.key / tty.key_wait / tty.exec 八个宿主调用。
+# 这些能力是终端程序（编辑器、任务管理器）从内核命令表搬成
+# 独立 Slyz3 应用的前提：没有它们，全屏界面与按键事件都做不到。
+#
+# 运行：run ttytest
+# 说明：开头先清屏，本次运行的每一行结果都留在屏幕上；
+# 清屏本身是否生效，看屏幕顶部不再是上一条命令的残留即可。
+# ============================================================
+
+fn main() {
+    tty.clear()
+
+    println("tty.info: " + str(tty.info(1)) + " x " + str(tty.info(2)))
+    println("tty.info: cursor " + str(tty.info(3)) + "," + str(tty.info(4)))
+
+    tty.color(14, 0)
+    println("tty.color: fg=14 bg=0 (yellow)")
+    tty.color(-1, -1)
+    println("tty.color: restored")
+
+    let rc = tty.exec("ps")
+    println("tty.exec(ps) rc = " + str(rc))
+
+    tty.cursor(0, 12)
+    println("tty.cursor: row 12")
+
+    tty.scroll(0)
+    println("tty.scroll: full screen, bottom=" + str(tty.info(6)))
+
+    let k = tty.key_wait(4000)
+    if k == nil {
+        println("tty.key_wait: timeout (4s, no key)")
+    } else {
+        println("tty.key_wait: ch=" + str(k.at(1)) + " scan=" + str(k.at(2)) + " mods=" + str(k.at(3)))
+    }
+
+    let n = tty.key()
+    if n == nil {
+        println("tty.key: none pending")
+    } else {
+        println("tty.key: ch=" + str(n.at(1)) + " scan=" + str(n.at(2)) + " mods=" + str(n.at(3)))
+    }
+
+    println("ttytest done")
+}
+
+on start {
+    main()
+}

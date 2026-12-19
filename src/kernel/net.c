@@ -1037,6 +1037,7 @@ int net_arp_resolve(uint32_t ip, uint8_t mac_out[6], uint32_t timeout_ms) {
         }
         net_poll();
         if (arp_cache_lookup(ip, mac_out)) return 1;
+        net_wait_slice();
     }
 
     g_info.arp_misses++;
@@ -1206,6 +1207,7 @@ int net_ping(uint32_t ip, uint32_t timeout_ms, uint32_t *rtt_ms) {
             if (rtt_ms) *rtt_ms = net_now_ms() - g_ping_start;
             return 1;
         }
+        net_wait_slice();
     }
 
     g_ping_waiting = 0;
@@ -1599,6 +1601,7 @@ int net_dns_resolve(const char *host, uint32_t *ip_out, uint32_t timeout_ms) {
                     g_dns_waiting = 0;
                     return 0;
                 }
+                net_wait_slice();
             }
             g_dns_waiting = 0;
 
@@ -1780,6 +1783,7 @@ int net_tcp_connect(uint32_t ip, uint16_t port, uint32_t timeout_ms) {
                 g_tcp.state = TCP_STATE_CLOSED;
                 return -1;
             }
+            net_wait_slice();
         }
     }
 
@@ -1820,7 +1824,6 @@ int net_tcp_send(const void *data, uint32_t len, uint32_t timeout_ms) {
         if (net_http_job_should_cancel()) return -1;
 
         if (g_tcp.snd_una >= g_tcp.snd_nxt) break;
-
         if (net_now_ms() - start >= timeout_ms) {
             if (++retries > 4) return -1;
 
@@ -1842,6 +1845,8 @@ int net_tcp_send(const void *data, uint32_t len, uint32_t timeout_ms) {
 
             start = net_now_ms();
         }
+
+        net_wait_slice();
     }
 
     return (int)len;
@@ -1863,6 +1868,7 @@ int net_tcp_recv(void *buf, uint32_t buflen, uint32_t timeout_ms) {
         if (net_http_job_should_cancel()) return -1;
 
         net_poll();
+        net_wait_slice();
     }
 }
 
@@ -1877,6 +1883,7 @@ void net_tcp_close(void) {
             while (net_now_ms() - start < 300u) {
                 net_poll();
                 if (g_tcp.snd_una >= g_tcp.snd_nxt) break;
+                net_wait_slice();
             }
         }
     } else if (g_tcp.state == TCP_STATE_SYN_SENT) {
@@ -3126,7 +3133,7 @@ static int ntp_try_server(const char *host, uint32_t timeout_ms) {
     while ((uint32_t)(net_now_ms() - t1) < timeout_ms) {
         net_poll();
         if (g_ntp_reply_ok) break;
-        task_yield();
+        net_wait_slice();
     }
     if (!g_ntp_reply_ok) return NET_NTP_ERR_TIMEOUT;
 

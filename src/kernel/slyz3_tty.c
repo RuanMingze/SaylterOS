@@ -30,6 +30,7 @@
 #include "audio.h"
 #include "slyzfs_part.h"
 #include "saylter_version.h"
+#include "shell.h"
 
 #define TTY3_PATH_MAX   512
 #define TTY3_READ_MAX   (1024 * 1024)
@@ -184,6 +185,70 @@ static void t3_console_read_line(const char *prompt, char *out, int cap) {
 
     out[len] = '\0';
 }
+
+/* ============================================================
+ * 终端按键事件
+ * ------------------------------------------------------------
+ * 事件数组格式与图形宿主的 SLE_EVT_KEY 一致：[1, ch, scan, mods]，
+ * 脚本侧的按键处理逻辑因此可以在两种宿主之间直接复用。
+ *
+ * ch 是字符映射结果：可打印字符就是它本身，控制键是 0x01..0x1F
+ * （Ctrl+C = 3），方向键/Home/End/PgUp/PgDn 是 0xF1..0xF9；
+ * scan 是原始 Set 1 扫描码，mods 见 slyz.h 的 SLE_KEY_MOD_*。
+ * 只给字符流的话，历史翻阅（上/下）与中断（Ctrl+C）无法区分。
+ * ============================================================ */
+
+static int tty3_key_event(struct Slyz3Vm *vm, struct SlyzVal *ret, char c) {
+    if (!c) {
+        slyz_ret_nil(ret);
+        return 0;
+    }
+    if (!slyz3_ret_arr(vm, ret, 4)) return -1;
+
+    struct SlyzVal v;
+    v.type = SLYZ_T_INT;
+    v.aux = 0;
+    v.u.i = SLE_EVT_KEY;
+    slyz3_arr_set(vm, ret, 0, v);
+    v.u.i = (int64_t)(unsigned char)c;
+    slyz3_arr_set(vm, ret, 1, v);
+    v.u.i = (int64_t)kb_last_scancode();
+    slyz3_arr_set(vm, ret, 2, v);
+    v.u.i = (int64_t)kb_modifier_state();
+    slyz3_arr_set(vm, ret, 3, v);
+    return 0;
+}
+
+/* 阻塞取一个按键；timeout_ms = 0 表示无限等待。
+ * 等待期间必须真正让出 CPU：这个函数会被 TTY 版编辑器/任务管理器
+ * 每帧调用一次，忙等会把整核烧掉，键盘轮询反而更容易丢键。
+ * sched_block 的 1ms 超时是下限，不按键时 CPU 完全交给其它任务。 */
+static int tty3_key_wait(struct Slyz3Vm *vm, struct SlyzVal *ret,
+                         uint32_t timeout_ms) {
+    uint32_t start = net_now_ms();
+
+    /* 任务第一次恢复时 IF=0，键盘 IRQ 不会进入；让出一次等 sti。 */
+    task_yield();
+
+    for (;;) {
+        char c = kb_read_char();
+        if (c) return tty3_key_event(vm, ret, c);
+
+        tty_tick();
+
+        if (timeout_ms && net_now_ms() - start >= timeout_ms) {
+            slyz_ret_nil(ret);
+            return 0;
+        }
+
+        sched_block(SCHED_WAIT_EVENT, 1u);
+    }
+}
+
+/* SLE_SYS_TTY_EXEC 的嵌套深度。诊断命令（mem / ps / sched / df）
+ * 本身不会再执行命令，但脚本可以传任意行；深度计数把"run 一个
+ * 又 run 自己"的递归挡在栈耗尽之前，而不是靠崩溃暴露。 */
+static int g_tty_exec_depth = 0;
 
 /* ============================================================
  * 文件与配置
@@ -820,6 +885,99 @@ static int tty3_sys(struct Slyz3Vm *vm, uint16_t id,
         case SLE_SYS_UID:
             slyz_ret_int(ret, 0);
             return 0;
+
+        /* ---------- 终端屏幕控制 ----------
+         * 全屏 TTY 程序（编辑器、任务管理器、文件管理器）必须能
+         * 自己擦屏、定位光标与换色；只靠 printk 换行滚动，画面会
+         * 越滚越乱，也做不到状态栏固定在最后一行。 */
+        case SLE_SYS_TTY_CLEAR:
+            tty_clear();
+            slyz_ret_int(ret, 0);
+            return 0;
+
+        case SLE_SYS_TTY_CURSOR: {
+            int x = (argc > 0) ? (int)arg_int(args, argc, 0) : -1;
+            int y = (argc > 1) ? (int)arg_int(args, argc, 1) : -1;
+            uint16_t cx = (x < 0) ? tty_get_cursor_x() : (uint16_t)x;
+            uint16_t cy = (y < 0) ? tty_get_cursor_y() : (uint16_t)y;
+            tty_set_cursor(cx, cy);
+            slyz_ret_int(ret, 0);
+            return 0;
+        }
+
+        case SLE_SYS_TTY_COLOR: {
+            int fg = (argc > 0) ? (int)arg_int(args, argc, 0) : -1;
+            int bg = (argc > 1) ? (int)arg_int(args, argc, 1) : -1;
+            uint8_t attr = tty_get_color();
+            if (fg >= 0) attr = (uint8_t)((attr & 0xF0u) | ((uint8_t)fg & 0x0Fu));
+            if (bg >= 0) attr = (uint8_t)((attr & 0x0Fu) | (((uint8_t)bg & 0x0Fu) << 4));
+            tty_set_color(attr);
+            slyz_ret_int(ret, 0);
+            return 0;
+        }
+
+        case SLE_SYS_TTY_SCROLL: {
+            int limit = (argc > 0) ? (int)arg_int(args, argc, 0) : 0;
+            if (limit <= 0) {
+                tty_set_scroll_limit((uint16_t)(tty_get_rows() - 1));
+            } else {
+                if (limit > (int)tty_get_rows() - 1) limit = (int)tty_get_rows() - 1;
+                tty_set_scroll_limit((uint16_t)limit);
+            }
+            slyz_ret_int(ret, 0);
+            return 0;
+        }
+
+        case SLE_SYS_TTY_INFO: {
+            int key = (int)arg_int(args, argc, 0);
+            int64_t v = -1;
+            if (key == SLE_TTY_COLS) v = (int64_t)tty_get_cols();
+            else if (key == SLE_TTY_ROWS) v = (int64_t)tty_get_rows();
+            else if (key == SLE_TTY_CURSOR_X) v = (int64_t)tty_get_cursor_x();
+            else if (key == SLE_TTY_CURSOR_Y) v = (int64_t)tty_get_cursor_y();
+            /* 本终端的可滚动区域恒从第 0 行开始，第 0 行以下是
+             * 状态栏保留区（tty_set_scroll_limit 的实现模型）。 */
+            else if (key == SLE_TTY_SCROLL_TOP) v = 0;
+            else if (key == SLE_TTY_SCROLL_BOTTOM) v = (int64_t)tty_get_scroll_limit();
+            slyz_ret_int(ret, v);
+            return 0;
+        }
+
+        case SLE_SYS_TTY_KEY:
+            return tty3_key_event(vm, ret, kb_read_char());
+
+        case SLE_SYS_TTY_KEY_WAIT: {
+            int64_t ms = arg_int(args, argc, 0);
+            if (ms < 0) ms = 0;
+            if (ms > 600000) ms = 600000;
+            return tty3_key_wait(vm, ret, (uint32_t)ms);
+        }
+
+        case SLE_SYS_TTY_EXEC: {
+            int len = 0;
+            const char *cmd = arg_str(args, argc, 0, &len);
+            if (!cmd || len <= 0) {
+                slyz_ret_int(ret, -1);
+                return 0;
+            }
+            if (g_tty_exec_depth >= 1) {
+                slyz_ret_int(ret, -1);
+                return 0;
+            }
+
+            /* shell_exec_line 会原地切分命令行，必须用可写副本。 */
+            char line[512];
+            int n = len;
+            if (n > (int)sizeof(line) - 1) n = (int)sizeof(line) - 1;
+            for (int i = 0; i < n; i++) line[i] = cmd[i];
+            line[n] = '\0';
+
+            g_tty_exec_depth++;
+            int rc = shell_exec_line(line);
+            g_tty_exec_depth--;
+            slyz_ret_int(ret, (int64_t)rc);
+            return 0;
+        }
 
         case SLE_SYS_UI_GET:
         case SLE_SYS_EVT_POLL:

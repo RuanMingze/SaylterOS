@@ -20,6 +20,7 @@ void tty_repaint(void);
 void tty_putchar(char c);
 void tty_write(const char *s, int len);
 void tty_set_color(uint8_t color);
+uint8_t tty_get_color(void);
 /* 启动阶段静音屏幕输出：串口日志照常，屏幕不被文字覆盖。 */
 void tty_set_screen_output(int on);
 int  tty_screen_output(void);

@@ -1194,7 +1194,12 @@ static void parse_program(void) {
                 }
             }
             g_cc.handlers[g_cc.handler_count++] = h;
-            g_cc.uses_gui = 1;
+            /* on start 只是入口，纯终端程序同样用它启动主逻辑；
+             * 只有交互事件（click / key / tick）才意味着需要图形
+             * 事件循环。这里过去一律置 GUI 标志，会把 TTY 程序
+             * 误标成图形应用，运行器直接拒绝："requires the
+             * graphical session"，终端宿主因此完全用不了。 */
+            if (h.kind != 0) g_cc.uses_gui = 1;
             continue;
         }
 
@@ -1443,6 +1448,18 @@ static const CallDef g_calls[] = {
      * 编译器内建表此前漏登记，导致使用 ui.theme() 的样例直接编译失败。 */
     { "ui.theme", SLE_SYS_THEME_GET, 1 },
     { "input", SLE_SYS_INPUT, 1 },
+
+    /* TTY 版 Slyz3 应用的宿主能力（宿主实现见 slyz3_tty.c）：
+     * 屏幕控制、结构化按键事件、诊断命令透传。不登记的话这些
+     * 名字会被当作未定义函数，编译直接失败。 */
+    { "tty.clear", SLE_SYS_TTY_CLEAR, 0 },
+    { "tty.cursor", SLE_SYS_TTY_CURSOR, 2 },
+    { "tty.color", SLE_SYS_TTY_COLOR, 2 },
+    { "tty.scroll", SLE_SYS_TTY_SCROLL, 1 },
+    { "tty.info", SLE_SYS_TTY_INFO, 1 },
+    { "tty.key", SLE_SYS_TTY_KEY, 0 },
+    { "tty.key_wait", SLE_SYS_TTY_KEY_WAIT, 1 },
+    { "tty.exec", SLE_SYS_TTY_EXEC, 1 },
 
     { "len", SLE_BIF_LEN, 1 },
     { "str", SLE_BIF_STR, 1 },

@@ -33,6 +33,13 @@ static uint8_t scroll_lock = 0;
 static uint8_t kb_led_state = 0;
 static uint8_t ext_prefix = 0;
 
+/* 最近一次被消费的扫描码与扩展前缀。TTY 的 Slyz3 宿主用它们把
+ * 字符翻译成结构化按键事件：0xF1..0xFB 这类字符码只能区分"是方向键"，
+ * 区分不了是哪一路键盘、有没有按住 Shift，也拿不到抬起事件。
+ * 记录点放在扫描码出队处，字符映射逻辑一行都不用改。 */
+static uint8_t last_scan = 0;
+static uint8_t last_scan_ext = 0;
+
 static void kb_wait_input_ready(void) {
     while (inb(0x64) & 0x02) {
         __asm__ volatile ("nop");
@@ -429,6 +436,9 @@ static char kb_read_char_raw(void) {
     uint8_t sc = *(volatile uint8_t *)(uintptr_t)(KB_BUF_BASE + (tail & KB_BUF_MASK));
     KB_TAIL = (uint16_t)((tail + 1) & KB_BUF_MASK);
 
+    last_scan = sc;
+    last_scan_ext = ext_prefix;
+
     uint8_t code = sc & 0x7F;
     uint32_t now = net_now_ms();
 
@@ -587,6 +597,33 @@ char kb_read_char(void) {
 
 char kb_read_char_plain(void) {
     return kb_read_char_raw();
+}
+
+/* 最近一次消费的扫描码（含抬起位与扩展前缀信息）。
+ * 与 kb_modifier_state 配合使用：调用方每读到一个字符就立刻取一次，
+ * 两份数据描述的是同一次按键。 */
+uint8_t kb_last_scancode(void) {
+    return last_scan;
+}
+
+/* 修饰键与最近一次按键属性位图：
+ *   bit0 Shift  bit1 Ctrl  bit2 Alt  bit3 CapsLock
+ *   bit4 NumLock bit5 ScrollLock
+ *   bit6 该扫描码带 0xE0 前缀（方向键/小键盘/右 Ctrl）
+ *   bit7 抬起事件（扫描码最高位为 1）
+ * 粘滞键/筛选键锁存的修饰键与物理按键等效——与字符映射层保持
+ * 同一套判定，否则脚本侧看到的修饰键会和实际输入不一致。 */
+uint8_t kb_modifier_state(void) {
+    uint8_t m = 0;
+    if (shift_pressed || a11y_shift_latched()) m |= 0x01u;
+    if (ctrl_pressed || a11y_ctrl_latched()) m |= 0x02u;
+    if (alt_pressed || a11y_alt_latched()) m |= 0x04u;
+    if (caps_lock) m |= 0x08u;
+    if (num_lock) m |= 0x10u;
+    if (scroll_lock) m |= 0x20u;
+    if (last_scan_ext) m |= 0x40u;
+    if (last_scan & 0x80u) m |= 0x80u;
+    return m;
 }
 
 char scancode_to_char(uint8_t sc) {

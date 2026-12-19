@@ -18,6 +18,8 @@
 
 #include "font_cjk.h"
 #include "vm.h"
+#include "task.h"
+#include "sched.h"
 
 /* 与其它模块一致：SlyzFS 目录项布局由 slyzfs2_bridge.c 定义。 */
 #pragma pack(push, 1)
@@ -311,6 +313,13 @@ int font_cjk_load(const char *path) {
         int n = slyzfs_read(fh, index + got, (int)(index_size - got));
         if (n <= 0) break;
         got += (uint32_t)n;
+
+        /* 索引区可能有数 MB（二十万字形 × 12B），逐块读取要经过
+         * 文件服务 RPC；加载发生在 GUI 启动阶段，整段独占 CPU 会
+         * 直接表现为首屏卡顿。每跨过 256KB 边界交还一次时间片，
+         * 让登录动画/桌面绘制拿到完整切片。任务系统未就绪时
+         * task_current() 为 0，跳过让出，早期调用行为不变。 */
+        if ((got & 0x3FFFFu) < (uint32_t)n && task_current()) sched_yield_now();
     }
     if (got != index_size) {
         vm_free_phys_bytes(cache_phys, cache_bytes);

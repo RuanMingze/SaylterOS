@@ -1140,7 +1140,8 @@ $v3apps = @(
     @('taskmgr3','taskmgr'),
     @('files3','files'),
     @('media3','media'),
-    @('slyzver3','slyzver')
+    @('slyzver3','slyzver'),
+    @('ttytest3','ttytest')
 )
 foreach ($pair in $v3apps) {
     $srcApp = "samples\$($pair[0]).slyz3"
@@ -1595,6 +1596,7 @@ $preload = @(
     "$bld\apps\sylfault.slyz=C:\system\apps\sylfault.slyz",
     "$bld\apps\slyzfs.slyz=C:\system\apps\slyzfs.slyz",
     "$bld\apps\slyzver.slyz=C:\system\apps\slyzver.slyz",
+    "$bld\apps\ttytest.slyz=C:\system\apps\ttytest.slyz",
     "$bld\apps\sylfault_tty.slyz=C:\system\apps\sylfault-tty.slyz",
     "$bld\pehello.exe=C:\system\apps\hello.exe",
     "$bld\peclock.exe=C:\system\apps\clock.exe",

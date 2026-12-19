@@ -297,6 +297,46 @@
 #define SLE_SYS_TIME_SYNC_POLL   131u  /* ()       -> int */
 #define SLE_SYS_TIME_LOCAL       132u  /* ()       -> 数组或 nil */
 
+/* ---------- 终端宿主调用（TTY 版 Slyz3 应用专用，133 起） ----------
+ * TTY 最终要从内核命令表里搬成独立的 ring3 Slyz3 应用，应用需要
+ * 一套"屏幕 + 键盘 + 诊断"的宿主能力，而不是只靠 printk：
+ *
+ *   - 屏幕控制必须能自己擦屏、定位光标、换色、划分滚动区，
+ *     否则全屏程序（编辑器、任务管理器）只能靠打印换行滚动；
+ *   - 键盘必须能把方向键、Ctrl+C、修饰键作为结构化事件读到，
+ *     只给字符流的话，历史翻阅与中断无法实现；
+ *   - 诊断命令（mem / ps / sched 等）在内核里已有实现，应用不应
+ *     重新实现一遍，通过 TTY_EXEC 透传给 shell 即可。
+ *
+ * 颜色沿用 VGA 文本属性字节：低 4 位前景、高 4 位背景。
+ * -1 表示该参数保持不变，方便只改前景或只改背景。 */
+#define SLE_SYS_TTY_CLEAR    133u  /* ()            清屏并把光标归位，-> 0 */
+#define SLE_SYS_TTY_CURSOR   134u  /* (x, y)        设置光标，-1 表示不变 */
+#define SLE_SYS_TTY_COLOR    135u  /* (fg, bg)      设置颜色，-1 表示不变 */
+#define SLE_SYS_TTY_SCROLL   136u  /* (limit)       设置可写末行，0 表示全屏 */
+#define SLE_SYS_TTY_INFO     137u  /* (key)         -> int，见 SLE_TTY_* */
+#define SLE_SYS_TTY_KEY      138u  /* ()            -> nil 或 [1, ch, scan, mods] */
+#define SLE_SYS_TTY_KEY_WAIT 139u  /* (timeout_ms)  -> 同上；超时返回 nil */
+#define SLE_SYS_TTY_EXEC     140u  /* (cmdline)     -> 退出码，透传给内核 shell */
+
+/* SLE_SYS_TTY_INFO 的 key */
+#define SLE_TTY_COLS          1
+#define SLE_TTY_ROWS          2
+#define SLE_TTY_CURSOR_X      3
+#define SLE_TTY_CURSOR_Y      4
+#define SLE_TTY_SCROLL_TOP    5
+#define SLE_TTY_SCROLL_BOTTOM 6
+
+/* SLE_SYS_TTY_KEY 事件的修饰键位（数组第 4 个元素） */
+#define SLE_KEY_MOD_SHIFT     0x01
+#define SLE_KEY_MOD_CTRL      0x02
+#define SLE_KEY_MOD_ALT       0x04
+#define SLE_KEY_MOD_CAPS      0x08
+#define SLE_KEY_MOD_NUM       0x10
+#define SLE_KEY_MOD_SCROLL    0x20
+#define SLE_KEY_MOD_EXT       0x40   /* 扫描码带 0xE0 前缀（方向键/小键盘） */
+#define SLE_KEY_MOD_RELEASE   0x80   /* 抬起事件（扫描码最高位为 1） */
+
 /* SLE_SYS_VER_INFO 的 key */
 #define SLE_VER_PRODUCT          1   /* 产品名，如 "SaylterOS" */
 #define SLE_VER_VERSION          2   /* 对外版本，SAYLTER_VERSION */
