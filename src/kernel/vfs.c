@@ -471,7 +471,11 @@ static int svc_seek(void *fh, uint32_t offset) {
     req->arg = offset;
 
     if (vfs_svc_rpc(req, rep) != 0) return 0;
-    return (int)rep->aux;
+    /* 成功返回 1，不返回偏移。调用方一律用 `if (!seek(...))` 判断成败，
+     * 而在偏移 0 处 seek 是写新文件的第一步——返回 0 会被当成失败，
+     * 写路径当场退 EIO，连 fsd 的 write 都到不了。
+     * 内核后端（slyzfs_seek）本来就返回 1，这里与它对齐。 */
+    return 1;
 }
 
 static void svc_close(void *fh) {

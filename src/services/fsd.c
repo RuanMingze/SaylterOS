@@ -518,12 +518,18 @@ static int fsd_do_write(struct SvcMsg *req, struct SvcMsg *rep) {
 
     int64_t n = g_call(FSD_SFS_WRITE, (int64_t)req->handle,
                        (int64_t)(uintptr_t)req->u.data, (int64_t)want, 0);
-    if (n < 0) {
-        /* 负值是模块的失败阶段码（-1..-4），不是 errno。
-         * 不打印的话上层只能看到 EIO，永远不知道卡在记录、属性、
-         * 分配还是扇区写。 */
+    if (n <= 0) {
+        /* 负值是模块的失败阶段码（-1..-4，不是 errno）；0 表示模块
+         * 认为"一字节都没写"。两种情况上层都只会看到 EIO，必须在这里
+         * 区分开，否则永远不知道是失败还是长度不符。 */
         fsd_puts("[fsd] write stage ");
-        fsd_putdec((uint32_t)(-n));
+        if (n < 0) {
+            fsd_putdec((uint32_t)(-n));
+        } else {
+            fsd_puts("0 (wrote nothing, want ");
+            fsd_putdec(want);
+            fsd_puts(")");
+        }
         fsd_puts("\r\n");
         return SAYLTER_EIO;
     }
@@ -615,6 +621,14 @@ static int fsd_do_list(struct SvcMsg *req, struct SvcMsg *rep) {
         if (got > (int64_t)FSD_LIST_MAX) got = (int64_t)FSD_LIST_MAX;
         g_list_count = got;
         fsd_strncpy(g_list_path, path, (uint32_t)sizeof(g_list_path));
+
+        /* 目录条目数必须能在串口看到：上层"少了几项"可能是模块只返回
+         * 了这么多，也可能是分页/截断，两者修法完全不同。 */
+        fsd_puts("[FSD] list count=");
+        fsd_putdec((uint32_t)(g_list_count < 0 ? 0 : g_list_count));
+        fsd_puts(" path=");
+        fsd_puts(path);
+        fsd_puts("\r\n");
     }
 
     uint32_t written = 0;
