@@ -188,6 +188,9 @@ static void vfs_memcpy(void *dst, const void *src, uint32_t n);
 static void vfs_memzero(void *dst, uint32_t n);
 static void vfs_strcpy(char *dst, const char *src, uint32_t cap);
 
+/* 服务 RPC 超时。实测写路径（新建文件）在 2s 内无法完成，
+ * 20s 时限下可以完成并返回 EIO——说明"慢"与"失败"是两件事，
+ * 不能靠放大超时掩盖。恢复 2s，让超时如实暴露在日志里。 */
 #define VFS_SVC_TIMEOUT_MS 2000u
 
 static struct SvcMsg g_rpc_req[SMP_MAX_CPUS];
