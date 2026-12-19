@@ -3105,15 +3105,25 @@ int process_service_rpc(const char *name, const void *req, uint32_t req_len,
             return SAYLTER_ETIMEDOUT;
         }
         if (g_uptime_ms >= deadline) {
-            printk("[RPC] %s: timeout (%u ms), round %u\n", name,
+            /* 超时必须能自证：服务还在不在、停在什么状态、PC 在哪。
+             * 只打一行"timeout"的话，下一步只能靠猜是调度没给时间片、
+             * 服务自己死循环，还是它崩溃了但还没被 poll 回收。 */
+            struct Process *svc = proc_by_pid((uint32_t)pid);
+            printk("[RPC] %s: timeout (%u ms), round %u, svc=%s state=%d pc=0x%x%08x\n",
+                   name,
                    (unsigned int)(timeout_ms ? timeout_ms : 2000u),
-                   (unsigned int)round);
+                   (unsigned int)round,
+                   svc ? "live" : "gone",
+                   svc ? (int)svc->state : -1,
+                   svc ? (unsigned int)(svc->ctx.rip >> 32) : 0u,
+                   svc ? (unsigned int)(svc->ctx.rip & 0xFFFFFFFFu) : 0u);
             rpc_lock_release();
             g_rpc_active[cpu] = 0;
             return SAYLTER_ETIMEDOUT;
         }
 
         process_service_run_slice(name, PROC_SVC_RUN_TICKS);
+        round++;
     }
 }
 
