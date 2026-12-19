@@ -337,6 +337,234 @@
 #define SLE_KEY_MOD_EXT       0x40   /* 扫描码带 0xE0 前缀（方向键/小键盘） */
 #define SLE_KEY_MOD_RELEASE   0x80   /* 抬起事件（扫描码最高位为 1） */
 
+/* ---------- TTY Shell 宿主调用（141 起） ----------
+ * 133–140 只解决了"屏幕 + 按键 + 命令透传"，够写一个演示程序，
+ * 不够写一个真正的 Shell：Shell 需要自己读一整行、需要把诊断命令
+ * （ps / svc / mem / net / df）的数据取回来排版、需要对电源与配置
+ * 发起受控请求。这一段的划分原则是：
+ *
+ *   - console.*  终端读写原语，只做"搬运"，不做命令语义；
+ *   - diag.*     只读快照，字段号固定，Shell 决定怎么排版；
+ *   - sys.*      必须在内核态完成的动作（复位/关机/裸扇区/自检）；
+ *   - net.*      网络请求-回调，避免把 socket 细节暴露给脚本。
+ *
+ * 约定：diag.* 的 key 小于 SLE_DIAG_TEXT 时返回整数，大于等于
+ * SLE_DIAG_TEXT 时返回文本。同一个调用号因此既能取计数也能取名字，
+ * 不必为每个字符串再开一个号段。
+ *
+ * 编号从 141 起：100–127 是虚拟机内置函数（SLE_BIF_*），
+ * 128–140 已被版本/时间/终端占用。 */
+
+#define SLE_SYS_CONSOLE_WRITE   141u /* (text[, mode])  -> 写入字节数；mode=1 只写屏幕（重绘用） */
+#define SLE_SYS_CONSOLE_READ    142u /* (maxlen)       -> 一行文本；Ctrl+C 返回 nil */
+#define SLE_SYS_CONSOLE_SIZE    143u /* ()             -> [列, 行] */
+#define SLE_SYS_CONSOLE_HISTORY 144u /* (index)        -> 历史命令文本，越界返回 nil */
+
+#define SLE_SYS_DIAG_PROC       145u /* (index, field) -> int，非法返回 -1 */
+#define SLE_SYS_DIAG_MEM        146u /* (key)          -> int，见 SLE_DIAG_MEM_* */
+#define SLE_SYS_DIAG_SVC        147u /* (index, field) -> int 或文本，见 SLE_DIAG_SVC_* */
+#define SLE_SYS_DIAG_SMP        148u /* (key)          -> int，见 SLE_DIAG_SMP_* */
+#define SLE_SYS_DIAG_GPU        149u /* (key)          -> int 或文本，见 SLE_DIAG_GPU_* */
+#define SLE_SYS_DIAG_NET        150u /* (key)          -> int 或文本，见 SLE_DIAG_NET_* */
+#define SLE_SYS_DIAG_DISK       151u /* (key)          -> int 或文本，见 SLE_DIAG_DISK_* */
+
+#define SLE_SYS_SYS_POWER       152u /* (action)       -> 不返回（halt 除外） */
+#define SLE_SYS_SYS_REGISTRY    153u /* (key[, value]) -> 读取返回文本，写入返回 0/-1 */
+#define SLE_SYS_SYS_SECTOR      154u /* (op, lba, count, text) -> 扇区数或 -1 */
+#define SLE_SYS_SYS_SELFTEST    155u /* (case)         -> 1 通过 / 0 失败 */
+#define SLE_SYS_SYS_SHELL       156u /* (slug)         -> 当前 Shell 名，非法返回 -1 */
+
+#define SLE_SYS_NET_IFCONFIG    157u /* () 返回 [ip, mask, gw, dns]；(ip, mask, gw, dns) 设置 */
+#define SLE_SYS_NET_HTTP        158u /* (url, outpath) -> 1 已启动 / -1 失败（T5 接入） */
+#define SLE_SYS_NET_RESOLVE     159u /* (host)         -> IP 文本，失败返回 nil */
+#define SLE_SYS_NET_PING        160u /* (host, count)  -> [发出, 收到, 最小, 平均, 最大] */
+
+/* 单路径元数据。fs.entries 只能列目录，判断"这个路径是文件还是目录"
+ * 必须单独有一条：cd 要拒绝进入文件、rm 要区分是否递归、chmod 要读
+ * 现有权限位。返回 [type, size, mode, uid, gid]，路径不存在返回 nil。 */
+#define SLE_SYS_FS_STAT         161u /* (path) -> [type, size, mode, uid, gid] 或 nil */
+
+#define SLE_FS_TYPE_NONE        0
+#define SLE_FS_TYPE_FILE        1
+#define SLE_FS_TYPE_DIR         2
+
+/* ---------- Shell 全集迁移所需的动作类调用（162 起） ----------
+ * 这些调用对应"命令的行为必须由内核完成、但触发与呈现由 Shell 决定"
+ * 的场景：权限位、账户、后台任务、编辑器、确认框、以及把内核既有
+ * 诊断实现以"请求执行 + 回调文本"的方式取回。
+ *
+ *   sys.call         请求 Ring0 执行一行内核命令，把输出捕获成文本回调
+ *   sys.spawn        后台启动一个 .slyz（bg）
+ *   sys.kill         结束任务（kill）
+ *   sys.ask          终端 Y/N 确认（ask）
+ *   sys.editor       进入全屏编辑器（nano / edit）
+ *   auth.*           账户与身份
+ *   fs.chmod/chown/protect/usage  权限与卷用量
+ *   console.read_password         不回显读取口令
+ *
+ * sys.call 的存在理由：诊断命令（vm / proc / acpi / sgds / sfc / serial）
+ * 的数据采集与格式化在内核里已经完备，把它们逐字段重新设计成 diag.*
+ * 属于"同一份逻辑写两遍"。这里允许 Shell 请求内核执行并拿回文本，
+ * 由 Shell 决定分页、过滤、写入文件；字段化的 diag.* 仍然保留，
+ * 供需要结构化数据的命令使用。 */
+
+#define SLE_SYS_SYS_CALL        162u /* (cmdline[, capture]) -> 输出文本 / nil */
+#define SLE_SYS_FS_CHMOD        163u /* (path, mode)     -> 1 成功 / -1 */
+#define SLE_SYS_FS_CHOWN        164u /* (path, uid)      -> 1 成功 / -1 */
+#define SLE_SYS_FS_PROTECT      165u /* (path[, on, force]) -> 查询 0/1，设置 1/-1 */
+#define SLE_SYS_FS_USAGE        166u /* () -> [总簇, 已用簇, 簇字节] 或 nil */
+#define SLE_SYS_AUTH_INFO       167u /* (key) -> 文本或整数，见 SLE_AUTH_* */
+#define SLE_SYS_AUTH_USERADD    168u /* (name) -> 1 成功 / -1 */
+#define SLE_SYS_AUTH_PASSWD     169u /* (name) -> 1 成功 / -1 */
+#define SLE_SYS_AUTH_SU         170u /* (name) -> 1 成功 / -1 */
+#define SLE_SYS_AUTH_LOGOUT     171u /* ()     -> 1（随后重新登录） */
+#define SLE_SYS_CONSOLE_PASSWD  172u /* (prompt) -> 口令文本；Ctrl+C 返回 nil */
+#define SLE_SYS_SYS_SPAWN       173u /* (name) -> 1 已启动 / 0 未找到 / -1 失败 */
+#define SLE_SYS_SYS_KILL        174u /* (pid)  -> 1 成功 / -1 */
+#define SLE_SYS_SYS_ASK         175u /* (prompt) -> 1 是 / 0 否 / -1 取消 */
+#define SLE_SYS_SYS_EDITOR      176u /* (path) -> 0 正常退出 / -1 失败 */
+
+/* 整行重绘：一次调用完成"擦除 + 写文本 + 定位光标"，宿主内部用
+ * tty_begin_batch/tty_end_batch 把整次重绘合成一次帧缓冲回写。
+ *
+ * 为什么必须合并：逐字符 console.write 每个字符都会回写一次帧缓冲，
+ * 命令行越长单次重绘越慢；40 字符以上的行在 1600x900 终端上会慢到
+ * 键盘环形缓冲溢出，表现就是"打字丢字、回车丢失"。内核 Shell 的
+ * readline 一直用 batch，这里把同一策略暴露给 Ring3 Shell。
+ *
+ * 参数：text, pos, plen, row, prev_len
+ *   pos      光标在 text 内的字节位置
+ *   plen     提示符显示宽度（重绘起点）
+ *   row      输入行所在行，-1 表示取当前光标行
+ *   prev_len 上一帧文本长度，用于擦除残留
+ * 返回 0。 */
+#define SLE_SYS_CONSOLE_REDRAW  177u
+
+/* SLE_SYS_AUTH_INFO 的 key。文本字段与整数字段分开编号，
+ * 避免"同一个 key 有时返回字符串"的歧义。 */
+#define SLE_AUTH_NAME           1    /* 文本：当前用户名 */
+#define SLE_AUTH_HOME           2    /* 文本：家目录 */
+#define SLE_AUTH_UID            3
+#define SLE_AUTH_GID            4
+#define SLE_AUTH_COUNT          5    /* 账户数量 */
+
+/* diag.* 的文本分界：key >= 100 返回字符串。 */
+#define SLE_DIAG_TEXT           100
+
+/* SLE_SYS_DIAG_MEM 的 key（与 SLE_INFO_* 的字段顺序一致）。 */
+#define SLE_DIAG_MEM_TOTAL      1
+#define SLE_DIAG_MEM_USED       2
+#define SLE_DIAG_MEM_PEAK       3
+#define SLE_DIAG_MEM_FREE       4
+#define SLE_DIAG_MEM_ALLOCS     5
+#define SLE_DIAG_MEM_FREES      6
+#define SLE_DIAG_MEM_FAILED     7
+#define SLE_DIAG_MEM_HEAP_BASE  8
+#define SLE_DIAG_MEM_HEAP_SIZE  9
+#define SLE_DIAG_MEM_TASK_MEM   10
+
+/* SLE_SYS_DIAG_PROC 的扩展字段（1–6 与 SLE_PROC_* 相同）。 */
+#define SLE_PROC_PRIO           7
+#define SLE_PROC_MEM            8
+#define SLE_PROC_PEAK           9
+#define SLE_PROC_ALLOCS         10
+#define SLE_PROC_PREEMPT        11
+#define SLE_PROC_WAIT           12
+#define SLE_PROC_DISK           13
+#define SLE_PROC_FAULTS         14
+#define SLE_PROC_SLICE          15
+
+/* SLE_SYS_DIAG_SVC 的 field。field=1 返回名字文本，其余返回整数。 */
+#define SLE_DIAG_SVC_NAME       1
+#define SLE_DIAG_SVC_STATE      2
+#define SLE_DIAG_SVC_PID        3
+#define SLE_DIAG_SVC_CAPS       4
+#define SLE_DIAG_SVC_STARTS     5
+#define SLE_DIAG_SVC_RESTARTS   6
+#define SLE_DIAG_SVC_MAX_RESTART 7
+#define SLE_DIAG_SVC_STATUS     8
+#define SLE_DIAG_SVC_COUNT      200  /* 返回登记总数（忽略 index；避开 100 起的文本约定） */
+
+/* SLE_SYS_DIAG_SMP 的 key。 */
+#define SLE_DIAG_SMP_TOTAL      1
+#define SLE_DIAG_SMP_ONLINE     2
+#define SLE_DIAG_SMP_CURRENT    3
+#define SLE_DIAG_SMP_IOAPICS    4
+#define SLE_DIAG_SMP_LAPIC_BASE 5
+#define SLE_DIAG_SMP_PARALLEL   6
+#define SLE_DIAG_SMP_TIMEOUTS   7
+#define SLE_DIAG_SMP_WORK       8
+
+/* SLE_SYS_DIAG_GPU 的 key。 */
+#define SLE_DIAG_GPU_READY      1
+#define SLE_DIAG_GPU_STATE      2
+#define SLE_DIAG_GPU_QUEUES     3
+#define SLE_DIAG_GPU_CONTEXTS   4
+#define SLE_DIAG_GPU_ALLOCS     5
+#define SLE_DIAG_GPU_SUBMITS    6
+#define SLE_DIAG_GPU_FLIPS      7
+#define SLE_DIAG_GPU_SUBMIT_US  8
+#define SLE_DIAG_GPU_FLIP_US    9
+#define SLE_DIAG_GPU_WAITS_US   10
+#define SLE_DIAG_GPU_TIMEOUTS   11
+#define SLE_DIAG_GPU_RESETS     12
+#define SLE_DIAG_GPU_FALLBACKS  13
+#define SLE_DIAG_GPU_LAST_ERROR 14
+#define SLE_DIAG_GPU_STATE_NAME 100  /* 文本：SGDS 状态机名字 */
+#define SLE_DIAG_GPU_TYPE_NAME  101  /* 文本：后端类型（virtio / CPU） */
+
+/* SLE_SYS_DIAG_NET 的 key。 */
+#define SLE_DIAG_NET_INIT       1
+#define SLE_DIAG_NET_PRESENT    2
+#define SLE_DIAG_NET_LINK       3
+#define SLE_DIAG_NET_SPEED      4
+#define SLE_DIAG_NET_RX_PKT     5
+#define SLE_DIAG_NET_TX_PKT     6
+#define SLE_DIAG_NET_RX_BYTES   7
+#define SLE_DIAG_NET_TX_BYTES   8
+#define SLE_DIAG_NET_RX_ERR     9
+#define SLE_DIAG_NET_TX_ERR     10
+#define SLE_DIAG_NET_ARP_MISS   11
+#define SLE_DIAG_NET_IP_RX      12
+#define SLE_DIAG_NET_IP_TX      13
+#define SLE_DIAG_NET_TCP_RX     14
+#define SLE_DIAG_NET_TCP_TX     15
+#define SLE_DIAG_NET_UDP_RX     16
+#define SLE_DIAG_NET_UDP_TX     17
+#define SLE_DIAG_NET_IP_TEXT    100  /* 文本：本机地址 */
+#define SLE_DIAG_NET_MASK_TEXT  101
+#define SLE_DIAG_NET_GW_TEXT    102
+#define SLE_DIAG_NET_DNS_TEXT   103
+#define SLE_DIAG_NET_MAC_TEXT   104
+
+/* SLE_SYS_DIAG_DISK 的 key。 */
+#define SLE_DIAG_DISK_PRESENT   1
+#define SLE_DIAG_DISK_SECTORS   2
+#define SLE_DIAG_DISK_READS     3
+#define SLE_DIAG_DISK_WRITES    4
+#define SLE_DIAG_DISK_VOLUMES   5
+#define SLE_DIAG_DISK_CLUSTERS  6
+#define SLE_DIAG_DISK_USED      7
+#define SLE_DIAG_DISK_CLUSTER_B 8
+#define SLE_DIAG_DISK_TOTAL_KB  9
+#define SLE_DIAG_DISK_USED_KB   10
+#define SLE_DIAG_DISK_BACKEND   100  /* 文本：块设备后端名字 */
+
+/* SLE_SYS_SYS_POWER 的 action。 */
+#define SLE_POWER_REBOOT        1
+#define SLE_POWER_OFF           2
+#define SLE_POWER_HALT          3
+#define SLE_POWER_SLEEP_1       11   /* 11..15 = S1..S5 */
+
+/* SLE_SYS_SYS_SELFTEST 的 case。 */
+#define SLE_SELFTEST_PROC       1
+#define SLE_SELFTEST_FD         2
+#define SLE_SELFTEST_RING3      3
+#define SLE_SELFTEST_SERVICE    4
+#define SLE_SELFTEST_SMP        5
+#define SLE_SELFTEST_USER       6
+#define SLE_SELFTEST_VFS        7
+
 /* SLE_SYS_VER_INFO 的 key */
 #define SLE_VER_PRODUCT          1   /* 产品名，如 "SaylterOS" */
 #define SLE_VER_VERSION          2   /* 对外版本，SAYLTER_VERSION */

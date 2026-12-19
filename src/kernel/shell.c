@@ -933,6 +933,49 @@ static void shell_load_history(char *buf, int maxlen, int direction) {
     cmd_strncpy(buf, shell_history[shell_history_index], maxlen);
 }
 
+/* ---------- 命令历史的只读视图 ----------
+ * 历史原本只服务内核 readline。TTY Shell 变成 Ring3 程序之后，
+ * 它需要把用户此前在内核 Shell 里敲过的命令接过来，否则切换 Shell
+ * 的瞬间上/下键就翻不到任何东西。这里只暴露只读入口：
+ *   shell_history_total()      已有条数
+ *   shell_history_text(index)  第 index 条（0 = 最早），越界返回 0
+ * 写入仍然只发生在内核 readline 里，脚本无法伪造历史内容。 */
+int shell_history_total(void) {
+    return shell_history_count;
+}
+
+const char *shell_history_text(int index) {
+    if (index < 0 || index >= shell_history_count) return 0;
+    return shell_history[index];
+}
+
+/* ---------- Shell 程序身份 ----------
+ * Shell 从"内核里的 if 链"变成"一个被指派的程序"之后，系统必须
+ * 记住当前用的是哪一个。白名单只认 slyztty 与 slyzgui 两个名字：
+ * 启动分发（读配置 → 校验哈希 → 载入镜像）在 T7 阶段接入，
+ * 这里先把"身份查询"和"换 Shell 请求"的语义立起来，
+ * 任何第三方程序名都不允许成为 Shell。 */
+#define SHELL_PROGRAM_MAX 32
+
+static char shell_program_name[SHELL_PROGRAM_MAX] = "slyztty";
+
+const char *shell_active_program(void) {
+    return shell_program_name;
+}
+
+int shell_program_allowed(const char *slug) {
+    if (!slug || !*slug) return 0;
+    if (cmd_strcmp(slug, "slyztty") == 0) return 1;
+    if (cmd_strcmp(slug, "slyzgui") == 0) return 1;
+    return 0;
+}
+
+int shell_program_request(const char *slug) {
+    if (!shell_program_allowed(slug)) return -1;
+    cmd_strncpy(shell_program_name, slug, SHELL_PROGRAM_MAX);
+    return 0;
+}
+
 /* 计算 UTF-8 串在 avail 列内能完整显示的字节数。
  * 多字节字符不能被劈开：宁可少显示一个字，也不能让解码器
  * 收到半个序列后在下一行拼出一个乱码。 */
@@ -1963,6 +2006,28 @@ static void cmd_edit(const char *args) {
     } else {
         printk("nano: cannot edit %s\n", path);
     }
+}
+
+/* 给 Slyz3 终端宿主用的编辑器入口（sys.editor）。
+ * 路径解析、权限预检、退出后刷新提示符与安全区都在这里完成，
+ * Shell 脚本只需要知道"进去了、回来了"。 */
+int shell_editor_open(const char *rel) {
+    char path[SHELL_PATH_MAX];
+
+    if (!rel || !*rel) return -1;
+    shell_resolve_path(path, shell_cwd, rel);
+    if (path[0] == '\0') return -1;
+
+    struct SlyzDirEntry probe_ent;
+    if (shell_stat_path(path, &probe_ent)) {
+        void *probe = vfs_open(path, "r");
+        if (!probe) return -1;
+        vfs_close(probe);
+    }
+
+    int rc = editor_run(path);
+    shell_refresh_prompt();
+    return rc;
 }
 
 /* ---- VizCormin 窗口宿主桥接 ----
@@ -5092,8 +5157,22 @@ static void cmd_bg(const char *args) {
     }
 }
 
-static void cmd_kill(const char *args) {
-    if (!args || !*args) {
+/* 给 Slyz3 终端宿主用的后台启动入口（sys.spawn）。
+ * 返回值对脚本有意义，所以不能沿用"只打印"的 bg：1 已启动、
+ * 0 找不到、-1 启动失败。 */
+int shell_run_background(const char *name) {
+    if (!name || !*name) return -1;
+
+    slyz_run_background = 1;
+    int rc = try_run_slyz_by_name(name);
+    slyz_run_background = 0;
+
+    if (rc == 1) return 1;
+    if (rc == 0) return 0;
+    return -1;
+}
+
+static void cmd_kill(const char *args) {    if (!args || !*args) {
         printk("usage: kill <pid>    (pid 0 = kernel, triggers BSOD)\n");
         return;
     }

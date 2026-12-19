@@ -1,0 +1,1141 @@
+# ============================================================
+# slyztty3.slyz3 - TTY Shell（Slyz3 / Ring3）完整命令集
+# ------------------------------------------------------------
+# 这份文件是命令行的"策略层"，覆盖内核原 shell 的全部命令：
+#
+#   - 完全 Ring3：提示符、行编辑、历史、路径解析、文件浏览与
+#     修改、权限位、账户身份、日期、版本、帮助、确认框、df；
+#   - 请求 Ring0 执行再回调（sys.call）：诊断、自检、基准；
+#   - 透传执行（sys.call(cmd, 0)）：会阻塞、会交互或会启动
+#     程序的命令（run / app / curl / dd / logout / gui ...）。
+#
+# 三条路径的选择理由写在各自的命令组上。命令全集集中在
+# passthru_cmds / capture_cmds 两个常量里，任何一条命令都必须
+# 在这两个集合或显式分支中，否则会落到 "command not found"。
+# 新增内核能力时，这里必须同步，否则命令会静默消失。
+#
+# 运行：run slyztty
+# ============================================================
+
+state cwd = ""
+state hist = []
+state running = 1
+state cols = 80
+
+# 命令全集（请求 Ring0 执行 + 回调文本）。
+# 这些命令的数据采集与格式化在内核里已经完备，Shell 负责决定
+# 是否显示、如何展示；需要逐字段计算的命令走 diag.*。
+state capture_cmds = " a11y acpi bootmode cjk cpu cryptotest dragbench " +
+                     "fdtest gpu guibench ifconfig ime ip linktest mem " +
+                     "mouse nslookup pfa powercfg proc procselftest ps " +
+                     "ring3test schedtest selftest serial sgds smp " +
+                     "smpusertest svc svctest swap systeminfo textbench " +
+                     "ttybench ttyfont usertest vfs vm winbench "
+
+# 命令全集（透传执行，不捕获输出）。
+# 判据：会阻塞等按键、会启动别的程序、或输出是逐条进度。
+state passthru_cmds = " app audiotest curl dd gui logout ping run " +
+                      "runexe sfc vizcormin "
+
+# ------------------------------------------------------------
+# 小工具
+# ------------------------------------------------------------
+
+fn is_space(c) {
+    if c == " " {
+        return 1
+    }
+    if c == "\t" {
+        return 1
+    }
+    return 0
+}
+
+fn pad_right(s, width) {
+    let out = s
+    while len(out) < width {
+        out = out + " "
+    }
+    return out
+}
+
+fn pad_left(s, width) {
+    let out = s
+    while len(out) < width {
+        out = " " + out
+    }
+    return out
+}
+
+fn pad2(n) {
+    if n < 10 {
+        return "0" + str(n)
+    }
+    return str(n)
+}
+
+fn repeat(ch, n) {
+    let out = ""
+    let i = 0
+    while i < n {
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+fn contains(list, word) {
+    return index_of(list, " " + word + " ") >= 0
+}
+
+# ------------------------------------------------------------
+# 路径
+# ------------------------------------------------------------
+
+fn normalize(p) {
+    let raw = split(p, "\\")
+    let st = []
+    let i = 0
+    while i < raw.length {
+        let seg = raw.at(i)
+        if seg == "" || seg == "." {
+            # 空段与 "." 不改变层级
+        } else if seg == ".." {
+            if st.length > 0 {
+                pop(st)
+            }
+        } else {
+            push(st, seg)
+        }
+        i = i + 1
+    }
+    return join(st, "\\")
+}
+
+fn resolve(p) {
+    let text = replace(p, "/", "\\")
+
+    if text == "" {
+        return cwd
+    }
+    if str_at(text, 0) == "\\" {
+        return normalize(substr(text, 1, len(text) - 1))
+    }
+    if cwd == "" {
+        return normalize(text)
+    }
+    return normalize(cwd + "\\" + text)
+}
+
+# 传给内核命令时一律用"根绝对"写法：内核按它自己的 cwd 解析相对
+# 路径，而 Shell 的 cwd 是用户态状态，两者不一定一致。前导反斜杠
+# 让内核走 absolute 分支，路径就只由这里决定。
+fn abs_path(p) {
+    return "\\" + resolve(p)
+}
+
+fn display_path(p) {
+    if p == "" {
+        return "C:\\"
+    }
+    return "C:\\" + p
+}
+
+fn prompt_text() {
+    if cwd == "" {
+        return "C:\\> "
+    }
+    return "C:\\" + cwd + "> "
+}
+
+fn set_cwd_from(home) {
+    if home == "" || home == "\\" {
+        cwd = ""
+        return
+    }
+    if str_at(home, 0) == "\\" {
+        cwd = normalize(substr(home, 1, len(home) - 1))
+        return
+    }
+    cwd = normalize(home)
+}
+
+# ------------------------------------------------------------
+# 词法
+# ------------------------------------------------------------
+
+fn first_word(s) {
+    let i = 0
+    while i < len(s) && is_space(str_at(s, i)) {
+        i = i + 1
+    }
+    let begin = i
+    while i < len(s) && !is_space(str_at(s, i)) {
+        i = i + 1
+    }
+    return substr(s, begin, i - begin)
+}
+
+fn rest_words(s) {
+    let i = 0
+    while i < len(s) && is_space(str_at(s, i)) {
+        i = i + 1
+    }
+    while i < len(s) && !is_space(str_at(s, i)) {
+        i = i + 1
+    }
+    while i < len(s) && is_space(str_at(s, i)) {
+        i = i + 1
+    }
+    return substr(s, i, len(s) - i)
+}
+
+# 8 进制权限串 -> 整数；非法返回 -1。
+fn octal(text) {
+    if text == "" {
+        return -1
+    }
+    let i = 0
+    let v = 0
+    while i < len(text) {
+        let c = ord(str_at(text, i))
+        if c < 48 || c > 55 {
+            return -1
+        }
+        v = v * 8 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+# ------------------------------------------------------------
+# 历史
+# ------------------------------------------------------------
+
+fn hist_add(line) {
+    if line == "" {
+        return
+    }
+    if hist.length > 0 {
+        if hist.at(hist.length - 1) == line {
+            return
+        }
+    }
+    push(hist, line)
+    if hist.length > 64 {
+        pop(hist)
+    }
+}
+
+# ------------------------------------------------------------
+# 行编辑
+# ------------------------------------------------------------
+# 按键字符码：0xF1 左 0xF2 右 0xF3 Home 0xF4 End 0xF5 Del
+# 0xF6 上 0xF7 下。重绘走 console.redraw：宿主把"擦除 + 写文本 +
+# 定位光标"合成一次帧缓冲回写。逐字符重绘在长行时会慢到键盘缓冲
+# 溢出（表现为丢字、回车丢失），这条路径与内核 readline 同源。
+# 整行限制在一屏一行内，避免换行把提示符顶出屏幕。
+
+fn redraw(buf, pos, plen, row, old_len) {
+    console.redraw(buf, pos, plen, row, old_len)
+}
+
+fn insert_at(buf, pos, ch) {
+    return substr(buf, 0, pos) + ch + substr(buf, pos, len(buf) - pos)
+}
+
+fn delete_at(buf, pos) {
+    return substr(buf, 0, pos) + substr(buf, pos + 1, len(buf) - pos - 1)
+}
+
+fn read_line() {
+    let prompt = prompt_text()
+    let plen = len(prompt)
+    let limit = cols - plen - 2
+    if limit < 8 {
+        limit = 8
+    }
+
+    print(prompt)
+    let row = tty.info(4)
+
+    let buf = ""
+    let pos = 0
+    let old_len = 0
+    let hpos = -1
+    let draft = ""
+
+    while 1 {
+        let k = tty.key_wait(0)
+        if k == nil {
+            continue
+        }
+
+        let ch = k.at(1)
+
+        if ch == 13 || ch == 10 {
+            print("\n")
+            return buf
+        }
+
+        if ch == 3 {
+            print("^C\n")
+            return nil
+        }
+
+        if ch == 8 || ch == 127 {
+            if pos > 0 {
+                buf = delete_at(buf, pos - 1)
+                pos = pos - 1
+                redraw(buf, pos, plen, row, old_len)
+                old_len = len(buf)
+            }
+            continue
+        }
+
+        if ch == 0xF1 {
+            if pos > 0 {
+                pos = pos - 1
+                tty.cursor(plen + pos, row)
+            }
+            continue
+        }
+
+        if ch == 0xF2 {
+            if pos < len(buf) {
+                pos = pos + 1
+                tty.cursor(plen + pos, row)
+            }
+            continue
+        }
+
+        if ch == 0xF3 {
+            pos = 0
+            tty.cursor(plen, row)
+            continue
+        }
+
+        if ch == 0xF4 {
+            pos = len(buf)
+            tty.cursor(plen + pos, row)
+            continue
+        }
+
+        if ch == 0xF5 {
+            if pos < len(buf) {
+                buf = delete_at(buf, pos)
+                redraw(buf, pos, plen, row, old_len)
+                old_len = len(buf)
+            }
+            continue
+        }
+
+        if ch == 0xF6 {
+            if hist.length > 0 {
+                if hpos < 0 {
+                    draft = buf
+                    hpos = hist.length - 1
+                } else if hpos > 0 {
+                    hpos = hpos - 1
+                }
+                buf = hist.at(hpos)
+                pos = len(buf)
+                redraw(buf, pos, plen, row, old_len)
+                old_len = len(buf)
+            }
+            continue
+        }
+
+        if ch == 0xF7 {
+            if hpos >= 0 {
+                if hpos + 1 < hist.length {
+                    hpos = hpos + 1
+                    buf = hist.at(hpos)
+                } else {
+                    hpos = -1
+                    buf = draft
+                }
+                pos = len(buf)
+                redraw(buf, pos, plen, row, old_len)
+                old_len = len(buf)
+            }
+            continue
+        }
+
+        if ch >= 32 && ch < 127 {
+            if len(buf) < limit {
+                buf = insert_at(buf, pos, chr(ch))
+                pos = pos + 1
+                redraw(buf, pos, plen, row, old_len)
+                old_len = len(buf)
+            }
+        }
+    }
+    return buf
+}
+
+# ------------------------------------------------------------
+# 输出助手：内核回调
+# ------------------------------------------------------------
+
+# 请求内核执行并显示捕获到的输出。返回 1 表示命令存在。
+fn kernel_show(line) {
+    let text = sys.call(line, 1)
+    if text == nil {
+        return 0
+    }
+    print(text)
+    return 1
+}
+
+# ------------------------------------------------------------
+# 全 Ring3 命令：帮助 / 输出 / 目录 / 文件
+# ------------------------------------------------------------
+
+fn cmd_help() {
+    println("SaylterOS TTY Shell (slyztty) - commands")
+    println("")
+    println("  help min            this list / command names")
+    println("  echo <text>         print text")
+    println("  clear | cls         clear the screen")
+    println("  pwd                 print current directory")
+    println("  cd <path>           change directory")
+    println("  ls | dir [path]     list a directory")
+    println("  cat <file>          print a file")
+    println("  mkdir | md <path>   create a directory")
+    println("  rmdir | rd <path>   remove an empty directory")
+    println("  rm | del | remove   delete a file (asks first)")
+    println("  df                  volume usage")
+    println("  chmod <mode> <path> change permission bits")
+    println("  chown <uid> <path>  change owner")
+    println("  protect [on|off] <path>  protected-file flag")
+    println("  history             command history")
+    println("  date                local date and time")
+    println("  whoami | uname      identity / machine")
+    println("  ver | version       version")
+    println("  slyzver             full version banner")
+    println("  nano | edit <file>  full-screen editor")
+    println("  ask <prompt>        yes/no question")
+    println("  bg <file>           run a Slyz program in background")
+    println("  kill <pid>          terminate a task")
+    println("  useradd | adduser   create an account")
+    println("  passwd [user]       change a password")
+    println("  su [user] | logout  switch user / log out")
+    println("  reboot | poweroff   power control")
+    println("  exit | quit         leave the shell")
+    println("")
+    println("diagnostics : acpi cpu gpu sgds mem smp swap vm pfa vfs proc ps")
+    println("              svc serial sfc systeminfo bootmode powercfg")
+    println("network     : ifconfig ip ping nslookup curl")
+    println("input/font  : mouse ime a11y cjk ttyfont")
+    println("self-tests  : selftest svctest fdtest ring3test usertest")
+    println("              smpusertest procselftest cryptotest schedtest linktest")
+    println("benchmarks  : textbench winbench guibench ttybench dragbench audiotest")
+    println("programs    : run app runexe vizcormin gui dd")
+}
+
+fn cmd_min() {
+    println("a11y acpi adduser app ask audiotest bg bootmode cat cd chmod chown")
+    println("cjk clear cls cpu cryptotest curl date dd del df dir dragbench echo")
+    println("edit exit fdtest gpu guibench halt help ifconfig ime ip kill linktest")
+    println("logout ls md mem min mkdir mouse nano nslookup passwd pfa ping")
+    println("powercfg poweroff proc procselftest protect ps pwd quit rd reboot")
+    println("remove ring3test rm rmdir run runexe schedtest selftest serial sfc")
+    println("sgds shutdown slyzver smp smpusertest su svc svctest swap systeminfo")
+    println("textbench ttybench ttyfont uname useradd usertest version vfs")
+    println("vizcormin vm whoami winbench")
+}
+
+fn cmd_ls(arg) {
+    let target = resolve(arg)
+    let items = fs.entries(target)
+
+    if items == nil {
+        println("ls: cannot access '" + display_path(target) + "'")
+        return
+    }
+
+    let dirs = 0
+    let files = 0
+    let i = 0
+    while i < items.length {
+        let row = items.at(i)
+        let name = row.at(0)
+        let type = row.at(1)
+        let size = row.at(2)
+
+        if type == 2 {
+            println("  " + pad_right(name + "\\", 30) + "<DIR>")
+            dirs = dirs + 1
+        } else {
+            println("  " + pad_right(name, 30) + pad_left(str(size), 8) + " B")
+            files = files + 1
+        }
+        i = i + 1
+    }
+
+    if items.length == 0 {
+        println("  (empty)")
+    }
+    println("")
+
+    let dir_word = "directories"
+    if dirs == 1 {
+        dir_word = "directory"
+    }
+    let file_word = "files"
+    if files == 1 {
+        file_word = "file"
+    }
+    println("  " + str(dirs) + " " + dir_word + ", " +
+            str(files) + " " + file_word)
+}
+
+fn cmd_cd(arg) {
+    let target = resolve(arg)
+
+    if target == "" {
+        cwd = ""
+        return
+    }
+
+    let info = fs.stat(target)
+    if info == nil {
+        println("cd: no such directory: " + display_path(target))
+        return
+    }
+    if info.at(0) != 2 {
+        println("cd: not a directory: " + display_path(target))
+        return
+    }
+
+    cwd = target
+}
+
+fn cmd_cat(arg) {
+    if arg == "" {
+        println("usage: cat <file>")
+        return
+    }
+
+    let target = resolve(arg)
+    let info = fs.stat(target)
+    if info == nil {
+        println("cat: no such file: " + display_path(target))
+        return
+    }
+    if info.at(0) == 2 {
+        println("cat: is a directory: " + display_path(target))
+        return
+    }
+
+    let text = fs.read(target)
+    if text == nil {
+        println("cat: cannot read: " + display_path(target))
+        return
+    }
+    print(text)
+    # 文件末尾没有换行时必须补一个：否则下一个提示符会粘在内容后面，
+    # 看起来像命令输出被吞掉了。
+    if len(text) > 0 {
+        if ord(str_at(text, len(text) - 1)) != 10 {
+            println("")
+        }
+    }
+}
+
+fn cmd_mkdir(arg) {
+    if arg == "" {
+        println("usage: mkdir <path>")
+        return
+    }
+    if fs.mkdir(resolve(arg)) == 0 {
+        return
+    }
+    println("mkdir: cannot create '" + display_path(resolve(arg)) + "'")
+}
+
+fn cmd_rmdir(arg) {
+    if arg == "" {
+        println("usage: rmdir <path>")
+        return
+    }
+    if fs.rmdir(resolve(arg)) == 0 {
+        return
+    }
+    println("rmdir: '" + display_path(resolve(arg)) +
+            "' is not empty or not a directory")
+}
+
+fn cmd_rm(arg) {
+    if arg == "" {
+        println("usage: rm <path>")
+        return
+    }
+
+    let target = resolve(arg)
+    let info = fs.stat(target)
+    if info == nil {
+        println("rm: no such file: " + display_path(target))
+        return
+    }
+    if info.at(0) == 2 {
+        println("rm: '" + display_path(target) + "' is a directory (use rmdir)")
+        return
+    }
+    if fs.protect(target) == 1 {
+        println("rm: '" + display_path(target) + "' is protected")
+        return
+    }
+
+    if sys.ask("delete " + display_path(target) + "?") != 1 {
+        println("rm: cancelled")
+        return
+    }
+    if fs.remove(target) == 0 {
+        println("rm: removed " + display_path(target))
+        return
+    }
+    println("rm: cannot remove '" + display_path(target) + "' (permission denied?)")
+}
+
+fn cmd_df() {
+    let u = fs.usage()
+    if u == nil {
+        println("df: SlyzFS is not mounted")
+        return
+    }
+
+    let total = u.at(0)
+    let used = u.at(1)
+    let cluster = u.at(2)
+    if cluster == 0 {
+        println("df: SlyzFS reports a zero cluster size")
+        return
+    }
+
+    let free = total - used
+    let total_kb = total * cluster / 1024
+    let used_kb = used * cluster / 1024
+    let free_kb = free * cluster / 1024
+    let percent = 0
+    if total > 0 {
+        percent = used * 100 / total
+    }
+
+    println(pad_right("Filesystem", 12) + pad_left("1K-blocks", 12) +
+            pad_left("Used", 12) + pad_left("Available", 12) +
+            pad_left("Use%", 6) + "  Mounted on")
+    println(pad_right("SlyzFS", 12) + pad_left(str(total_kb), 12) +
+            pad_left(str(used_kb), 12) + pad_left(str(free_kb), 12) +
+            pad_left(str(percent) + "%", 6) + "  /")
+    println("")
+    println("  clusters : " + str(used) + " used / " + str(total) +
+            " total (" + str(cluster) + " bytes each)")
+    println("  raw disk : " + str(diag.disk(2)) + " sectors (" +
+            str(diag.disk(2) / 2) + " KB) via " + diag.disk(100))
+}
+
+fn cmd_chmod(arg) {
+    let mode_s = first_word(arg)
+    let path_s = rest_words(arg)
+
+    if mode_s == "" || path_s == "" {
+        println("usage: chmod <octal-mode> <path>")
+        return
+    }
+
+    let mode = octal(mode_s)
+    if mode < 0 {
+        println("chmod: mode must be octal, e.g. chmod 600 secret.txt")
+        return
+    }
+
+    if fs.chmod(resolve(path_s), mode) == 1 {
+        println("chmod: " + display_path(resolve(path_s)) + " updated")
+        return
+    }
+    println("chmod: permission denied or not found")
+}
+
+fn cmd_chown(arg) {
+    let uid_s = first_word(arg)
+    let path_s = rest_words(arg)
+
+    if uid_s == "" || path_s == "" {
+        println("usage: chown <uid> <path>")
+        return
+    }
+
+    let uid = int(uid_s)
+    if uid < 0 || uid > 255 {
+        println("chown: uid must be 0..255")
+        return
+    }
+
+    if fs.chown(resolve(path_s), uid) == 1 {
+        println("chown: " + display_path(resolve(path_s)) + " -> uid " + str(uid))
+        return
+    }
+    println("chown: permission denied (root only) or not found")
+}
+
+# protect <path>            查询
+# protect on <path>         设置
+# protect off <path> --force  解除（必须显式 --force）
+fn cmd_protect(arg) {
+    let word = first_word(arg)
+    let rest = rest_words(arg)
+    let target = ""
+    let mode = -1
+    let force = 0
+
+    if word == "on" {
+        mode = 1
+        target = rest
+    } else if word == "off" {
+        mode = 0
+        if index_of(rest, "--force") >= 0 {
+            force = 1
+            let at = index_of(rest, "--force")
+            target = trim(substr(rest, 0, at))
+        } else {
+            target = rest
+        }
+    } else {
+        target = arg
+    }
+
+    if target == "" {
+        println("usage: protect <path> | protect on <path> | protect off <path> --force")
+        return
+    }
+
+    let path = resolve(target)
+    let info = fs.stat(path)
+    if info == nil {
+        println("protect: '" + display_path(path) + "' not found")
+        return
+    }
+    if info.at(0) == 2 {
+        println("protect: '" + display_path(path) + "' is a directory")
+        return
+    }
+
+    if mode < 0 {
+        if fs.protect(path) == 1 {
+            println(display_path(path) + ": protected (root cannot delete)")
+        } else {
+            println(display_path(path) + ": not protected")
+        }
+        return
+    }
+
+    if mode == 1 {
+        if fs.protect(path, 1) == 1 {
+            println("protect: " + display_path(path) + " is now protected")
+        } else {
+            println("protect: cannot protect '" + display_path(path) + "'")
+        }
+        return
+    }
+
+    if force == 0 {
+        println("protect: removing protection requires an explicit override")
+        println("         protect off <path> --force")
+        return
+    }
+    if fs.protect(path, 0, 1) == 1 {
+        println("protect: " + display_path(path) + " is no longer protected")
+    } else {
+        println("protect: cannot unprotect '" + display_path(path) + "'")
+    }
+}
+
+fn cmd_date() {
+    let p = time.local()
+    if p == nil {
+        println("date: clock not synchronized (run time.sync_start or ntp)")
+        return
+    }
+    println(str(p.at(0)) + "-" + pad2(p.at(1)) + "-" + pad2(p.at(2)) + "  " +
+            pad2(p.at(3)) + ":" + pad2(p.at(4)) + ":" + pad2(p.at(5)))
+}
+
+fn cmd_whoami() {
+    let name = auth.info(1)
+    let uid = auth.info(3)
+    if name == "" {
+        println("whoami: no session")
+        return
+    }
+    println(name + " (uid " + str(uid) + ")")
+}
+
+fn cmd_slyzver() {
+    println("")
+    println("  " + ver.info(1))
+    println("  ------------------------------------------------------------")
+    println("  版本 " + ver.info(2) + " (内部版本 " + ver.info(3) + ")")
+    println("")
+    println("  " + ver.info(6))
+    println("")
+    println("  " + ver.info(7))
+    println("")
+    println("  根据 SaylterOS 软件许可条款，许可以下用户使用本产品：")
+    println("")
+    println("      个人使用")
+    println("      个人组织")
+    println("")
+    println("  完整条款见 system\\docs\\license.txt（只读，GPL-3.0-Only）")
+    println("")
+}
+
+fn cmd_history() {
+    if hist.length == 0 {
+        println("(no history)")
+        return
+    }
+    let i = 0
+    while i < hist.length {
+        println("  " + pad_left(str(i + 1), 3) + "  " + hist.at(i))
+        i = i + 1
+    }
+}
+
+# ------------------------------------------------------------
+# 进程 / 账户 / 电源
+# ------------------------------------------------------------
+
+fn cmd_bg(arg) {
+    if arg == "" {
+        println("usage: bg <file>")
+        return
+    }
+
+    let rc = sys.spawn(abs_path(arg))
+    if rc == 1 {
+        println("bg: started " + arg)
+        return
+    }
+    if rc == 0 {
+        println("bg: " + arg + " not found")
+        return
+    }
+    println("bg: cannot start " + arg)
+}
+
+fn cmd_kill(arg) {
+    if arg == "" {
+        println("usage: kill <pid>    (pid 0 = kernel, triggers BSOD)")
+        return
+    }
+
+    let pid = int(arg)
+    if pid < 0 || pid >= 8 {
+        println("kill: invalid pid")
+        return
+    }
+
+    if pid == 0 {
+        println("kill: the kernel task cannot be terminated normally.")
+        if sys.ask("trigger the crash handler and show BSOD?") != 1 {
+            println("kill: cancelled")
+            return
+        }
+        sys.call("kill 0", 0)
+        return
+    }
+
+    if sys.kill(pid) == 1 {
+        println("kill: pid " + str(pid) + " terminated, memory released")
+        return
+    }
+    println("kill: cannot kill pid " + str(pid))
+}
+
+fn cmd_useradd(arg) {
+    if arg == "" {
+        println("usage: useradd <name>")
+        return
+    }
+    if auth.useradd(first_word(arg)) == 1 {
+        return
+    }
+    println("useradd: failed (root only, valid name, table not full)")
+}
+
+fn cmd_passwd(arg) {
+    if auth.passwd(first_word(arg)) == 1 {
+        return
+    }
+    println("passwd: failed")
+}
+
+fn cmd_su(arg) {
+    let target = first_word(arg)
+    if target == "" {
+        target = "root"
+    }
+    if auth.su(target) != 1 {
+        return
+    }
+    set_cwd_from(auth.info(2))
+}
+
+fn cmd_logout() {
+    sys.call("logout", 0)
+    cwd = ""
+}
+
+fn cmd_reboot() {
+    if sys.ask("reboot now?") != 1 {
+        println("reboot: cancelled")
+        return
+    }
+    sys.power(1)
+}
+
+fn cmd_poweroff() {
+    if sys.ask("shut down now?") != 1 {
+        println("poweroff: cancelled")
+        return
+    }
+    sys.power(2)
+}
+
+fn cmd_ask(arg) {
+    if arg == "" {
+        println("usage: ask <prompt>")
+        return
+    }
+    let answer = sys.ask(arg)
+    if answer == 1 {
+        println("answer: yes")
+        return
+    }
+    if answer == 0 {
+        println("answer: no")
+        return
+    }
+    println("answer: cancelled")
+}
+
+fn cmd_editor(arg) {
+    if arg == "" {
+        println("usage: nano <file>")
+        return
+    }
+    let rc = sys.editor(abs_path(arg))
+    if rc != 0 {
+        println("nano: cannot edit " + display_path(resolve(arg)))
+    }
+}
+
+# ------------------------------------------------------------
+# 分派
+# ------------------------------------------------------------
+
+fn dispatch(line) {
+    let cmd = lower(first_word(line))
+    let rest = rest_words(line)
+
+    if cmd == "" {
+        return
+    }
+
+    # ---- 全 Ring3 ----
+    if cmd == "help" || cmd == "?" {
+        cmd_help()
+        return
+    }
+    if cmd == "min" {
+        cmd_min()
+        return
+    }
+    if cmd == "echo" {
+        println(rest)
+        return
+    }
+    if cmd == "clear" || cmd == "cls" {
+        tty.clear()
+        return
+    }
+    if cmd == "pwd" {
+        println(display_path(cwd))
+        return
+    }
+    if cmd == "cd" || cmd == "chdir" {
+        cmd_cd(rest)
+        return
+    }
+    if cmd == "ls" || cmd == "dir" {
+        cmd_ls(rest)
+        return
+    }
+    if cmd == "cat" || cmd == "type" {
+        cmd_cat(rest)
+        return
+    }
+    if cmd == "mkdir" || cmd == "md" {
+        cmd_mkdir(rest)
+        return
+    }
+    if cmd == "rmdir" || cmd == "rd" {
+        cmd_rmdir(rest)
+        return
+    }
+    if cmd == "rm" || cmd == "del" || cmd == "remove" {
+        cmd_rm(rest)
+        return
+    }
+    if cmd == "df" {
+        cmd_df()
+        return
+    }
+    if cmd == "chmod" {
+        cmd_chmod(rest)
+        return
+    }
+    if cmd == "chown" {
+        cmd_chown(rest)
+        return
+    }
+    if cmd == "protect" {
+        cmd_protect(rest)
+        return
+    }
+    if cmd == "date" {
+        cmd_date()
+        return
+    }
+    if cmd == "whoami" {
+        cmd_whoami()
+        return
+    }
+    if cmd == "uname" {
+        println("SaylterOS x86_64 64-bit long mode")
+        return
+    }
+    if cmd == "version" || cmd == "ver" {
+        println("SaylterOS v" + ver.info(2) + " (TTY shell)")
+        return
+    }
+    if cmd == "slyzver" {
+        cmd_slyzver()
+        return
+    }
+    if cmd == "history" {
+        cmd_history()
+        return
+    }
+
+    # ---- 专用宿主调用 ----
+    if cmd == "nano" || cmd == "edit" {
+        cmd_editor(rest)
+        return
+    }
+    if cmd == "ask" {
+        cmd_ask(rest)
+        return
+    }
+    if cmd == "bg" {
+        cmd_bg(rest)
+        return
+    }
+    if cmd == "kill" {
+        cmd_kill(rest)
+        return
+    }
+    if cmd == "useradd" || cmd == "adduser" {
+        cmd_useradd(rest)
+        return
+    }
+    if cmd == "passwd" {
+        cmd_passwd(rest)
+        return
+    }
+    if cmd == "su" {
+        cmd_su(rest)
+        return
+    }
+    if cmd == "logout" {
+        cmd_logout()
+        return
+    }
+    if cmd == "reboot" {
+        cmd_reboot()
+        return
+    }
+    if cmd == "poweroff" || cmd == "shutdown" {
+        cmd_poweroff()
+        return
+    }
+    if cmd == "halt" {
+        sys.power(3)
+        return
+    }
+    if cmd == "exit" || cmd == "quit" {
+        running = 0
+        return
+    }
+
+    # ---- 请求 Ring0 执行 + 回调 ----
+    if contains(capture_cmds, cmd) {
+        if kernel_show(line) {
+            return
+        }
+        println("slyztty: " + cmd + ": kernel rejected the request")
+        return
+    }
+
+    # ---- 透传执行 ----
+    if contains(passthru_cmds, cmd) {
+        sys.call(line, 0)
+        return
+    }
+
+    println("slyztty: " + cmd + ": command not found")
+    println("type help for the list of commands")
+}
+
+# ------------------------------------------------------------
+# 入口
+# ------------------------------------------------------------
+
+fn main() {
+    tty.clear()
+
+    cols = tty.info(1)
+    if cols < 20 {
+        cols = 80
+    }
+
+    set_cwd_from(auth.info(2))
+
+    println("SaylterOS TTY Shell  (slyztty / Slyz3)")
+    println("ring3 shell: console, file and diagnostic primitives only")
+    println("type help for the list of commands.")
+    println("")
+
+    while running {
+        let line = read_line()
+        if line == nil {
+            continue
+        }
+
+        let text = trim(line)
+        if len(text) == 0 {
+            continue
+        }
+
+        hist_add(text)
+        dispatch(text)
+    }
+
+    println("slyztty: session closed")
+}
+
+on start {
+    main()
+}

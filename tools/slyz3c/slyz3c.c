@@ -1357,7 +1357,9 @@ static const CallDef g_calls[] = {
     { "fs.list", SLE_SYS_FS_LIST, 1 },
     { "fs.remove", SLE_SYS_FS_REMOVE, 1 },
     { "fs.mkdir", SLE_SYS_FS_MKDIR, 1 },
+    { "fs.rmdir", SLE_SYS_FS_RMDIR, 1 },
     { "fs.entries", SLE_SYS_FS_ENTRIES, 1 },
+    { "fs.stat", SLE_SYS_FS_STAT, 1 },
     /* fs.copy / fs.move 与 part.* 在 gui_slyz.c、slyz3_tty.c 中都已实现，
      * 编译器内建表此前漏登记，导致对应样例编译失败。 */
     { "fs.copy", SLE_SYS_FS_COPY, 2 },
@@ -1460,6 +1462,52 @@ static const CallDef g_calls[] = {
     { "tty.key", SLE_SYS_TTY_KEY, 0 },
     { "tty.key_wait", SLE_SYS_TTY_KEY_WAIT, 1 },
     { "tty.exec", SLE_SYS_TTY_EXEC, 1 },
+
+    /* Shell 级宿主能力（141 起，宿主实现见 tty_host.c）：
+     * console 负责整行读写与历史，diag 取只读快照，sys 发起内核态
+     * 动作，net 走请求-回调。不在这里登记的话，脚本里的
+     * console.read() / diag.net() 会被当成未定义函数直接编译失败。 */
+    { "console.write", SLE_SYS_CONSOLE_WRITE, -1 },
+    { "console.read", SLE_SYS_CONSOLE_READ, 1 },
+    { "console.size", SLE_SYS_CONSOLE_SIZE, 0 },
+    { "console.redraw", SLE_SYS_CONSOLE_REDRAW, 5 },
+    { "console.history", SLE_SYS_CONSOLE_HISTORY, 1 },
+
+    { "diag.proc", SLE_SYS_DIAG_PROC, 2 },
+    { "diag.mem", SLE_SYS_DIAG_MEM, 1 },
+    { "diag.svc", SLE_SYS_DIAG_SVC, 2 },
+    { "diag.smp", SLE_SYS_DIAG_SMP, 1 },
+    { "diag.gpu", SLE_SYS_DIAG_GPU, 1 },
+    { "diag.net", SLE_SYS_DIAG_NET, 1 },
+    { "diag.disk", SLE_SYS_DIAG_DISK, 1 },
+
+    { "sys.power", SLE_SYS_SYS_POWER, 1 },
+    { "sys.registry", SLE_SYS_SYS_REGISTRY, -1 },
+    { "sys.sector", SLE_SYS_SYS_SECTOR, 4 },
+    { "sys.selftest", SLE_SYS_SYS_SELFTEST, 1 },
+    { "sys.shell", SLE_SYS_SYS_SHELL, 1 },
+
+    { "net.ifconfig", SLE_SYS_NET_IFCONFIG, -1 },
+    { "net.http", SLE_SYS_NET_HTTP, 2 },
+    { "net.resolve", SLE_SYS_NET_RESOLVE, 1 },
+    { "net.ping", SLE_SYS_NET_PING, 2 },
+
+    /* 全集迁移所需：请求执行并回调、权限位、账户、任务、编辑器。 */
+    { "sys.call", SLE_SYS_SYS_CALL, -1 },
+    { "sys.spawn", SLE_SYS_SYS_SPAWN, 1 },
+    { "sys.kill", SLE_SYS_SYS_KILL, 1 },
+    { "sys.ask", SLE_SYS_SYS_ASK, 1 },
+    { "sys.editor", SLE_SYS_SYS_EDITOR, 1 },
+    { "fs.chmod", SLE_SYS_FS_CHMOD, 2 },
+    { "fs.chown", SLE_SYS_FS_CHOWN, 2 },
+    { "fs.protect", SLE_SYS_FS_PROTECT, -1 },
+    { "fs.usage", SLE_SYS_FS_USAGE, 0 },
+    { "auth.info", SLE_SYS_AUTH_INFO, 1 },
+    { "auth.useradd", SLE_SYS_AUTH_USERADD, 1 },
+    { "auth.passwd", SLE_SYS_AUTH_PASSWD, 1 },
+    { "auth.su", SLE_SYS_AUTH_SU, 1 },
+    { "auth.logout", SLE_SYS_AUTH_LOGOUT, 0 },
+    { "console.password", SLE_SYS_CONSOLE_PASSWD, 1 },
 
     { "len", SLE_BIF_LEN, 1 },
     { "str", SLE_BIF_STR, 1 },

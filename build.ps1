@@ -731,7 +731,7 @@ function Need-BuildFile([string]$out, [string[]]$srcs) {
 foreach ($f in @('keyboard','mouse','font16x32','reboot','acpi','sha256','auth','slyzvm','mem','clock','task','sched','bsod','system_cfg','lang','apic','smp','vm','cpu','process','unicode','ime','ime_pinyin','ime_words','font_cjk','slys','nvme','pe','sysreg','img_src','slyzfs_ro','sfc')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfArgs $f
 }
-foreach ($f in @('tty','editor','ui','html','html_layout','image','inflate','png_dec','jpeg_dec','audio','crypto','x509','tls','net','netcmds','slyzvm3','slyz3_tty','slyzui','virtio_gpu','usb_msc','ehci_msc','ahci','blk','slyertype','vfs','debug','install_marker','install_core','install_text','install_region','slyo','ico','icon','shortcut','fwcfg','sgds_core')) {
+foreach ($f in @('tty','editor','ui','html','html_layout','image','inflate','png_dec','jpeg_dec','audio','crypto','x509','tls','net','netcmds','slyzvm3','slyz3_tty','tty_host','slyzui','virtio_gpu','usb_msc','ehci_msc','ahci','blk','slyertype','vfs','debug','install_marker','install_core','install_text','install_region','slyo','ico','icon','shortcut','fwcfg','sgds_core')) {
     Build-CFile "$bld\$f.o" "src\kernel\$f.c" $cfFastArgs $f
 }
 # 含浮点的文件：SSE2 允许 XMM 传参/返回值（见 $cfFastFp 注释）
@@ -830,7 +830,7 @@ $elfLinkArgs = @('-m64', '-nostdlib', '-nostartfiles', '-static', '-no-pie',
                  '-Wl,--build-id=none', '-Wl,-z,max-page-size=0x1000')
 & $x64gcc @elfLinkArgs -o "$bld\kernel.elf" `
     "$bld\entry64.o" "$bld\tty.o" "$bld\keyboard.o" "$bld\mouse.o" `
-    "$bld\vbe.o" "$bld\shell.o" "$bld\font16x32.o" "$bld\kernel.o" "$bld\reboot.o" "$bld\editor.o" "$bld\ui.o" "$bld\mica.o" "$bld\html.o" "$bld\html_layout.o" "$bld\image.o" "$bld\inflate.o" "$bld\png_dec.o" "$bld\jpeg_dec.o" "$bld\svg_dec.o" "$bld\audio.o" "$bld\crypto.o" "$bld\x509.o" "$bld\tls.o" "$bld\slys.o" "$bld\slyz3_tty.o" "$bld\gui_core.o" "$bld\gui_dwm.o" "$bld\gui_taskbar.o" "$bld\gui_dialog.o" "$bld\gui_icon.o" "$bld\gui.o" "$bld\gui_slyz.o" "$bld\slyo.o" "$bld\ico.o" "$bld\icon.o" "$bld\shortcut.o" "$bld\fwcfg.o" "$bld\acpi.o" `
+    "$bld\vbe.o" "$bld\shell.o" "$bld\font16x32.o" "$bld\kernel.o" "$bld\reboot.o" "$bld\editor.o" "$bld\ui.o" "$bld\mica.o" "$bld\html.o" "$bld\html_layout.o" "$bld\image.o" "$bld\inflate.o" "$bld\png_dec.o" "$bld\jpeg_dec.o" "$bld\svg_dec.o" "$bld\audio.o" "$bld\crypto.o" "$bld\x509.o" "$bld\tls.o" "$bld\slys.o" "$bld\slyz3_tty.o" "$bld\tty_host.o" "$bld\gui_core.o" "$bld\gui_dwm.o" "$bld\gui_taskbar.o" "$bld\gui_dialog.o" "$bld\gui_icon.o" "$bld\gui.o" "$bld\gui_slyz.o" "$bld\slyo.o" "$bld\ico.o" "$bld\icon.o" "$bld\shortcut.o" "$bld\fwcfg.o" "$bld\acpi.o" `
     "$bld\apic.o" "$bld\smp.o" "$bld\ap_tramp.o" `
     "$bld\sha256.o" "$bld\auth.o" "$bld\slyzvm.o" "$bld\slyzvm3.o" "$bld\slyzui.o" "$bld\mem.o" "$bld\clock.o" "$bld\task.o" "$bld\sched.o" "$bld\bsod.o" "$bld\vm.o" "$bld\cpu.o" "$bld\process.o" "$bld\sysreg.o" "$bld\usermode.o" "$bld\userdemo_blob.o" "$bld\schedspin_blob.o" "$bld\schedtalk_blob.o" "$bld\fdtest_blob.o" "$bld\fsd_blob.o" "$bld\netd_blob.o" "$bld\cmpd_blob.o" "$bld\srv_present.o" "$bld\pe.o" "$bld\gui_pe.o" "$bld\peruntime_pe_blob.o" "$bld\pehello_blob.o" "$bld\faultlab.o" "$bld\a11y.o" `
     "$bld\unicode.o" "$bld\ime.o" "$bld\ime_pinyin.o" "$bld\ime_words.o" "$bld\font_cjk.o" "$bld\slyertype.o" "$bld\vfs.o" "$bld\debug.o" `    "$bld\net.o" "$bld\netcmds.o" "$bld\system_cfg.o" "$bld\lang.o" `
@@ -1141,7 +1141,8 @@ $v3apps = @(
     @('files3','files'),
     @('media3','media'),
     @('slyzver3','slyzver'),
-    @('ttytest3','ttytest')
+    @('ttytest3','ttytest'),
+    @('slyztty3','slyztty')
 )
 foreach ($pair in $v3apps) {
     $srcApp = "samples\$($pair[0]).slyz3"
@@ -1597,6 +1598,7 @@ $preload = @(
     "$bld\apps\slyzfs.slyz=C:\system\apps\slyzfs.slyz",
     "$bld\apps\slyzver.slyz=C:\system\apps\slyzver.slyz",
     "$bld\apps\ttytest.slyz=C:\system\apps\ttytest.slyz",
+    "$bld\apps\slyztty.slyz=C:\system\apps\slyztty.slyz",
     "$bld\apps\sylfault_tty.slyz=C:\system\apps\sylfault-tty.slyz",
     "$bld\pehello.exe=C:\system\apps\hello.exe",
     "$bld\peclock.exe=C:\system\apps\clock.exe",

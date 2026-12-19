@@ -19,6 +19,7 @@
 #include "slyz3.h"
 #include "slyzvm.h"
 #include "tty.h"
+#include "tty_host.h"
 #include "keyboard.h"
 #include "io.h"
 #include "mem.h"
@@ -141,50 +142,11 @@ static void print_value(struct Slyz3Vm *vm, struct SlyzVal *v) {
 
 /* ============================================================
  * 行输入
+ * ------------------------------------------------------------
+ * 整行读取的实现放在 tty_host.c：Shell 应用（console.read）与
+ * 内核侧的 input() 必须共用同一份行为，否则"run 里能退格、
+ * input 里不能"这种不一致会一直存在。
  * ============================================================ */
-
-static void t3_console_read_line(const char *prompt, char *out, int cap) {
-    int len = 0;
-    if (!out || cap <= 0) return;
-    out[0] = '\0';
-    if (prompt && *prompt) printk("%s", prompt);
-
-    /* 任务第一次恢复时 IF=0，键盘 IRQ 不会进入；让出一次等 sti。 */
-    task_yield();
-
-    for (;;) {
-        char c = kb_read_char();
-        if (c == 0) {
-            tty_tick();
-            for (volatile int spin = 0; spin < 20000; spin++) {
-                __asm__ volatile ("nop");
-            }
-            continue;
-        }
-        if (c == '\r' || c == '\n') {
-            printk("\n");
-            break;
-        }
-        if (c == 3) {                 /* Ctrl+C */
-            printk("^C\n");
-            len = 0;
-            break;
-        }
-        if (c == '\b' || c == 127) {
-            if (len > 0) {
-                len--;
-                printk("\b \b");
-            }
-            continue;
-        }
-        if ((unsigned char)c >= 32 && (unsigned char)c < 127 && len < cap - 1) {
-            out[len++] = c;
-            printk("%c", c);
-        }
-    }
-
-    out[len] = '\0';
-}
 
 /* ============================================================
  * 终端按键事件
@@ -353,10 +315,37 @@ static int t3_fs_entries(struct Slyz3Vm *vm, const char *path, struct SlyzVal *r
     return 0;
 }
 
+/* 单路径元数据：cd 判断"是不是目录"、rm 判断"要不要递归"、
+ * chmod 读现有权限位都要用它。fs.entries 只能列目录，拿不到
+ * 路径自身的属性。返回 [type, size, mode, uid, gid]，不存在返回 nil。 */
+static int t3_fs_stat(struct Slyz3Vm *vm, const char *path, struct SlyzVal *ret) {
+    struct Tty3DirEntry ent;
+
+    if (!path || !*path || !slyzfs_stat(path, &ent)) {
+        slyz_ret_nil(ret);
+        return 0;
+    }
+    if (!slyz3_ret_arr(vm, ret, 5)) return -1;
+
+    struct SlyzVal v;
+    v.type = SLYZ_T_INT;
+    v.aux = 0;
+    v.u.i = (ent.type == TTY3_DIR_DIR) ? SLE_FS_TYPE_DIR : SLE_FS_TYPE_FILE;
+    slyz3_arr_set(vm, ret, 0, v);
+    v.u.i = (int64_t)ent.size;
+    slyz3_arr_set(vm, ret, 1, v);
+    v.u.i = (int64_t)ent.mode;
+    slyz3_arr_set(vm, ret, 2, v);
+    v.u.i = (int64_t)ent.uid;
+    slyz3_arr_set(vm, ret, 3, v);
+    v.u.i = (int64_t)ent.gid;
+    slyz3_arr_set(vm, ret, 4, v);
+    return 0;
+}
+
 static int t3_cfg_get(const char *key, char *out, int cap) {
     if (!key || !out || cap <= 0) return 0;
     out[0] = '\0';
-
     if (t3_strcmp(key, "boot.mode") == 0) {
         const char *v = system_cfg_boot_gui() ? "gui" : "tty";
         int i = 0;
@@ -528,7 +517,7 @@ static int tty3_sys(struct Slyz3Vm *vm, uint16_t id,
             int plen = 0;
             const char *prompt = arg_str(args, argc, 0, &plen);
             char line[256];
-            t3_console_read_line(prompt, line, (int)sizeof(line));
+            ttyhost_read_line(prompt, line, (int)sizeof(line), 0);
             if (!slyz3_ret_str(vm, ret, line, t3_strlen(line))) return -1;
             return 0;
         }
@@ -572,6 +561,13 @@ static int tty3_sys(struct Slyz3Vm *vm, uint16_t id,
             const char *path = arg_str(args, argc, 0, &len);
             (void)len;
             return t3_fs_entries(vm, path, ret);
+        }
+
+        case SLE_SYS_FS_STAT: {
+            int len = 0;
+            const char *path = arg_str(args, argc, 0, &len);
+            (void)len;
+            return t3_fs_stat(vm, path, ret);
         }
 
         case SLE_SYS_FS_REMOVE: {
@@ -637,12 +633,16 @@ static int tty3_sys(struct Slyz3Vm *vm, uint16_t id,
             return 0;
 
         case SLE_SYS_CFG_KEYS: {
-            static const char *keys[7] = {
+            /* 表长必须与初始化列表一致：此前写的是 keys[7] 却塞了
+             * 八个键，编译器直接丢掉最后一个 avatar，配置管理器
+             * 因此永远看不到头像这一项。 */
+            static const char *keys[] = {
                 "boot.mode", "lang", "timezone", "theme", "anim", "mica",
                 "wallpaper", "avatar"
             };
-            if (!slyz3_ret_arr(vm, ret, 7)) return -1;
-            for (int i = 0; i < 7; i++) {
+            const int count = (int)(sizeof(keys) / sizeof(keys[0]));
+            if (!slyz3_ret_arr(vm, ret, count)) return -1;
+            for (int i = 0; i < count; i++) {
                 struct SlyzVal item;
                 if (!slyz3_ret_str(vm, &item, keys[i], t3_strlen(keys[i]))) return -1;
                 slyz3_arr_set(vm, ret, i, item);
@@ -894,7 +894,7 @@ static int tty3_sys(struct Slyz3Vm *vm, uint16_t id,
         }
 
         case SLE_SYS_UID:
-            slyz_ret_int(ret, 0);
+            slyz_ret_int(ret, (int64_t)ttyhost_uid());
             return 0;
 
         /* ---------- 终端屏幕控制 ----------
@@ -1013,6 +1013,10 @@ static int tty3_sys(struct Slyz3Vm *vm, uint16_t id,
             return 0;
 
         default:
+            /* 141 起的 Shell 级宿主调用（console/diag/sys/net）交给
+             * tty_host.c：那部分要拉进 task/mem/net/gpu/process 五个
+             * 子系统，放在解释器文件里会让 VM 管线被数据采集淹没。 */
+            if (ttyhost_sys(vm, id, args, argc, ret)) return 0;
             slyz_ret_nil(ret);
             return 0;
     }
