@@ -198,6 +198,11 @@ static void vfs_strcpy(char *dst, const char *src, uint32_t cap);
  * 读类保持 2s，这样"读很慢"仍然会立刻暴露，而不是被写超时拖累。 */
 #define VFS_SVC_TIMEOUT_MS        2000u
 #define VFS_SVC_TIMEOUT_WRITE_MS 10000u
+/* 握手专用超时。fsd 第一次启动要加载 slyzfs2.slys（模块 BSS 约 48MB，
+ * 加载器逐块清零）、挂载卷并重放日志，冷启动远超常规 RPC 的 3 秒。
+ * 用常规超时会把"还没初始化完"误判成"服务不可用"，进而停掉服务、
+ * 永久回退内核后端——这正是 `[VFS] fsd ping n=-9` 的成因。 */
+#define VFS_SVC_HANDSHAKE_MS     15000u
 
 /* 按操作类型挑选超时。OPEN 的 arg 是打开模式（0 只读 / 1 写 / 2 追加），
  * 其余提交型操作一律按写类处理。 */
@@ -833,16 +838,21 @@ int vfs_mount_service(const char *name) {
     req = &g_rpc_req[cpu];
     rep = &g_rpc_rep[cpu];
 
-    vfs_memzero(req, (uint32_t)sizeof(*req));
-    vfs_memzero(rep, (uint32_t)sizeof(*rep));
-    req->magic = SVC_MAGIC;
-    req->version = SVC_VERSION;
-    req->seq = ++g_svc_seq;
-    req->op = SVC_OP_PING;
-
-    g_svc_calls++;
-    n = process_service_rpc(g_svc_name, req, (uint32_t)sizeof(*req),
-                            rep, (uint32_t)sizeof(*rep), 3000);
+    /* 握手带重试：第一次可能撞上服务还在清零 BSS。请求本身是幂等的
+     * PING，重发不会改变服务状态，所以重试是安全的。 */
+    n = -1;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        vfs_memzero(rep, (uint32_t)sizeof(*rep));
+        req->magic = SVC_MAGIC;
+        req->version = SVC_VERSION;
+        req->seq = ++g_svc_seq;
+        req->op = SVC_OP_PING;
+        g_svc_calls++;
+        n = process_service_rpc(g_svc_name, req, (uint32_t)sizeof(*req),
+                                rep, (uint32_t)sizeof(*rep),
+                                VFS_SVC_HANDSHAKE_MS);
+        if (n >= 0 && rep->magic == SVC_MAGIC && rep->seq == req->seq) break;
+    }
 
     /* 握手校验四件事：传输成功、魔数正确、seq 回填一致、服务真的
      * 挂载了卷。只检查前两项会让一个 mount 失败的 fsd 顶替内核

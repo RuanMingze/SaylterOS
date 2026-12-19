@@ -641,14 +641,20 @@ static void __attribute__((noreturn)) sched_return_to_kernel(struct CpuSched *cs
     struct Process *owner = cs->owner ? cs->owner : cs->current;
 
     /* 一次性诊断：服务"跑一下就以 0 返回"时，必须知道是谁把控制权
-     * 交回来的。只打印前 5 次，之后静默，避免刷满终端。 */
+     * 交回来的。走串口而不是屏幕：GUI/TTY 的输出会被刷屏吞掉，
+     * 而串口日志是事后可检索的。只打印前 8 次。 */
     static int g_return_log;
-    if (g_return_log < 5) {
+    if (g_return_log < 8) {
         g_return_log++;
-        printk("[PROC] back-to-kernel status=%d caller=0x%x active=%d pid=%d\n",
-               status,
-               (unsigned int)(uintptr_t)__builtin_return_address(0),
-               cs->active, owner ? owner->pid : -1);
+        kserial_puts("[PROC] back-to-kernel status=");
+        kserial_dec32((uint32_t)status);
+        kserial_puts(" caller=0x");
+        kserial_hex32((uint32_t)(uintptr_t)__builtin_return_address(0));
+        kserial_puts(" active=");
+        kserial_dec32((uint32_t)cs->active);
+        kserial_puts(" pid=");
+        kserial_dec32((uint32_t)(owner ? owner->pid : -1));
+        kserial_puts("\r\n");
     }
 
     cs->active = 0;
@@ -2953,12 +2959,18 @@ int process_service_poll(void) {
      * 只在前 25 轮打印：持续打印会把 TTY 刷满，反而看不到真正的输出。 */
     if (g_svc_rounds == 25u) {
         struct Process *p0 = list[0];
-        printk("[SVC] poll round=%u n=%d st=%d dt=%u state=%d pc=0x%x%08x\n",
-               (unsigned int)g_svc_rounds, n, st,
-               (unsigned int)(g_timer_ticks - tick_before),
-               p0 ? (int)p0->state : -1,
-               p0 ? (unsigned int)(p0->ctx.rip >> 32) : 0u,
-               p0 ? (unsigned int)(p0->ctx.rip & 0xFFFFFFFFu) : 0u);
+        kserial_puts("[SVC] poll round=25 n=");
+        kserial_dec32((uint32_t)n);
+        kserial_puts(" st=");
+        kserial_dec32((uint32_t)st);
+        kserial_puts(" dt=");
+        kserial_dec32((uint32_t)(g_timer_ticks - tick_before));
+        kserial_puts(" state=");
+        kserial_dec32((uint32_t)(p0 ? (int)p0->state : -1));
+        kserial_puts(" pc=0x");
+        kserial_hex32(p0 ? (uint32_t)(p0->ctx.rip >> 32) : 0u);
+        kserial_hex32(p0 ? (uint32_t)(p0->ctx.rip & 0xFFFFFFFFu) : 0u);
+        kserial_puts("\r\n");
     }
     return 1;
 }
