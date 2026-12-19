@@ -639,6 +639,18 @@ static uint64_t sched_switch_to(struct CpuSched *cs, struct Process *next) {
 static void __attribute__((noreturn)) sched_return_to_kernel(struct CpuSched *cs,
                                                              int status) {
     struct Process *owner = cs->owner ? cs->owner : cs->current;
+
+    /* 一次性诊断：服务"跑一下就以 0 返回"时，必须知道是谁把控制权
+     * 交回来的。只打印前 5 次，之后静默，避免刷满终端。 */
+    static int g_return_log;
+    if (g_return_log < 5) {
+        g_return_log++;
+        printk("[PROC] back-to-kernel status=%d caller=0x%x active=%d pid=%d\n",
+               status,
+               (unsigned int)(uintptr_t)__builtin_return_address(0),
+               cs->active, owner ? owner->pid : -1);
+    }
+
     cs->active = 0;
     cs->queue_mode = 0;
     cpu_set_gs_base(0);
@@ -2932,7 +2944,22 @@ int process_service_poll(void) {
     if (n <= 0) return 0;
 
     g_svc_rounds++;
-    process_run_batch_resume(list, n, PROC_SVC_RUN_TICKS);
+    uint32_t tick_before = g_timer_ticks;
+    int st = process_run_batch_resume(list, n, PROC_SVC_RUN_TICKS);
+
+    /* 限流诊断：服务"启动了但永远不崩、不退出"时，返回值与 tick 增量
+     * 能区分三种情况——根本没进用户态（tick 不涨）、进去就被切回
+     * （tick 涨但 pc 不动）、或者正常推进只是慢。
+     * 只在前 25 轮打印：持续打印会把 TTY 刷满，反而看不到真正的输出。 */
+    if (g_svc_rounds == 25u) {
+        struct Process *p0 = list[0];
+        printk("[SVC] poll round=%u n=%d st=%d dt=%u state=%d pc=0x%x%08x\n",
+               (unsigned int)g_svc_rounds, n, st,
+               (unsigned int)(g_timer_ticks - tick_before),
+               p0 ? (int)p0->state : -1,
+               p0 ? (unsigned int)(p0->ctx.rip >> 32) : 0u,
+               p0 ? (unsigned int)(p0->ctx.rip & 0xFFFFFFFFu) : 0u);
+    }
     return 1;
 }
 
