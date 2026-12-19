@@ -840,7 +840,42 @@ int process_run_batch(struct Process **list, int count, uint32_t max_ticks) {
     tss_set_rsp0(first->kernel_stack_top);
     cpu_set_gs_base(first->teb_va);
 
+    /* iretq 帧诊断：进程"零指令返回 0"时，必须确认这四件事——
+     * cs 是否 DPL=3、rsp 是否落在用户窗口、rflags 是否开着 IF、
+     * rip 是否是预期入口。任一不合法都会让 iretq 立刻弹回内核，
+     * 表现就是"什么都没执行但 resume 返回了"。每处只打印前 5 次。 */
+    static int g_enter_log;
+    int log_enter = (g_enter_log < 5);
+    if (log_enter) {
+        kserial_puts("[PROC] enter pid=");
+        kserial_dec32((uint32_t)first->pid);
+        kserial_puts(" rip=0x");
+        kserial_hex32((uint32_t)(first->user_rip >> 32));
+        kserial_hex32((uint32_t)first->user_rip);
+        kserial_puts(" cs=");
+        kserial_hex32((uint32_t)first->user_cs);
+        kserial_puts(" ss=");
+        kserial_hex32((uint32_t)first->user_ss);
+        kserial_puts(" rsp=0x");
+        kserial_hex32((uint32_t)(first->user_rsp >> 32));
+        kserial_hex32((uint32_t)first->user_rsp);
+        kserial_puts(" rfl=");
+        kserial_hex32((uint32_t)first->user_rflags);
+        kserial_puts("\r\n");
+    }
+
     int status = process_enter(first);
+
+    if (log_enter) {
+        g_enter_log++;
+        kserial_puts("[PROC] enter returned pid=");
+        kserial_dec32((uint32_t)first->pid);
+        kserial_puts(" status=");
+        kserial_dec32((uint32_t)status);
+        kserial_puts(" state=");
+        kserial_dec32((uint32_t)(int)first->state);
+        kserial_puts("\r\n");
+    }
 
     cpu_set_gs_base(0);
     cs->current = 0;
@@ -904,7 +939,42 @@ int process_run_batch_resume(struct Process **list, int count, uint32_t max_tick
     tss_set_rsp0(first->kernel_stack_top);
     cpu_set_gs_base(first->teb_va);
 
+    /* iretq 帧诊断：进程"零指令返回 0"时，必须确认这四件事——
+     * cs 是否 DPL=3、rsp 是否落在用户窗口、rflags 是否开着 IF、
+     * rip 是否是预期入口。任一不合法都会让 iretq 立刻弹回内核，
+     * 表现就是"什么都没执行但 resume 返回了"。每处只打印前 5 次。 */
+    static int g_enter_log;
+    int log_enter = (g_enter_log < 5);
+    if (log_enter) {
+        kserial_puts("[PROC] enter pid=");
+        kserial_dec32((uint32_t)first->pid);
+        kserial_puts(" rip=0x");
+        kserial_hex32((uint32_t)(first->user_rip >> 32));
+        kserial_hex32((uint32_t)first->user_rip);
+        kserial_puts(" cs=");
+        kserial_hex32((uint32_t)first->user_cs);
+        kserial_puts(" ss=");
+        kserial_hex32((uint32_t)first->user_ss);
+        kserial_puts(" rsp=0x");
+        kserial_hex32((uint32_t)(first->user_rsp >> 32));
+        kserial_hex32((uint32_t)first->user_rsp);
+        kserial_puts(" rfl=");
+        kserial_hex32((uint32_t)first->user_rflags);
+        kserial_puts("\r\n");
+    }
+
     int status = process_enter(first);
+
+    if (log_enter) {
+        g_enter_log++;
+        kserial_puts("[PROC] enter returned pid=");
+        kserial_dec32((uint32_t)first->pid);
+        kserial_puts(" status=");
+        kserial_dec32((uint32_t)status);
+        kserial_puts(" state=");
+        kserial_dec32((uint32_t)(int)first->state);
+        kserial_puts("\r\n");
+    }
 
     cpu_set_gs_base(0);
     cs->current = 0;
@@ -1651,10 +1721,13 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
             p->user_ss = p->ctx.ss;
             p->user_rflags = p->ctx.rflags;
 
-            /* 切片模式（常驻服务）：服务主动让出时立刻把控制交还
-             * 发起 RPC 的内核上下文，而不是等下一次定时器 tick。
-             * 服务处理一个请求只花几十微秒，如果每次都要等 55ms
-             * 的 tick，一次目录列举会被放大到几秒。 */
+            /* 切片模式（常驻服务）：服务主动让出时直接交还内核。
+             *
+             * 这里**不能**改成"切到同批下一个进程"：切入是 process_enter
+             * 的调用帧，切出是中断帧，两套布局不同，在 syscall 上下文里
+             * 混用会把内核栈切错，实测表现为 svctest 之后内核 #GP。
+             * 让每个服务都轮到的责任交给调用方（process_service_poll
+             * 每轮把不同服务排到队首）。 */
             if (cs->resumable) {
                 p->need_resched = 0;
                 p->state = PROC_READY;
@@ -2968,6 +3041,23 @@ int process_service_poll(void) {
     }
 
     if (n <= 0) return 0;
+
+    /* 轮转队首：切片模式下服务主动 YIELD 会立刻结束整轮，谁排第一
+     * 谁才真正拿到 CPU。固定顺序会让 fsd/netd 永远占住第一，后面的
+     * 服务看起来"启动了却从不运行"。每轮把不同的服务转到队首即可，
+     * 不需要跨进程切栈（那样会混用两套栈帧布局）。 */
+    if (n > 1) {
+        static int g_svc_rr;
+        int start = (int)((uint32_t)g_svc_rr % (uint32_t)n);
+        struct Process *rot[PROC_MAX];
+        g_svc_rr++;
+        for (int i = 0; i < n; i++) {
+            rot[i] = list[(start + i) % n];
+        }
+        for (int i = 0; i < n; i++) {
+            list[i] = rot[i];
+        }
+    }
 
     g_svc_rounds++;
     uint32_t tick_before = g_timer_ticks;

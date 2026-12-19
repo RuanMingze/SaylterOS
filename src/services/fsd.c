@@ -621,14 +621,6 @@ static int fsd_do_list(struct SvcMsg *req, struct SvcMsg *rep) {
         if (got > (int64_t)FSD_LIST_MAX) got = (int64_t)FSD_LIST_MAX;
         g_list_count = got;
         fsd_strncpy(g_list_path, path, (uint32_t)sizeof(g_list_path));
-
-        /* 目录条目数必须能在串口看到：上层"少了几项"可能是模块只返回
-         * 了这么多，也可能是分页/截断，两者修法完全不同。 */
-        fsd_puts("[FSD] list count=");
-        fsd_putdec((uint32_t)(g_list_count < 0 ? 0 : g_list_count));
-        fsd_puts(" path=");
-        fsd_puts(path);
-        fsd_puts("\r\n");
     }
 
     uint32_t written = 0;
