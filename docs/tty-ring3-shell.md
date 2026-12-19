@@ -183,3 +183,51 @@ kernel_main → shell_main
 - **认证只验证两个文件**：白名单是编译期常量，运行期不可改；这满足
   "拒绝任何其它应用"，但**不构成通用签名机制**，后续要支持第三方
   Shell 需要另行设计证书链。
+
+## 9. 当前进度（已完成部分，实测通过）
+
+**目标与约束**：为了让 TTY 命令不再绑死在内核 if 链里、并支持"Shell 是
+一个可被指派的程序"，我们采用「Ring3 Shell + 宿主能力层」的方案。
+
+**已经能做的事**（QEMU 实测，`run slyztty`）：
+
+- `samples/slyztty3.slyz3` 覆盖原 shell 的全部 91 条命令，核对脚本
+  检查结果为 `MISSING=0`；`help` / `min` 输出与内核版同源。
+- 完全 Ring3：提示符、行编辑（方向键 / Home / End / Del / 退格 /
+  历史翻阅）、路径规范化、`ls`/`cat`/`mkdir`/`rmdir`/`rm` 确认、
+  `df` 排版、`chmod`/`chown`/`protect`、`whoami`/`uname`/`date`/
+  `ver`/`slyzver`、`ask`。
+- 请求 Ring0 执行再回调：`sys.call(cmdline, 1)` 用 `tty_set_output_hook`
+  捕获输出并交回文本，Shell 决定显示方式；`sys.call(cmdline, 0)`
+  透传用于会阻塞或会启动程序的命令（`run`/`app`/`curl`/`dd`/`logout`）。
+- 宿主号段 141–177 全部有真实实现：`console.*`、`diag.*`（proc/mem/
+  svc/smp/gpu/net/disk）、`sys.power/registry/sector/selftest/shell/
+  call/spawn/kill/ask/editor`、`auth.*`、`fs.chmod/chown/protect/
+  usage/stat`、`net.ifconfig/resolve/ping`。
+
+**这一版解决的三个实测问题**：
+
+1. 长行丢字/回车丢失：逐字符 `console.write` 每字符回写一次帧缓冲，
+   40 字符以上的行在 1600x900 下慢到键盘缓冲溢出。新增
+   `console.redraw(text,pos,plen,row,prev)`，内部
+   `tty_begin_batch/tty_end_batch` 把整次重绘合成一次回写。
+2. `fs.rmdir` / `fs.stat` 未在编译器 `g_calls` 登记，脚本无法调用。
+3. `cfg.keys` 声明 `keys[7]` 却初始化 8 个键，`avatar` 被编译器丢弃。
+
+**边界（诚实记录）**：
+
+- 诊断类命令的**排版**仍在内核（走 `sys.call` 回调文本）。这符合
+  "请求 Ring0 执行再回调"，但还不是"完全 Ring3 排版"。
+- Ring3 Shell 内还不能用中文输入法：`ime_key` 与候选栏绘制没有
+  暴露成调用，当前只处理 ASCII 可打印字符。
+- Shell 切换（T7）尚未接线：`sys.shell` 已做白名单校验与身份记录，
+  但启动分发与 SHA-256 校验表还没落地，`boot.mode` 仍由内核读取。
+
+**下一步（增量路线，不推翻现有代码）**：
+
+1. 把 38 条 `sys.call` 诊断命令逐条换成 `diag.*` 字段 + Shell 排版，
+   每换一条就在核对表打勾，全部换完才删除内核实现。
+2. 新增 `console.ime(ch)` 与候选栏绘制调用，让 Ring3 Shell 支持中文。
+3. 落地 T7：`shell_manifest` 常量表 + 启动分发 + 废弃 `boot.mode`。
+4. T8 删除 `shell.c` 的命令实现，`selftest` 4/4 作为回归闸门。
+
