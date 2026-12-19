@@ -49,6 +49,17 @@
 
 static void net_wait_slice(void) {
     sched_block(SCHED_WAIT_NET, 1u);
+
+    /* 双保险：sched_block 的唤醒依赖 sched_tick() 推进 g_ticks。
+     * 内核 IDT 在 process_init 里把 0x20 换成进程调度入口之后，
+     * sched_tick 一度完全不再运行，被阻塞的任务永远不会到期唤醒；
+     * 若此时 task_current() 又返回 0（服务/早期任务的退路），
+     * sched_block 会直接返回，循环退化成"内核态忙等"——而 IRQ0
+     * 不抢占内核态，结果就是整个 GUI 被饿死几十秒（实测进桌面后
+     * 冻结 38 秒，键盘与鼠标全部无响应）。
+     * task_yield 不依赖任何等待记录，无条件交还一次 CPU，保证哪怕
+     * 上层唤醒机制再次出错，网络等待也不会独占内核时间。 */
+    task_yield();
 }
 
 /* ============================================================

@@ -86,6 +86,24 @@ static uint32_t  g_wall_hash;   /* 已生成材质对应的壁纸指纹 */
 static uint32_t  g_pixels_comp; /* 累计合成像素（诊断） */
 static uint32_t  g_us_comp;     /* 累计合成耗时微秒（诊断） */
 
+/* ---- 实测窗口：每 5 秒输出一段区间统计 ----
+ * 只看累计值会被"开机那一次模糊"污染，看不出稳态帧成本；
+ * 这里把每 5 秒内的合成像素、耗时与调用次数单独统计，直接给出
+ * "平均每像素多少纳秒"和"每次调用合成多少像素"，是判断
+ * "材质到底压不压帧"的唯一可信口径。 */
+#define MICA_STAT_WINDOW_MS 5000u
+static uint32_t  g_win_px;
+static uint32_t  g_win_us;
+static uint32_t  g_win_calls;
+static uint32_t  g_win_max_us;
+static uint32_t  g_stat_last_ms;
+
+/* 材质生成（模糊）的次数与耗时：只在换壁纸时发生，必须和每帧
+ * 合成成本分开报，否则会被误读成"每帧都在做 3 pass 卷积"。 */
+static uint32_t  g_blur_count;
+static uint32_t  g_blur_us_total;
+static uint32_t  g_blur_us_last;
+
 /* ============================================================
  * 基础工具
  * ============================================================ */
@@ -379,6 +397,8 @@ static int mica_build(void) {
 
     mica_downsample(wall, sw, sh, g_mat, g_mat_w, g_mat_h);
 
+    uint32_t bt0 = clock_us();
+
     /* 先抽掉饱和度再卷积：如果在卷积后做，模糊过的边缘会被重新
      * 拉出彩色晕圈；先做则颜色差异在模糊阶段自然摊平。 */
     mica_desaturate(g_mat, g_mat_px, MICA_DESATURATE);
@@ -392,6 +412,10 @@ static int mica_build(void) {
      * 不会破坏边缘；放在模糊前会让大块色域的边界在卷积后重新变得
      * 突兀。 */
     mica_flatten(g_mat, g_mat_px, MICA_FLATTEN);
+
+    g_blur_us_last = clock_us() - bt0;
+    g_blur_count++;
+    g_blur_us_total += g_blur_us_last;
 
     g_wall_hash = mica_wall_hash(wall, sw, sh);
     g_state = MICA_STATE_READY;
@@ -571,9 +595,44 @@ void mica_fill_round(ui_rect r, int radius, uint32_t tint, uint8_t alpha) {
 
         vbe_blit_argb(out, n, xs, y, n, 1);
         g_pixels_comp += (uint32_t)n;
+        g_win_px += (uint32_t)n;
     }
 
-    g_us_comp += clock_us() - t0;
+    uint32_t spent = clock_us() - t0;
+    g_us_comp += spent;
+    g_win_us += spent;
+    g_win_calls++;
+    if (spent > g_win_max_us) g_win_max_us = spent;
+
+    /* 每 5 秒输出一段区间实测：分别是"本区间合成像素 / 合成耗时 /
+     * 调用次数 / 单次最坏耗时"，以及材质生成的次数与耗时。
+     * 这两组数字必须分开看：blur 只在换壁纸时执行一次，合成才是
+     * 每帧成本；把它们混在一起会得出"材质每帧都在卷积"的错误结论。 */
+    uint32_t now = clock_ms();
+    if (g_stat_last_ms == 0) g_stat_last_ms = now;
+    if (now - g_stat_last_ms >= MICA_STAT_WINDOW_MS) {
+        g_stat_last_ms = now;
+        kserial_puts("[MICA] 5s px=");
+        kserial_dec32(g_win_px);
+        kserial_puts(" us=");
+        kserial_dec32(g_win_us);
+        kserial_puts(" calls=");
+        kserial_dec32(g_win_calls);
+        kserial_puts(" worst_us=");
+        kserial_dec32(g_win_max_us);
+        kserial_puts(" ns/px=");
+        kserial_dec32(g_win_px ? (g_win_us * 1000u / g_win_px) : 0u);
+        kserial_puts(" blur_n=");
+        kserial_dec32(g_blur_count);
+        kserial_puts(" blur_us=");
+        kserial_dec32(g_blur_us_total);
+        kserial_puts("\r\n");
+
+        g_win_px = 0;
+        g_win_us = 0;
+        g_win_calls = 0;
+        g_win_max_us = 0;
+    }
 }
 
 void mica_get_stats(int *mat_w, int *mat_h,

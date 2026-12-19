@@ -8257,6 +8257,14 @@ static void gui_ntp_autostart(void) {
     if (g_ntp_autostart_done) return;
     g_ntp_autostart_done = 1;
 
+    /* 出厂默认开；用户可以在 etc\system.cfg 写 ntp.auto=0 关掉。
+     * 这个判断过去漏了，配置项写了也不生效，网络不通的机器每次
+     * 进桌面都会先跑一轮 40 秒的校时失败流程。 */
+    if (!system_cfg_ntp_auto()) {
+        kserial_puts("[NTP] auto disabled by config\r\n");
+        return;
+    }
+
     if (task_spawn("ntp-auto", ntp_auto_task, TASK_QUOTA_DEFAULT) < 0) {
         kserial_puts("[NTP] auto task spawn failed (no free slot)\r\n");
     }

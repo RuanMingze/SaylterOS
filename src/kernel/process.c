@@ -75,6 +75,11 @@ extern void isr_ap_wake(void);
 extern uint64_t sched_timer(struct ExcFrame *f);
 extern uint64_t sched_timer_ipi(struct ExcFrame *f);
 
+/* sched.c 的 tick 主体（只做计数、超时唤醒与时间片递减，不切换
+ * 上下文）。用局部 extern 而不是 include "sched.h"：本文件有同名
+ * 的 static 函数 sched_pick_next，整头文件引入会与它冲突。 */
+extern void sched_tick(void);
+
 #define SCHED_SLICE_TICKS  3      /* ~18.2Hz 下约 165ms 一个时间片 */
 #define PROC_RUN_BUDGET    600    /* 单进程 run 的兜底 tick 预算 */
 
@@ -723,6 +728,21 @@ static uint64_t sched_tick_common(struct ExcFrame *f, int from_pic) {
          * 超时预算也只剩 36ms，把"服务还在初始化"误判成"服务已死"。
          * 时间基准必须与实际 tick 频率一致，否则所有超时都不可信。 */
         g_uptime_ms += 1;
+
+        /* 恢复 task 调度器的 tick 通路。
+         *
+         * sched_init 把 sched_tick_entry 挂在低地址槽 0x7DB8 上，只有
+         * 引导层自己装的 IRQ0 会走那条路；内核 IDT 接管 0x20 之后，
+         * sched_tick 就再也没被调用过——于是 g_ticks 停摆，
+         * sched_block() 记录的超时永远不会到期，被阻塞的任务永远
+         * 不醒。网络等待（NTP/DNS/TCP）因此退化成"内核态忙等"，
+         * 而 IRQ0 只在 ring3 抢占、不抢内核态，最终把 GUI 主循环
+         * 饿死几十秒（实测进桌面后冻结 38 秒）。
+         * sched_tick 只做计数、超时唤醒与时间片递减，不切换上下文
+         * （切换由 sched_tick_entry 消费 g_need_resched 完成），
+         * 在这里调用不会与进程调度器的现场帧发生冲突。 */
+        sched_tick();
+
         smp_timer_tick_aps();       /* 让 AP 也按同一频率抢占 */
     } else {
         apic_eoi();                 /* AP 收到的是 LAPIC IPI，需要自己的 EOI */
