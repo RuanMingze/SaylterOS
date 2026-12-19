@@ -41,6 +41,11 @@ state jbuf = 0
 state jcount = 0
 state log_head = 0
 state log_seq = 1
+/* 事务结束时只更新内存里的 log_head，把头扇区的落盘推迟到下一次
+ * 事务的第一次 flush。安全性依据：上一个事务的数据页在事务内已经
+ * 单独 flush 过，所以"标记已消费"即使和新事务的 PAGE 一起落盘，
+ * 也不会出现"数据没写、日志已被丢弃"的窗口。 */
+state log_head_pending = 0
 state scratch = 0
 state used_clusters = 0
 state alloc_hint = 0
@@ -261,9 +266,20 @@ fn log_write_header(checkpoint) {
     return 1
 }
 
-# 提交：日志 PAGE -> COMMIT -> flush -> 落到最终位置 -> flush -> checkpoint
+# 提交：日志 PAGE -> COMMIT -> flush -> 落到最终位置 -> flush -> 头待写
+#
+# 头扇区不再在事务末尾单独 flush 一次，而是标记 log_head_pending，
+# 在下一次事务写 PAGE 之前补写，由那次事务的第一次 flush 一并落盘。
+# 这样每次事务从 3 次 flush 降到 2 次（实测单次 flush 可达数百毫秒），
+# 而"已消费"标记永远发生在数据页落盘之后，掉电语义不变。
 fn jcommit() {
     if jcount == 0 { return 1 }
+
+    if log_head_pending != 0 {
+        log_write_header(log_head)
+        log_head_pending = 0
+    }
+
     let i = 0
     while i < jcount {
         let e = jbuf + i * 4112
@@ -281,8 +297,7 @@ fn jcommit() {
     }
     if disk.flush() == 0 { return 0 }
 
-    log_write_header(log_head)
-    disk.flush()
+    log_head_pending = 1
     jcount = 0
     return 1
 }
@@ -981,11 +996,15 @@ fn rd_bytes(lba, off, p, n) {
 }
 
 fn file_write(idx, pos, p, n) {
-    if rec_read(idx) == 0 { return 0 }
+    /* 失败出口返回 0 - 阶段码，而不是清一色 0：
+     *   1 = 读记录失败   2 = 建 DATA 属性失败
+     *   3 = 分配簇失败   4 = 写扇区失败
+     * 调用方（fsd）把这个码打到串口，避免"写失败"只能靠猜。 */
+    if rec_read(idx) == 0 { return 0 - 1 }
     let d = data_attr()
     if d == 0 {
         d = attr_add_data()
-        if d == 0 { return 0 }
+        if d == 0 { return 0 - 2 }
     }
     let size = data_size(d)
     let need = pos + n
@@ -993,7 +1012,7 @@ fn file_write(idx, pos, p, n) {
     if need > allocated {
         let more = need - allocated
         let cl = (more + 4095) / 4096
-        if data_append(d, cl) == 0 { return 0 }
+        if data_append(d, cl) == 0 { return 0 - 3 }
         d = data_attr()
     }
 
@@ -1012,7 +1031,7 @@ fn file_write(idx, pos, p, n) {
                 if chunk > left { chunk = left }
                 let sec = ext_lba(d, e) + (curpos - base) / 512
                 let off = (curpos - base) % 512
-                if wr_bytes(sec, off, p, chunk) == 0 { return 0 }
+                if wr_bytes(sec, off, p, chunk) == 0 { return 0 - 4 }
                 p = p + chunk
                 curpos = curpos + chunk
                 left = left - chunk

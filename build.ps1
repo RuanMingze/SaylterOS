@@ -224,8 +224,10 @@ $SECTOR_VERSION = 18       # 版本固化块（stage2 占 LBA1..4，pm 占 LBA5.
 $SECTOR_KERNEL = 19
 $SECTOR_MODULE = 6144      # SlyzFS v2 .slys 原始模块（内核载荷之后）
 $SECTOR_FS     = 8192
-# 默认 128MB；-ImageSizeGB 可生成稀疏大镜像（1GB = 2097152 个 512B 扇区）。
-$IDE_SECTORS   = 262144
+# 默认 512MB；-ImageSizeGB 可生成稀疏大镜像（1GB = 2097152 个 512B 扇区）。
+# 原默认 128MB 在预装字库与应用后会到 93% 占用，导致新建文件写不进去，
+# fd 写入自测因此长期失败。512MB 让"空间不足"不再是任何写入问题的嫌疑。
+$IDE_SECTORS   = 1048576
 if ($ImageSizeGB -gt 0) {
     $IDE_SECTORS = [int64]$ImageSizeGB * 2097152
 }

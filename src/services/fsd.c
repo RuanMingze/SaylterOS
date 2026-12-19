@@ -518,7 +518,15 @@ static int fsd_do_write(struct SvcMsg *req, struct SvcMsg *rep) {
 
     int64_t n = g_call(FSD_SFS_WRITE, (int64_t)req->handle,
                        (int64_t)(uintptr_t)req->u.data, (int64_t)want, 0);
-    if (n < 0) return SAYLTER_EIO;
+    if (n < 0) {
+        /* 负值是模块的失败阶段码（-1..-4），不是 errno。
+         * 不打印的话上层只能看到 EIO，永远不知道卡在记录、属性、
+         * 分配还是扇区写。 */
+        fsd_puts("[fsd] write stage ");
+        fsd_putdec((uint32_t)(-n));
+        fsd_puts("\r\n");
+        return SAYLTER_EIO;
+    }
 
     rep->aux = (uint32_t)n;
     return 0;

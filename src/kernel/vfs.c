@@ -190,8 +190,35 @@ static void vfs_strcpy(char *dst, const char *src, uint32_t cap);
 
 /* 服务 RPC 超时。实测写路径（新建文件）在 2s 内无法完成，
  * 20s 时限下可以完成并返回 EIO——说明"慢"与"失败"是两件事，
- * 不能靠放大超时掩盖。恢复 2s，让超时如实暴露在日志里。 */
-#define VFS_SVC_TIMEOUT_MS 2000u
+ * 不能靠放大超时掩盖。恢复 2s，让超时如实暴露在日志里。
+ *
+ * 但读写不能共用一个值：只读操作走页缓存，2s 已经非常宽松；
+ * 写操作要经过文件系统事务（日志页 + COMMIT + 数据页，各自 flush），
+ * 在 QEMU/snapshot 磁盘上单次 flush 就可能几百毫秒。写类给 10s，
+ * 读类保持 2s，这样"读很慢"仍然会立刻暴露，而不是被写超时拖累。 */
+#define VFS_SVC_TIMEOUT_MS        2000u
+#define VFS_SVC_TIMEOUT_WRITE_MS 10000u
+
+/* 按操作类型挑选超时。OPEN 的 arg 是打开模式（0 只读 / 1 写 / 2 追加），
+ * 其余提交型操作一律按写类处理。 */
+static uint32_t vfs_rpc_timeout(const struct SvcMsg *req) {
+    switch (req->op) {
+        case SVC_OP_OPEN:
+            return (req->arg != 0) ? VFS_SVC_TIMEOUT_WRITE_MS
+                                   : VFS_SVC_TIMEOUT_MS;
+        case SVC_OP_WRITE:
+        case SVC_OP_CREATE:
+        case SVC_OP_MKDIR:
+        case SVC_OP_RMDIR:
+        case SVC_OP_REMOVE:
+        case SVC_OP_RENAME:
+        case SVC_OP_FLUSH:
+        case SVC_OP_SYNC:
+            return VFS_SVC_TIMEOUT_WRITE_MS;
+        default:
+            return VFS_SVC_TIMEOUT_MS;
+    }
+}
 
 static struct SvcMsg g_rpc_req[SMP_MAX_CPUS];
 static struct SvcMsg g_rpc_rep[SMP_MAX_CPUS];
@@ -213,7 +240,7 @@ static int vfs_svc_rpc(struct SvcMsg *req, struct SvcMsg *rep) {
     g_svc_calls++;
     int n = process_service_rpc(g_svc_name, req, (uint32_t)sizeof(*req),
                                 rep, (uint32_t)sizeof(*rep),
-                                VFS_SVC_TIMEOUT_MS);
+                                vfs_rpc_timeout(req));
     if (n < 0) {
         g_svc_failures++;
         if (n == SAYLTER_ETIMEDOUT) g_svc_timeouts++;
