@@ -28,6 +28,11 @@
 #include "io.h"
 #include "tty.h"
 
+/* 串口专用输出（实现在 shell.c）：心跳、事件这类后台日志一律走这里，
+ * 不经过 printk，因此不会出现在终端屏幕上。 */
+extern void kserial_puts(const char *s);
+extern void kserial_dec32(uint32_t v);
+
 /* 每个中断帧的 qword 数：15 个通用寄存器 + rip/cs/rflags/rsp/ss。 */
 #define SCHED_IRQ_FRAME_QWORDS 20u
 
@@ -357,19 +362,30 @@ void sched_poll(void) {
     uint64_t now = g_ticks;
     if (now < g_last_report_tick) return;
 
-    /* 前 10 行每 1000 tick（1 秒）打点，用于确认 tick 通路与切换在跑；
-     * 之后降到每 10000 tick（10 秒）一行，避免 9600 波特串口拖慢主循环。 */
+    /* 心跳只写串口，绝不写屏幕。
+     *
+     * 终端屏幕属于正在打字的用户：这里每秒一行 printk 会把正在输入
+     * 的命令行从中间劈开（实测 "dir" 被拆成 "d[sched] ..." 和 "i r"，
+     * 提示符被顶到行尾）。心跳是给开发者确认 tick 通路用的，
+     * serial-run.log 里看就够了；需要交互式查看时用 schedtest / ps。
+     *
+     * 频率：前 10 行每秒一次确认通路，之后 10 秒一行，避免 9600 波特
+     * 串口把主循环拖慢。 */
     uint64_t interval = (g_report_count < 10u) ? 1000u : 10000u;
     if (now - g_last_report_tick < interval) return;
 
     g_last_report_tick = now;
     g_report_count++;
 
-    printk("[sched] tick=%u switches=%u preempts=%u uptime_ms=%u\n",
-           (unsigned int)g_ticks,
-           (unsigned int)g_switch_count,
-           (unsigned int)g_preempt_count,
-           (unsigned int)sched_uptime_ms());
+    kserial_puts("[sched] tick=");
+    kserial_dec32((uint32_t)g_ticks);
+    kserial_puts(" switches=");
+    kserial_dec32((uint32_t)g_switch_count);
+    kserial_puts(" preempts=");
+    kserial_dec32((uint32_t)g_preempt_count);
+    kserial_puts(" uptime_ms=");
+    kserial_dec32(sched_uptime_ms());
+    kserial_puts("\r\n");
 }
 
 void sched_dump(void) {
