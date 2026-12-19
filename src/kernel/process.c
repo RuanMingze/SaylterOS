@@ -673,6 +673,26 @@ static void __attribute__((noreturn)) sched_return_to_kernel(struct CpuSched *cs
  * 发生切换时返回新帧指针，汇编据此换栈。 */
 static uint64_t sched_after_current_stopped(struct CpuSched *cs, int status) {
     struct Process *p = cs->current;
+
+    /* 前 8 次打印：区分"当前进程为空"与"当前进程根本是别人"。
+     * 服务自测里出现过"以 0 返回但服务层看不到退出"的形态，
+     * 这两个字段能直接说明 state 落在谁身上。 */
+    static int g_after_log;
+    if (g_after_log < 8) {
+        g_after_log++;
+        kserial_puts("[PROC] after-stop status=");
+        kserial_dec32((uint32_t)status);
+        kserial_puts(" cur=");
+        kserial_dec32((uint32_t)(p ? p->pid : -1));
+        kserial_puts(" owner=");
+        kserial_dec32((uint32_t)(cs->owner ? cs->owner->pid : -1));
+        kserial_puts(" state=");
+        kserial_dec32((uint32_t)(p ? (int)p->state : -1));
+        kserial_puts(" active=");
+        kserial_dec32((uint32_t)cs->active);
+        kserial_puts("\r\n");
+    }
+
     if (p) {
         if (p->state != PROC_FAULTED) p->state = PROC_EXITED;
         p->exit_code = status;
