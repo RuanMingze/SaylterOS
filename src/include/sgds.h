@@ -351,4 +351,41 @@ void sgds_status(struct sgds_status *out);
  * 1.0 骨架阶段只做拆解并降级，重建留给 2.0。 */
 int32_t sgds_reset(uint32_t engines, uint32_t flags);
 
+/* ------------------------------------------------------------
+ * 提交路径（内核内置客户端与系统调用共用同一套实现）
+ * ------------------------------------------------------------
+ * 这些函数的参数都是内核指针，语义与 SYS_SGDS_* 完全一致。
+ * 门面层（process.c）只负责把用户态结构体拷进来，不再各自
+ * 复述一遍校验逻辑——两套语义是 bug 温床。
+ * ------------------------------------------------------------ */
+
+int32_t sgds_device_open(const struct sgds_device_open *req);
+int32_t sgds_device_close(sgds_handle_t device);
+int32_t sgds_context_create(const struct sgds_context_desc *req);
+int32_t sgds_context_destroy(sgds_handle_t context);
+int32_t sgds_alloc(const struct sgds_alloc_desc *req);
+int32_t sgds_free(sgds_handle_t alloc);
+int32_t sgds_queue_create(const struct sgds_queue_desc *req);
+int32_t sgds_queue_destroy(sgds_handle_t queue);
+int32_t sgds_submit(const struct sgds_submit *req);
+int32_t sgds_fence_wait(const struct sgds_fence_wait *req);
+int32_t sgds_scanout_bind(const struct sgds_scanout_bind *req);
+int32_t sgds_flip(const struct sgds_flip *req);
+
+/* ------------------------------------------------------------
+ * 呈现接入
+ * ------------------------------------------------------------
+ * 桌面/TTY 的整屏呈现优先走这里：内部就是"把当前扫描源 FLIP 出去"。
+ * 返回 1 表示 SGDS 已完成本次呈现（调用方不要再自己 blit）；
+ * 返回 0 表示 SGDS 未就绪，调用方按原路径处理。
+ *
+ * 有这一层的原因：桌面不该知道 FLIP 是 GPU transfer 还是 CPU 拷贝，
+ * 也不该在每次呈现时分叉判断；把"怎么上屏"收敛到 SGDS 一个入口，
+ * 换后端时只改这里。
+ */
+int sgds_present(void);
+
+/* 最近一次 FLIP 的扫描源尺寸与格式是否与当前模式一致（诊断用） */
+int sgds_scanout_ready(void);
+
 #endif /* SGDS_H */
