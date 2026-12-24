@@ -137,6 +137,10 @@ int  slyz_ret_str(struct SlyzVm *vm, struct SlyzVal *ret, const char *s, int len
 int  slyz_ret_arr(struct SlyzVm *vm, struct SlyzVal *ret, int count);
 int  slyz_arr_set(struct SlyzVm *vm, struct SlyzVal *arr, int index, struct SlyzVal value);
 
+/* 释放宿主临时构造的值。slyz_arr_set 内部会 retain，所以
+ * "构造 → 塞进数组 → 释放"必须成对，否则每帧漏一份字符串。 */
+void slyz_val_release(struct SlyzVm *vm, struct SlyzVal v);
+
 /* 把任意值渲染成可打印文本，返回写入长度（不含结尾 0） */
 int  slyz_val_to_text(struct SlyzVm *vm, const struct SlyzVal *v, char *buf, int cap);
 

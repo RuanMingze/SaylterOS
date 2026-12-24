@@ -4,10 +4,13 @@
 # 输入：.slyz 源码（首行必须是 #gui）
 # 输出：同名 .slyzapp 打包文件（规范化文本，可直接放进 SlyzFS）
 #
-# 用法：
-#   .\tools\slyzc.ps1 samples\gui-demo.slyz
-#   .\tools\slyzc.ps1 samples\gui-demo.slyz -Out build\demo.slyzapp
-#   .\tools\slyzc.ps1 samples\gui-demo.slyz -Check      # 只校验
+# 用法（示例源文件需要自备，仓库里不再内置 #gui 示例）：
+#   .\tools\slyzc.ps1 <你的源文件>.slyz
+#   .\tools\slyzc.ps1 <你的源文件>.slyz -Out build\demo.slyzapp
+#   .\tools\slyzc.ps1 <你的源文件>.slyz -Check      # 只校验
+#
+# 现状提醒：内核侧已不再识别 #gui 文本程序（双击与 run 都按二进制
+# 应用处理），这条工具链只作为历史格式的校验器保留。
 #
 # 校验规则（与内核解析器 slz_parse 保持一致）：
 #   - 第一行必须是 #gui

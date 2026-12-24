@@ -440,6 +440,76 @@
  * 返回 0。 */
 #define SLE_SYS_CONSOLE_REDRAW  177u
 
+/* ---------- 通知系统（178 起，T2） ----------
+ *
+ * 语言层是"分步构建式"：先开一个草稿，逐字段填，最后一次提交。
+ * 为什么不是 notify.send(一长串位置参数)：通知有 8 个可选字段，
+ * 位置参数会让"只想改标题"变成"必须从图标一路补到 TTL"，少写一个
+ * 逗号就会把图片路径填进按钮文本里。草稿对象把字段名显式化。
+ *
+ *   n = notify.begin()              开草稿，返回草稿号（-1 = 太多草稿）
+ *   notify.title(n, "标题")          0 / -1
+ *   notify.body(n, "正文")
+ *   notify.icon(n, "asset:calc")
+ *   notify.image(n, "https://...")
+ *   notify.button(n, "打开")         返回按钮索引 0..2；第 4 个返回 -1
+ *   notify.delivery(n, mode)         SLE_NOTIFY_DROP/QUEUE/LAUNCH
+ *   notify.ttl(n, ms)               0 = 系统默认 24 小时
+ *   notify.hook(handler)            绑定本进程的通知回调函数（函数引用）
+ *   notify.send(n)                  提交，返回通知 id / 负错误码
+ *
+ * 提交后草稿自动作废，不需要显式释放；再次 send 同一个草稿返回 -1。
+ *
+ * 查询与撤销：
+ *   notify.cancel(id)               1 已撤销 / 0 不存在
+ *   notify.list(index)              [id, app, title, body, buttons,
+ *                                    read, delivery] 或 nil
+ *   notify.count()                  通知总数
+ *   notify.read(id)                 标记已读，1 / 0
+ *   notify.remove(id)               删除一条，1 / 0
+ *   notify.pending()                取走一条待点击动作 [id, button, at]
+ *                                   队列空返回 nil
+ *   notify.launch()                 本次启动的通知参数
+ *                                   "notify:<id>:<button>" 或 ""
+ *
+ * 按钮点击的完整 Hook：应用调过一次 notify.hook(handler) 之后，
+ * 内核在用户点按钮时把 SAYLTER_GUI_EV_NOTIFY 推进本进程的事件队列，
+ * 解释器的主循环直接调 handler(id, button)。应用不需要轮询。
+ */
+#define SLE_SYS_NOTIFY_BEGIN    178u /* ()             -> 草稿号 / -1 */
+#define SLE_SYS_NOTIFY_TITLE    179u /* (draft, text)  -> 0 / -1 */
+#define SLE_SYS_NOTIFY_BODY     180u /* (draft, text)  -> 0 / -1 */
+#define SLE_SYS_NOTIFY_ICON     181u /* (draft, ref)   -> 0 / -1 */
+#define SLE_SYS_NOTIFY_IMAGE    182u /* (draft, ref)   -> 0 / -1 */
+#define SLE_SYS_NOTIFY_BUTTON   183u /* (draft, text)  -> 索引 / -1（超过 3 个） */
+#define SLE_SYS_NOTIFY_DELIVERY 184u /* (draft, mode)  -> 0 / -1 */
+#define SLE_SYS_NOTIFY_TTL      185u /* (draft, ms)    -> 0 / -1 */
+#define SLE_SYS_NOTIFY_SEND     186u /* (draft)        -> 通知 id / 负错误码 */
+#define SLE_SYS_NOTIFY_HOOK     187u /* (fn)           -> 0 / -1 */
+#define SLE_SYS_NOTIFY_CANCEL   188u /* (id)           -> 1 / 0 */
+#define SLE_SYS_NOTIFY_LIST     189u /* (index)        -> 数组 / nil */
+#define SLE_SYS_NOTIFY_COUNT    190u /* ()             -> 条数 */
+#define SLE_SYS_NOTIFY_READ     191u /* (id)           -> 1 / 0 */
+#define SLE_SYS_NOTIFY_REMOVE   192u /* (id)           -> 1 / 0 */
+#define SLE_SYS_NOTIFY_PENDING  193u /* ()             -> [id, button, at] / nil */
+#define SLE_SYS_NOTIFY_LAUNCH   194u /* ()             -> 启动参数字符串 */
+
+/* notify.delivery 的三档。值与 saylter_syscall.h 的
+ * SAYLTER_NOTIFY_* 一一对应，两边不许各自解释。 */
+#define SLE_NOTIFY_DROP   0
+#define SLE_NOTIFY_QUEUE  1
+#define SLE_NOTIFY_LAUNCH 2
+
+/* notify.list 返回数组的下标，写死避免宿主与脚本对不上。 */
+#define SLE_NOTIFY_F_ID       0
+#define SLE_NOTIFY_F_APP      1
+#define SLE_NOTIFY_F_TITLE    2
+#define SLE_NOTIFY_F_BODY     3
+#define SLE_NOTIFY_F_BUTTONS  4
+#define SLE_NOTIFY_F_READ     5
+#define SLE_NOTIFY_F_DELIVERY 6
+#define SLE_NOTIFY_FIELDS     7
+
 /* SLE_SYS_AUTH_INFO 的 key。文本字段与整数字段分开编号，
  * 避免"同一个 key 有时返回字符串"的歧义。 */
 #define SLE_AUTH_NAME           1    /* 文本：当前用户名 */

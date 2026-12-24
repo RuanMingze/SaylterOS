@@ -11,6 +11,7 @@
  * ============================================================ */
 
 #include "slyzvm.h"
+#include "slyz_notify.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -257,6 +258,100 @@ static int cfg_set_value(const char *key, const char *value) {
 
 /* ---------- 系统调用 ---------- */
 
+/* 通知表：与 tools/slyzhost/run_cmd.c 同一套语义（命令行宿主没有
+ * 桌面通知中心，提交时打一行到 stdout，历史留在本地表里供查询）。
+ * v2 镜像走栈式解释器，因此这里用 slyz_ret_* / slyz_arr_set 那一组
+ * API，而不是 v3 的 slyz3_*。 */
+#define RT_NOTIFY_MAX 64
+
+struct RtNotifyRec {
+    uint32_t id;
+    uint32_t delivery;
+    uint32_t read;
+    uint32_t buttons;
+    char     app[SAYLTER_NOTIFY_APP_MAX];
+    char     title[SAYLTER_NOTIFY_TITLE_MAX];
+    char     body[SAYLTER_NOTIFY_BODY_MAX];
+    char     button_text[SAYLTER_NOTIFY_BTN_MAX][SAYLTER_NOTIFY_BTN_TEXT];
+};
+
+static struct RtNotifyRec g_notify[RT_NOTIFY_MAX];
+static int      g_notify_n = 0;
+static uint32_t g_notify_next = 1;
+static struct SlyzNotifyDraft g_ndrafts[SLYZ_NOTIFY_DRAFT_MAX];
+
+static int64_t rt_args_i(struct SlyzVal *args, uint16_t argc, int i) {
+    if (!args || i < 0 || i >= (int)argc) return 0;
+    return args[i].u.i;
+}
+
+static void rt_copy(char *dst, const char *src, int cap) {
+    int i = 0;
+    if (cap <= 0) return;
+    while (src && src[i] && i < cap - 1) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+static void rt_notify_print(const struct RtNotifyRec *r) {
+    printf("[notify #%u] %s: %s", (unsigned)r->id, r->app,
+           r->title[0] ? r->title : "");
+    if (r->body[0]) {
+        printf(" - ");
+        for (const char *p = r->body; *p; p++) {
+            fputc(*p == '\n' ? ' ' : *p, stdout);
+        }
+    }
+    if (r->buttons > 0) {
+        printf("  [");
+        for (uint32_t b = 0; b < r->buttons; b++) {
+            printf("%s%s", b ? " | " : "", r->button_text[b]);
+        }
+        printf("]");
+    }
+    printf("\n");
+    fflush(stdout);
+}
+
+static int rt_notify_push(const struct SaylterNotifySend *req) {
+    if (g_notify_n >= RT_NOTIFY_MAX) {
+        for (int i = 0; i + 1 < g_notify_n; i++) g_notify[i] = g_notify[i + 1];
+        g_notify_n--;
+    }
+    struct RtNotifyRec *r = &g_notify[g_notify_n++];
+    memset(r, 0, sizeof(*r));
+    r->id = g_notify_next++;
+    r->delivery = req->delivery;
+    r->buttons = req->buttons;
+    rt_copy(r->app, "slyzrt", SAYLTER_NOTIFY_APP_MAX);
+    rt_copy(r->title, req->title, SAYLTER_NOTIFY_TITLE_MAX);
+    rt_copy(r->body, req->body, SAYLTER_NOTIFY_BODY_MAX);
+    for (uint32_t b = 0; b < req->buttons && b < SAYLTER_NOTIFY_BTN_MAX; b++) {
+        rt_copy(r->button_text[b], req->button_text[b], SAYLTER_NOTIFY_BTN_TEXT);
+    }
+    rt_notify_print(r);
+    return (int)r->id;
+}
+
+static struct RtNotifyRec *rt_notify_find(uint32_t id) {
+    for (int i = 0; i < g_notify_n; i++) {
+        if (g_notify[i].id == id) return &g_notify[i];
+    }
+    return NULL;
+}
+
+static int rt_notify_drop(uint32_t id) {
+    for (int i = 0; i < g_notify_n; i++) {
+        if (g_notify[i].id != id) continue;
+        for (int k = i; k + 1 < g_notify_n; k++) g_notify[k] = g_notify[k + 1];
+        g_notify_n--;
+        return 1;
+    }
+    return 0;
+}
+
 static int host_sys(struct SlyzVm *vm, uint16_t id,
                     struct SlyzVal *args, uint16_t argc,
                     struct SlyzVal *ret) {
@@ -293,6 +388,145 @@ static int host_sys(struct SlyzVm *vm, uint16_t id,
             free(data);
             return 0;
         }
+
+        /* ---------------- 通知（T2） ---------------- */
+
+        case SLE_SYS_NOTIFY_BEGIN:
+            slyz_ret_int(ret, (int64_t)slyz_notify_begin(g_ndrafts));
+            return 0;
+
+        case SLE_SYS_NOTIFY_TITLE:
+        case SLE_SYS_NOTIFY_BODY:
+        case SLE_SYS_NOTIFY_ICON:
+        case SLE_SYS_NOTIFY_IMAGE: {
+            struct SlyzNotifyDraft *d =
+                slyz_notify_draft(g_ndrafts, (int)rt_args_i(args, argc, 0));
+            const char *s = arg_text(args, argc, 1, 0);
+            if (!d || !s) { slyz_ret_int(ret, -1); return 0; }
+
+            char *dst = d->req.title;
+            int cap = SAYLTER_NOTIFY_TITLE_MAX;
+            if (id == SLE_SYS_NOTIFY_BODY) {
+                dst = d->req.body;
+                cap = SAYLTER_NOTIFY_BODY_MAX;
+            } else if (id == SLE_SYS_NOTIFY_ICON) {
+                dst = d->req.icon;
+                cap = SAYLTER_NOTIFY_ICON_MAX;
+            } else if (id == SLE_SYS_NOTIFY_IMAGE) {
+                dst = d->req.image;
+                cap = SAYLTER_NOTIFY_IMAGE_MAX;
+            }
+            slyz_ret_int(ret, slyz_notify_set(dst, cap, s, -1) == 0 ? 0 : -1);
+            return 0;
+        }
+
+        case SLE_SYS_NOTIFY_BUTTON: {
+            struct SlyzNotifyDraft *d =
+                slyz_notify_draft(g_ndrafts, (int)rt_args_i(args, argc, 0));
+            const char *s = arg_text(args, argc, 1, 0);
+            if (!d || !s) { slyz_ret_int(ret, -1); return 0; }
+            slyz_ret_int(ret, (int64_t)slyz_notify_add_button(d, s, -1));
+            return 0;
+        }
+
+        case SLE_SYS_NOTIFY_DELIVERY: {
+            struct SlyzNotifyDraft *d =
+                slyz_notify_draft(g_ndrafts, (int)rt_args_i(args, argc, 0));
+            if (!d) { slyz_ret_int(ret, -1); return 0; }
+            slyz_ret_int(ret, (int64_t)slyz_notify_set_delivery(
+                              d, (int)rt_args_i(args, argc, 1)));
+            return 0;
+        }
+
+        case SLE_SYS_NOTIFY_TTL: {
+            struct SlyzNotifyDraft *d =
+                slyz_notify_draft(g_ndrafts, (int)rt_args_i(args, argc, 0));
+            if (!d) { slyz_ret_int(ret, -1); return 0; }
+            slyz_ret_int(ret, (int64_t)slyz_notify_set_ttl(
+                              d, rt_args_i(args, argc, 1)));
+            return 0;
+        }
+
+        case SLE_SYS_NOTIFY_SEND: {
+            struct SlyzNotifyDraft *d =
+                slyz_notify_draft(g_ndrafts, (int)rt_args_i(args, argc, 0));
+            if (!d) { slyz_ret_int(ret, -1); return 0; }
+            if (!slyz_notify_ready(d)) {
+                slyz_notify_release(d);
+                slyz_ret_int(ret, -1);
+                return 0;
+            }
+            int nid = rt_notify_push(&d->req);
+            slyz_notify_release(d);
+            slyz_ret_int(ret, (int64_t)nid);
+            return 0;
+        }
+
+        case SLE_SYS_NOTIFY_HOOK:
+            /* v2 命令行宿主没有事件队列，绑定请求如实拒绝。 */
+            slyz_ret_int(ret, -1);
+            return 0;
+
+        case SLE_SYS_NOTIFY_CANCEL:
+        case SLE_SYS_NOTIFY_REMOVE:
+            slyz_ret_int(ret, (int64_t)rt_notify_drop(
+                              (uint32_t)rt_args_i(args, argc, 0)));
+            return 0;
+
+        case SLE_SYS_NOTIFY_COUNT:
+            slyz_ret_int(ret, (int64_t)g_notify_n);
+            return 0;
+
+        case SLE_SYS_NOTIFY_READ: {
+            struct RtNotifyRec *r =
+                rt_notify_find((uint32_t)rt_args_i(args, argc, 0));
+            if (!r) { slyz_ret_int(ret, 0); return 0; }
+            r->read = 1;
+            slyz_ret_int(ret, 1);
+            return 0;
+        }
+
+        case SLE_SYS_NOTIFY_LIST: {
+            int idx = (int)rt_args_i(args, argc, 0);
+            if (idx < 0 || idx >= g_notify_n) { slyz_ret_nil(ret); return 0; }
+            struct RtNotifyRec *r = &g_notify[g_notify_n - 1 - idx];
+
+            if (!slyz_ret_arr(vm, ret, SLE_NOTIFY_FIELDS)) return -1;
+            struct SlyzVal v;
+            v.type = SLYZ_T_INT;
+            v.aux = 0;
+            v.u.i = (int64_t)r->id;
+            slyz_arr_set(vm, ret, SLE_NOTIFY_F_ID, v);
+            v.u.i = (int64_t)r->buttons;
+            slyz_arr_set(vm, ret, SLE_NOTIFY_F_BUTTONS, v);
+            v.u.i = (int64_t)r->read;
+            slyz_arr_set(vm, ret, SLE_NOTIFY_F_READ, v);
+            v.u.i = (int64_t)r->delivery;
+            slyz_arr_set(vm, ret, SLE_NOTIFY_F_DELIVERY, v);
+
+            struct SlyzVal s;
+            if (slyz_ret_str(vm, &s, r->app, -1)) {
+                slyz_arr_set(vm, ret, SLE_NOTIFY_F_APP, s);
+                slyz_val_release(vm, s);
+            }
+            if (slyz_ret_str(vm, &s, r->title, -1)) {
+                slyz_arr_set(vm, ret, SLE_NOTIFY_F_TITLE, s);
+                slyz_val_release(vm, s);
+            }
+            if (slyz_ret_str(vm, &s, r->body, -1)) {
+                slyz_arr_set(vm, ret, SLE_NOTIFY_F_BODY, s);
+                slyz_val_release(vm, s);
+            }
+            return 0;
+        }
+
+        case SLE_SYS_NOTIFY_PENDING:
+            slyz_ret_nil(ret);
+            return 0;
+
+        case SLE_SYS_NOTIFY_LAUNCH:
+            if (!slyz_ret_str(vm, ret, "", 0)) return -1;
+            return 0;
 
         case SLE_SYS_FS_WRITE: {
             const char *path = arg_text(args, argc, 0, 0);

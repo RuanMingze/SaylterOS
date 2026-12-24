@@ -123,6 +123,27 @@ static const BuiltinDef g_builtins[] = {
     /* 终端行输入：TTY 返回用户输入，GUI 返回空字符串 */
     { "input",          SLE_SYS_INPUT,       1 },
 
+    /* 通知（T2）：与 v3 编译器登记同一套名字。
+     * v2 镜像走的是栈式解释器，宿主实现见 tools/slyzc/slyzrt_host.c；
+     * 内核态/命令行态各自提供能力，但脚本源码两边通用。 */
+    { "notify.begin",    SLE_SYS_NOTIFY_BEGIN,    0 },
+    { "notify.title",    SLE_SYS_NOTIFY_TITLE,    2 },
+    { "notify.body",     SLE_SYS_NOTIFY_BODY,     2 },
+    { "notify.icon",     SLE_SYS_NOTIFY_ICON,     2 },
+    { "notify.image",    SLE_SYS_NOTIFY_IMAGE,    2 },
+    { "notify.button",   SLE_SYS_NOTIFY_BUTTON,   2 },
+    { "notify.delivery", SLE_SYS_NOTIFY_DELIVERY, 2 },
+    { "notify.ttl",      SLE_SYS_NOTIFY_TTL,      2 },
+    { "notify.send",     SLE_SYS_NOTIFY_SEND,     1 },
+    { "notify.hook",     SLE_SYS_NOTIFY_HOOK,     1 },
+    { "notify.cancel",   SLE_SYS_NOTIFY_CANCEL,   1 },
+    { "notify.list",     SLE_SYS_NOTIFY_LIST,     1 },
+    { "notify.count",    SLE_SYS_NOTIFY_COUNT,    0 },
+    { "notify.read",     SLE_SYS_NOTIFY_READ,     1 },
+    { "notify.remove",   SLE_SYS_NOTIFY_REMOVE,   1 },
+    { "notify.pending",  SLE_SYS_NOTIFY_PENDING,  0 },
+    { "notify.launch",   SLE_SYS_NOTIFY_LAUNCH,   0 },
+
     /* 媒体与音频 */
     { "media.request",  SLE_SYS_MEDIA_REQ,   0 },
     { "audio.play",     SLE_SYS_AUDIO_PLAY,  1 },

@@ -396,6 +396,10 @@ int slyz_arr_set(struct SlyzVm *vm, struct SlyzVal *arr, int index, struct SlyzV
     return 1;
 }
 
+void slyz_val_release(struct SlyzVm *vm, struct SlyzVal v) {
+    val_release(vm, v);
+}
+
 /* ---------- 数组扩容 ---------- */
 
 static int arr_reserve(struct SlyzVm *vm, struct SlyzVal arr, uint32_t need) {

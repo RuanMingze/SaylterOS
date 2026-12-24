@@ -1022,6 +1022,10 @@ int slyz3_arr_set(struct Slyz3Vm *vm, struct SlyzVal *arr, int index,
     return 1;
 }
 
+void slyz3_val_release(struct Slyz3Vm *vm, struct SlyzVal v) {
+    v_release(vm, v);
+}
+
 /* ============================================================
  * 解释器
  * ============================================================ */

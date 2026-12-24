@@ -38,6 +38,7 @@
 #include "vbe.h"
 #include "svc_proto.h"
 #include "gui_pe.h"
+#include "slyz_ring3.h"
 #include "sgds.h"
 #include "gpu.h"
 #include "task.h"
@@ -2193,7 +2194,11 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
 
         /* 一帧的脏矩形一次性聚合提交：cmpd 每次最多给 64 个矩形，
          * 逐条提交会让每条都吃一次宿主往返延迟，这里必须批处理。
-         * 批处理窗口之外的行为完全不变（见 gpu.h 的说明）。 */
+         * 批处理窗口之外的行为完全不变（见 gpu.h 的说明）。
+         *
+         * 提交用异步：宿主往返与下一帧的渲染/输入处理重叠，调用方
+         * 不必在系统调用里等设备。队列保序，下一次提交之前会自动
+         * 确认上一批已完成（见 virtio_gpu.c 的 vgpu_submit_guard）。 */
         gpu_batch_begin();
         for (uint32_t i = 0; i < (uint32_t)count; i++) {
             const int32_t *r = &rects[i * 4u];
@@ -2201,7 +2206,7 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
             vbe_swap_rect((uint16_t)r[0], (uint16_t)r[1],
                           (uint16_t)r[2], (uint16_t)r[3]);
         }
-        gpu_batch_end();
+        gpu_batch_end_async();
         f->rax = 0;
         break;
     }
@@ -2246,10 +2251,263 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
         f->rax = (uint64_t)gui_pe_sys_text(p, f->rdi);
         break;
 
+    /* ---- SLYZ v3 ring3 运行时 ----
+     * 解释器在应用进程里（slyzrun），这里是宿主侧的全部入口。
+     * 每个 case 只做参数搬运与能力检查，语义实现都在 slyz_ring3.c，
+     * 避免"内核里一份、用户态库里一份"的双实现。 */
+    case SYS_SLYZ_TEXT_OUT:
+        f->rax = (uint64_t)slyz_r3_sys_text_out(p, f->rdi, f->rsi, f->rdx);
+        break;
+
+    case SYS_SLYZ_WIN_OPEN:
+        f->rax = (uint64_t)slyz_r3_sys_win_open(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_WIN_STATE:
+        f->rax = (uint64_t)slyz_r3_sys_win_state(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_WIN_TITLE:
+        f->rax = (uint64_t)slyz_r3_sys_win_title(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_WIN_CLOSE:
+        f->rax = (uint64_t)slyz_r3_sys_win_close(p);
+        break;
+
+    case SYS_SLYZ_SURFACE:
+        f->rax = (uint64_t)slyz_r3_sys_surface(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_COMMIT:
+        f->rax = (uint64_t)slyz_r3_sys_commit(p, f->rdi, f->rsi,
+                                              f->rdx, f->r10);
+        break;
+
+    case SYS_SLYZ_TEXT_DRAW:
+        f->rax = (uint64_t)slyz_r3_sys_text_draw(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_EVENT:
+        f->rax = (uint64_t)slyz_r3_sys_event(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_FLUSH:
+        f->rax = (uint64_t)slyz_r3_sys_flush(p);
+        break;
+
+    case SYS_SLYZ_IMG_LOAD:
+        f->rax = (uint64_t)slyz_r3_sys_img_load(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_IMG_INFO:
+        f->rax = (uint64_t)slyz_r3_sys_img_info(p, f->rdi, f->rsi, f->rdx);
+        break;
+
+    case SYS_SLYZ_IMG_DRAW:
+        f->rax = (uint64_t)slyz_r3_sys_img_draw(p, f->rdi, f->rsi,
+                                                f->rdx, f->r10, f->r8);
+        break;
+
+    case SYS_SLYZ_IMG_FREE:
+        f->rax = (uint64_t)slyz_r3_sys_img_free(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_CFG_GET:
+        f->rax = (uint64_t)slyz_r3_sys_cfg_get(p, f->rdi, f->rsi,
+                                               f->rdx, f->r10);
+        break;
+
+    case SYS_SLYZ_THEME_GET:
+        f->rax = (uint64_t)slyz_r3_sys_theme_get(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_CFG_SET:
+        f->rax = (uint64_t)slyz_r3_sys_cfg_set(p, f->rdi, f->rsi,
+                                               f->rdx, f->r10);
+        break;
+
+    case SYS_SLYZ_CFG_KEYS:
+        f->rax = (uint64_t)slyz_r3_sys_cfg_keys(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_TIME_NOW:
+        f->rax = (uint64_t)slyz_r3_sys_time_now(p);
+        break;
+
+    case SYS_SLYZ_TIME_LOCAL:
+        f->rax = (uint64_t)slyz_r3_sys_time_local(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_TIME_TEXT:
+        f->rax = (uint64_t)slyz_r3_sys_time_text(p, f->rdi, f->rsi, f->rdx);
+        break;
+
+    case SYS_SLYZ_AUDIO_PLAY:
+        f->rax = (uint64_t)slyz_r3_sys_audio_play(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_AUDIO_STOP:
+        f->rax = (uint64_t)slyz_r3_sys_audio_stop(p);
+        break;
+
+    case SYS_SLYZ_AUDIO_PAUSE:
+        f->rax = (uint64_t)slyz_r3_sys_audio_pause(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_AUDIO_QUERY:
+        f->rax = (uint64_t)slyz_r3_sys_audio_query(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_AUDIO_VOLUME:
+        f->rax = (uint64_t)slyz_r3_sys_audio_volume(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_UI_MARKUP:
+        f->rax = (uint64_t)slyz_r3_sys_ui_markup(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_UI_STYLE:
+        f->rax = (uint64_t)slyz_r3_sys_ui_style(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_UI_PRESENT:
+        f->rax = (uint64_t)slyz_r3_sys_ui_present(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_UI_SET:
+        f->rax = (uint64_t)slyz_r3_sys_ui_set(p, f->rdi, f->rsi,
+                                              f->rdx, f->r10);
+        break;
+
+    case SYS_SLYZ_UI_GET:
+        f->rax = (uint64_t)slyz_r3_sys_ui_get(p, f->rdi, f->rsi,
+                                              f->rdx, f->r10);
+        break;
+
+    case SYS_SLYZ_UI_SHOW:
+        f->rax = (uint64_t)slyz_r3_sys_ui_show(p, f->rdi, f->rsi, f->rdx);
+        break;
+
+    case SYS_SLYZ_UI_VALUE:
+        f->rax = (uint64_t)slyz_r3_sys_ui_value(p, f->rdi, f->rsi, f->rdx);
+        break;
+
+    case SYS_SLYZ_INFO:
+        f->rax = (uint64_t)slyz_r3_sys_info(p, f->rdi);
+        break;
+
+    /* ---- 通知系统（T2） ----
+     * 四个号与 Slyz API 的 send / cancel / list / action 一一对应。
+     * 参数与校验全在 slyz_ring3.c，这里只做转发，不复制任何语义：
+     * 同一份校验写两遍，早晚会有一边忘改。 */
+    case SYS_SLYZ_NOTIFY_SEND:
+        f->rax = (uint64_t)slyz_r3_sys_notify_send(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_NOTIFY_CANCEL:
+        f->rax = (uint64_t)slyz_r3_sys_notify_cancel(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_NOTIFY_LIST:
+        f->rax = (uint64_t)slyz_r3_sys_notify_list(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_NOTIFY_ACTION:
+        f->rax = (uint64_t)slyz_r3_sys_notify_action(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_NOTIFY_COUNT:
+        f->rax = (uint64_t)slyz_r3_sys_notify_count(p);
+        break;
+
+    case SYS_SLYZ_NOTIFY_READ:
+        f->rax = (uint64_t)slyz_r3_sys_notify_read(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_NOTIFY_REMOVE:
+        f->rax = (uint64_t)slyz_r3_sys_notify_remove(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_FAULT:
+        f->rax = (uint64_t)slyz_r3_sys_fault(p, f->rdi);
+        break;
+
+    case SYS_SLYZ_EXEC:
+        f->rax = (uint64_t)slyz_r3_sys_exec(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_OPEN:
+        f->rax = (uint64_t)slyz_r3_sys_open(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_BEEP:
+        f->rax = (uint64_t)slyz_r3_sys_beep(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_PROC:
+        f->rax = (uint64_t)slyz_r3_sys_proc(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_FS_READ:
+        f->rax = (uint64_t)slyz_r3_sys_fs_read(p, f->rdi, f->rsi,
+                                               f->rdx, f->r10);
+        break;
+
+    case SYS_SLYZ_FS_WRITE:
+        f->rax = (uint64_t)slyz_r3_sys_fs_write(p, f->rdi, f->rsi,
+                                                f->rdx, f->r10);
+        break;
+
+    case SYS_SLYZ_FS_EXISTS:
+        f->rax = (uint64_t)slyz_r3_sys_fs_exists(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_FS_LIST:
+        f->rax = (uint64_t)slyz_r3_sys_fs_list(p, f->rdi, f->rsi,
+                                               f->rdx, f->r10, 0);
+        break;
+
+    case SYS_SLYZ_FS_ENTRIES:
+        f->rax = (uint64_t)slyz_r3_sys_fs_list(p, f->rdi, f->rsi,
+                                               f->rdx, f->r10, 1);
+        break;
+
+    case SYS_SLYZ_FS_REMOVE:
+        f->rax = (uint64_t)slyz_r3_sys_fs_remove(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_FS_MKDIR:
+        f->rax = (uint64_t)slyz_r3_sys_fs_mkdir(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_FS_RMDIR:
+        f->rax = (uint64_t)slyz_r3_sys_fs_rmdir(p, f->rdi, f->rsi);
+        break;
+
+    case SYS_SLYZ_FS_COPY:
+        f->rax = (uint64_t)slyz_r3_sys_fs_copy(p, f->rdi, f->rsi,
+                                               f->rdx, f->r10);
+        break;
+
+    case SYS_SLYZ_FS_MOVE:
+        f->rax = (uint64_t)slyz_r3_sys_fs_move(p, f->rdi, f->rsi,
+                                               f->rdx, f->r10);
+        break;
+
+    case SYS_SLYZ_FS_STAT:
+        f->rax = (uint64_t)slyz_r3_sys_fs_stat(p, f->rdi, f->rsi, f->rdx);
+        break;
+
+    case SYS_SLYZ_IMG_DRAW_CIRCLE:
+        f->rax = (uint64_t)slyz_r3_sys_img_draw_circle(p, f->rdi, f->rsi,
+                                                       f->rdx, f->r10);
+        break;
+
     /* ---- SGDS：Saylter Graphics Display Subsystem ----
      * ABI 见 src/include/sgds.h，规格见 docs/sgds.md。
-     * 骨架阶段只有 48 / 61 / 62 落到实处，其余号段一律 EIO：
-     * 返回成功却什么都不做，会让 libsgds 的每条判断都失去意义。 */
+     * 48..62 全部落地：查询/状态/复位走快照与后端操作，49..60 走
+     * 提交路径门面（下面）。 */
     case SYS_SGDS_QUERY: {
         struct sgds_query q;
 
@@ -2295,23 +2553,213 @@ uint64_t syscall_dispatch(struct SysFrame *f) {
         f->rax = (uint64_t)(int64_t)sgds_reset((uint32_t)f->rdi, (uint32_t)f->rsi);
         break;
 
-    case SYS_SGDS_DEVICE_OPEN:
-    case SYS_SGDS_DEVICE_CLOSE:
-    case SYS_SGDS_CONTEXT_CREATE:
-    case SYS_SGDS_CONTEXT_DESTROY:
-    case SYS_SGDS_ALLOC:
-    case SYS_SGDS_FREE:
-    case SYS_SGDS_QUEUE_CREATE:
-    case SYS_SGDS_QUEUE_DESTROY:
-    case SYS_SGDS_SUBMIT:
-    case SYS_SGDS_FENCE_WAIT:
-    case SYS_SGDS_SCANOUT_BIND:
-    case SYS_SGDS_FLIP:
-        /* 未实现的号段统一 EIO。先查能力位再回 EIO 没有意义：
-         * 现在无论调用方是谁都拿不到服务，把 EPERM 排在前面只会
-         * 让调试者误以为"提权就能用"。 */
-        f->rax = (uint64_t)(int64_t)SAYLTER_EIO;
+    /* ---- SGDS 提交路径门面 ----
+     * 每个分支都只做三件事：把用户态结构体拷进内核栈、校验 size 与
+     * 保留字段、把带出参的结构体整体写回。真正的语义校验在
+     * sgds_core.c 里，内核内置客户端走的是同一套函数——两套语义是
+     * bug 温床，这里绝不复述一遍。 */
+    case SYS_SGDS_DEVICE_OPEN: {
+        struct sgds_device_open req;
+        int32_t rc;
+
+        if (!p || !(p->caps & SAYLTER_CAP_GPU)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        if (user_read_buf(p, f->rdi, (char *)&req, (int)sizeof(req)) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        rc = sgds_device_open(&req);
+        if (rc == 0 &&
+            user_write_buf(p, f->rdi, (const char *)&req, (int)sizeof(req)) != 0) {
+            rc = SAYLTER_EINVAL;
+        }
+        f->rax = (uint64_t)(int64_t)rc;
         break;
+    }
+
+    case SYS_SGDS_DEVICE_CLOSE:
+        if (!p || !(p->caps & SAYLTER_CAP_GPU)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        f->rax = (uint64_t)(int64_t)sgds_device_close((sgds_handle_t)f->rdi);
+        break;
+
+    case SYS_SGDS_CONTEXT_CREATE: {
+        struct sgds_context_desc req;
+        int32_t rc;
+
+        if (!p || !(p->caps & SAYLTER_CAP_GPU)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        if (user_read_buf(p, f->rdi, (char *)&req, (int)sizeof(req)) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        rc = sgds_context_create(&req);
+        if (rc == 0 &&
+            user_write_buf(p, f->rdi, (const char *)&req, (int)sizeof(req)) != 0) {
+            rc = SAYLTER_EINVAL;
+        }
+        f->rax = (uint64_t)(int64_t)rc;
+        break;
+    }
+
+    case SYS_SGDS_CONTEXT_DESTROY:
+        if (!p || !(p->caps & SAYLTER_CAP_GPU)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        f->rax = (uint64_t)(int64_t)sgds_context_destroy((sgds_handle_t)f->rdi);
+        break;
+
+    case SYS_SGDS_ALLOC: {
+        struct sgds_alloc_desc req;
+        int32_t rc;
+
+        if (!p || !(p->caps & SAYLTER_CAP_GPU)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        if (user_read_buf(p, f->rdi, (char *)&req, (int)sizeof(req)) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        rc = sgds_alloc(&req);
+        if (rc == 0 &&
+            user_write_buf(p, f->rdi, (const char *)&req, (int)sizeof(req)) != 0) {
+            rc = SAYLTER_EINVAL;
+        }
+        f->rax = (uint64_t)(int64_t)rc;
+        break;
+    }
+
+    case SYS_SGDS_FREE:
+        if (!p || !(p->caps & SAYLTER_CAP_GPU)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        f->rax = (uint64_t)(int64_t)sgds_free((sgds_handle_t)f->rdi);
+        break;
+
+    case SYS_SGDS_QUEUE_CREATE: {
+        struct sgds_queue_desc req;
+        int32_t rc;
+
+        if (!p || !(p->caps & SAYLTER_CAP_GPU)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        if (user_read_buf(p, f->rdi, (char *)&req, (int)sizeof(req)) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        rc = sgds_queue_create(&req);
+        if (rc == 0 &&
+            user_write_buf(p, f->rdi, (const char *)&req, (int)sizeof(req)) != 0) {
+            rc = SAYLTER_EINVAL;
+        }
+        f->rax = (uint64_t)(int64_t)rc;
+        break;
+    }
+
+    case SYS_SGDS_QUEUE_DESTROY:
+        if (!p || !(p->caps & SAYLTER_CAP_GPU)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        f->rax = (uint64_t)(int64_t)sgds_queue_destroy((sgds_handle_t)f->rdi);
+        break;
+
+    case SYS_SGDS_SUBMIT: {
+        struct sgds_submit req;
+        int32_t rc;
+
+        if (!p || !(p->caps & SAYLTER_CAP_GPU)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        if (user_read_buf(p, f->rdi, (char *)&req, (int)sizeof(req)) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        rc = sgds_submit(&req);
+        if (rc == 0 &&
+            user_write_buf(p, f->rdi, (const char *)&req, (int)sizeof(req)) != 0) {
+            rc = SAYLTER_EINVAL;
+        }
+        /* 成功时返回围栏值本身：libsgds 直接拿它去等，不必再读一次
+         * 结构体。围栏从 1 开始，0 永远表示"没有围栏"。 */
+        f->rax = (rc == 0) ? (uint64_t)req.fence_out64 : (uint64_t)(int64_t)rc;
+        break;
+    }
+
+    case SYS_SGDS_FENCE_WAIT: {
+        struct sgds_fence_wait req;
+        int32_t rc;
+
+        if (!p || !(p->caps & SAYLTER_CAP_GPU)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        if (user_read_buf(p, f->rdi, (char *)&req, (int)sizeof(req)) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        rc = sgds_fence_wait(&req);
+        if (rc == 0 &&
+            user_write_buf(p, f->rdi, (const char *)&req, (int)sizeof(req)) != 0) {
+            rc = SAYLTER_EINVAL;
+        }
+        f->rax = (uint64_t)(int64_t)rc;
+        break;
+    }
+
+    case SYS_SGDS_SCANOUT_BIND: {
+        struct sgds_scanout_bind req;
+        int32_t rc;
+
+        if (!p || !(p->caps & SAYLTER_CAP_GPU)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        /* 改扫描输出等于抢屏幕：普通图形程序不该有这个权力。 */
+        if (!(p->caps & SAYLTER_CAP_ADMIN)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        if (user_read_buf(p, f->rdi, (char *)&req, (int)sizeof(req)) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        rc = sgds_scanout_bind(&req);
+        f->rax = (uint64_t)(int64_t)rc;
+        break;
+    }
+
+    case SYS_SGDS_FLIP: {
+        struct sgds_flip req;
+        int32_t rc;
+
+        if (!p || !(p->caps & SAYLTER_CAP_GPU)) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EPERM;
+            break;
+        }
+        if (user_read_buf(p, f->rdi, (char *)&req, (int)sizeof(req)) != 0) {
+            f->rax = (uint64_t)(int64_t)SAYLTER_EINVAL;
+            break;
+        }
+        rc = sgds_flip(&req);
+        if (rc == 0 &&
+            user_write_buf(p, f->rdi, (const char *)&req, (int)sizeof(req)) != 0) {
+            rc = SAYLTER_EINVAL;
+        }
+        f->rax = (uint64_t)(int64_t)rc;
+        break;
+    }
 
     default:
         f->rax = (uint64_t)-1;

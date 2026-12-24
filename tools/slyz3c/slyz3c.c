@@ -27,6 +27,17 @@
 #include "slyz3.h"
 #include "slyz3_lsp.h"
 
+/* 通知按钮事件类型。值的唯一权威来源是
+ * src/include/saylter_syscall.h 的 SAYLTER_GUI_EV_NOTIFY。
+ *
+ * 这里不 include 那个头：Windows 的 <sys/stat.h> 会定义 SYS_OPEN /
+ * SYS_READ / SYS_CLOSE 等宏，而 saylter_syscall.h 用的是 enum，
+ * 宏展开会把枚举成员名替换成数字，编译器直接编不过。为一个立即数
+ * 去 undef 十几个平台宏，比在这里写一个常量更容易出错。
+ * 改 ABI 时两边一起改；内核侧有 SAYLTER_GUI_EV_NOTIFY 的编译期
+ * 使用者（slyz_ring3.c），漏改那边会立刻报错。 */
+#define SLYZ3C_EV_NOTIFY 10
+
 /* ============================================================
  * 词法
  * ============================================================ */
@@ -536,6 +547,12 @@ typedef struct {
 
     int uses_gui;
     int main_index;
+
+    /* notify.hook(handler) 绑定的通知回调函数索引；-1 = 没绑定。
+     * 主循环会为它生成一个 SAYLTER_GUI_EV_NOTIFY 分支：
+     * 按钮点击由内核直接推进事件队列，解释器把事件分发给这个函数，
+     * 脚本完全不需要写轮询。 */
+    int notify_fn;
 } Compiler;
 
 static Compiler g_cc;
@@ -1451,6 +1468,29 @@ static const CallDef g_calls[] = {
     { "ui.theme", SLE_SYS_THEME_GET, 1 },
     { "input", SLE_SYS_INPUT, 1 },
 
+    /* 通知系统（T2）。语言层是分步构建式：begin 开草稿，逐字段填，
+     * 最后 send 提交。notify.hook(handler) 的 handler 会被编译器
+     * 编译成函数索引：宿主据此告诉内核"点击时把事件推给谁"，
+     * 编译器同时把该函数登记进主循环的 NOTIFY 分支，实现真正的
+     * 事件直达，而不是让脚本自己轮询。 */
+    { "notify.begin", SLE_SYS_NOTIFY_BEGIN, 0 },
+    { "notify.title", SLE_SYS_NOTIFY_TITLE, 2 },
+    { "notify.body", SLE_SYS_NOTIFY_BODY, 2 },
+    { "notify.icon", SLE_SYS_NOTIFY_ICON, 2 },
+    { "notify.image", SLE_SYS_NOTIFY_IMAGE, 2 },
+    { "notify.button", SLE_SYS_NOTIFY_BUTTON, 2 },
+    { "notify.delivery", SLE_SYS_NOTIFY_DELIVERY, 2 },
+    { "notify.ttl", SLE_SYS_NOTIFY_TTL, 2 },
+    { "notify.send", SLE_SYS_NOTIFY_SEND, 1 },
+    { "notify.hook", SLE_SYS_NOTIFY_HOOK, 1 },
+    { "notify.cancel", SLE_SYS_NOTIFY_CANCEL, 1 },
+    { "notify.list", SLE_SYS_NOTIFY_LIST, 1 },
+    { "notify.count", SLE_SYS_NOTIFY_COUNT, 0 },
+    { "notify.read", SLE_SYS_NOTIFY_READ, 1 },
+    { "notify.remove", SLE_SYS_NOTIFY_REMOVE, 1 },
+    { "notify.pending", SLE_SYS_NOTIFY_PENDING, 0 },
+    { "notify.launch", SLE_SYS_NOTIFY_LAUNCH, 0 },
+
     /* TTY 版 Slyz3 应用的宿主能力（宿主实现见 slyz3_tty.c）：
      * 屏幕控制、结构化按键事件、诊断命令透传。不登记的话这些
      * 名字会被当作未定义函数，编译直接失败。 */
@@ -1858,6 +1898,35 @@ static int gen_call(Expr *e, Expr *callee) {
                 die_at(e->line, e->col, "'%s' expects %d argument(s), got %d",
                        full, cd->argc, e->count);
             }
+
+            /* notify.hook(handler)：参数是函数名，不是值。
+             *
+             * 语言里没有"函数值"，所以这里在编译期把 handler 解析成
+             * 函数索引，生成一条 LOADI 交给宿主；同时把它记进
+             * g_cc.notify_fn，主循环会为这个索引生成 NOTIFY 事件分支。
+             * 两件事必须同时做：
+             *   - 只告诉宿主，脚本收不到事件（事件注入没人接）；
+             *   - 只生成主循环分支，宿主不知道 hook 索引，send 时带
+             *     0xFFFFFFFF，内核根本不会注入事件。 */
+            if (cd->id == SLE_SYS_NOTIFY_HOOK && e->count == 1 &&
+                e->list[0]->kind == E_IDENT) {
+                int fn = find_func(e->list[0]->name);
+                if (fn < 0) {
+                    die_at(e->line, e->col,
+                           "notify.hook: unknown handler '%s'",
+                           e->list[0]->name);
+                }
+                g_cc.notify_fn = fn;
+
+                int base = g_gen.next_reg;
+                alloc_reg();
+                emit(S3_LOADI, (uint8_t)base, 0, 0, (uint32_t)fn);
+                uint32_t imm = ((uint32_t)cd->id << 16) | 1u;
+                emit(S3_SYS, (uint8_t)base, (uint8_t)base, 0, imm);
+                free_to(base + 1);
+                return base;
+            }
+
             int base = g_gen.next_reg;
             for (int i = 0; i < e->count; i++) alloc_reg();
             for (int i = 0; i < e->count; i++) {
@@ -2196,6 +2265,33 @@ static void compile_main(void) {
         emit(S3_IDXGET, (uint8_t)arg, (uint8_t)ev, (uint8_t)idx1, 0);
         emit(S3_CALL, (uint8_t)key_fn, (uint8_t)arg, 0, 1u);
         patch_jump(skip, g_cc.code_len);
+    }
+
+    /* 通知按钮点击：内核把 SAYLTER_GUI_EV_NOTIFY 推进事件队列，
+     * 这里直接分发到 notify.hook 绑定的函数。
+     *
+     * 这是"完整 Hook"的另一半：宿主只负责把回调索引告诉内核，
+     * 真正把事件变成函数调用的是这段生成代码。脚本里没有一行
+     * 事件轮询，按钮点下去处理函数就跑了。 */
+    if (g_cc.notify_fn >= 0) {
+        int c10 = alloc_reg();
+        emit(S3_LOADI, (uint8_t)c10, 0, 0, (uint32_t)SLYZ3C_EV_NOTIFY);
+        int eqn = alloc_reg();
+        emit(S3_EQ, (uint8_t)eqn, (uint8_t)typ, (uint8_t)c10, 0);
+        uint32_t skipn = emit_jump(S3_JZ, (uint8_t)eqn, 0);
+
+        /* S3_CALL 的参数必须连续：base = 通知 id，base+1 = 按钮索引。 */
+        int base = g_gen.next_reg;
+        alloc_reg();
+        alloc_reg();
+        int ni = alloc_reg();
+        emit(S3_LOADI, (uint8_t)ni, 0, 0, 1u);
+        emit(S3_IDXGET, (uint8_t)base, (uint8_t)ev, (uint8_t)ni, 0);
+        int nj = alloc_reg();
+        emit(S3_LOADI, (uint8_t)nj, 0, 0, 2u);
+        emit(S3_IDXGET, (uint8_t)(base + 1), (uint8_t)ev, (uint8_t)nj, 0);
+        emit(S3_CALL, (uint8_t)g_cc.notify_fn, (uint8_t)base, 0, 2u);
+        patch_jump(skipn, g_cc.code_len);
     }
 
     {
@@ -3308,6 +3404,7 @@ int slyz3_analyze_source(const char *path, const char *src, int len,
     if (!src || len <= 0 || !out || max <= 0) return 0;
 
     memset(&g_cc, 0, sizeof(g_cc));
+    g_cc.notify_fn = -1;
     g_path = (path && path[0]) ? path : "?";
     g_cc.path = g_path;
     g_cc.src = (char *)src;
@@ -3593,6 +3690,7 @@ int main(int argc, char **argv) {
     }
 
     memset(&g_cc, 0, sizeof(g_cc));
+    g_cc.notify_fn = -1;
     g_path = argv[2];
     g_cc.path = argv[2];
 

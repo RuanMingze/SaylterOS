@@ -200,4 +200,9 @@ int  slyz3_ret_arr(struct Slyz3Vm *vm, struct SlyzVal *ret, int count);
 int  slyz3_arr_set(struct Slyz3Vm *vm, struct SlyzVal *arr, int index,
                    struct SlyzVal value);
 
+/* 释放宿主临时构造的值（例如 slyz3_ret_str 的结果）。
+ * slyz3_arr_set 内部会 retain，所以"构造 → 塞进数组 → 释放"
+ * 必须成对出现；少一次释放，每帧就在漏一份字符串。 */
+void slyz3_val_release(struct Slyz3Vm *vm, struct SlyzVal v);
+
 #endif /* SLYZ3_H */

@@ -32,6 +32,8 @@
 #include "slyzfs_part.h"
 #include "saylter_version.h"
 #include "shell.h"
+#include "notification.h"
+#include "slyz_notify.h"
 
 #define TTY3_PATH_MAX   512
 #define TTY3_READ_MAX   (1024 * 1024)
@@ -110,6 +112,10 @@ static int64_t arg_int(struct SlyzVal *args, uint16_t argc, int i) {
     if (!args || i < 0 || i >= argc) return 0;
     return slyz_val_int(&args[i]);
 }
+
+/* 内核 TTY 宿主的通知草稿。放 .bss 而不是每次分配：
+ * 草稿只是几个定长结构，脚本一轮里可能连续开好几个。 */
+static struct SlyzNotifyDraft g_tty_drafts[SLYZ_NOTIFY_DRAFT_MAX];
 
 /* 把值渲染成文本后写到终端；字符串直接原样输出，避免引号。 */
 static void print_value(struct Slyz3Vm *vm, struct SlyzVal *v) {
@@ -521,6 +527,173 @@ static int tty3_sys(struct Slyz3Vm *vm, uint16_t id,
             if (!slyz3_ret_str(vm, ret, line, t3_strlen(line))) return -1;
             return 0;
         }
+
+        /* ---------------- 通知（T2） ----------------
+         * 终端宿主和图形宿主共用同一套通知子系统：脚本可能是从
+         * TTY 里跑起来的，但它发的通知照样应该在图形会话里弹出来。
+         * 身份固定写 "slyztty"：内核宿主没有独立进程名，
+         * 而通知的应用名要用来分组，不能留空。
+         */
+        case SLE_SYS_NOTIFY_BEGIN:
+            slyz_ret_int(ret, (int64_t)slyz_notify_begin(g_tty_drafts));
+            return 0;
+
+        case SLE_SYS_NOTIFY_TITLE:
+        case SLE_SYS_NOTIFY_BODY:
+        case SLE_SYS_NOTIFY_ICON:
+        case SLE_SYS_NOTIFY_IMAGE: {
+            struct SlyzNotifyDraft *d =
+                slyz_notify_draft(g_tty_drafts, (int)arg_int(args, argc, 0));
+            int len = 0;
+            const char *s = arg_str(args, argc, 1, &len);
+            if (!d || !s) { slyz_ret_int(ret, -1); return 0; }
+
+            char *dst = d->req.title;
+            int cap = SAYLTER_NOTIFY_TITLE_MAX;
+            if (id == SLE_SYS_NOTIFY_BODY) {
+                dst = d->req.body;
+                cap = SAYLTER_NOTIFY_BODY_MAX;
+            } else if (id == SLE_SYS_NOTIFY_ICON) {
+                dst = d->req.icon;
+                cap = SAYLTER_NOTIFY_ICON_MAX;
+            } else if (id == SLE_SYS_NOTIFY_IMAGE) {
+                dst = d->req.image;
+                cap = SAYLTER_NOTIFY_IMAGE_MAX;
+            }
+            slyz_ret_int(ret, slyz_notify_set(dst, cap, s, len) == 0 ? 0 : -1);
+            return 0;
+        }
+
+        case SLE_SYS_NOTIFY_BUTTON: {
+            struct SlyzNotifyDraft *d =
+                slyz_notify_draft(g_tty_drafts, (int)arg_int(args, argc, 0));
+            int len = 0;
+            const char *s = arg_str(args, argc, 1, &len);
+            if (!d || !s) { slyz_ret_int(ret, -1); return 0; }
+            slyz_ret_int(ret, (int64_t)slyz_notify_add_button(d, s, len));
+            return 0;
+        }
+
+        case SLE_SYS_NOTIFY_DELIVERY: {
+            struct SlyzNotifyDraft *d =
+                slyz_notify_draft(g_tty_drafts, (int)arg_int(args, argc, 0));
+            if (!d) { slyz_ret_int(ret, -1); return 0; }
+            slyz_ret_int(ret, (int64_t)slyz_notify_set_delivery(
+                              d, (int)arg_int(args, argc, 1)));
+            return 0;
+        }
+
+        case SLE_SYS_NOTIFY_TTL: {
+            struct SlyzNotifyDraft *d =
+                slyz_notify_draft(g_tty_drafts, (int)arg_int(args, argc, 0));
+            if (!d) { slyz_ret_int(ret, -1); return 0; }
+            slyz_ret_int(ret, (int64_t)slyz_notify_set_ttl(
+                              d, arg_int(args, argc, 1)));
+            return 0;
+        }
+
+        case SLE_SYS_NOTIFY_SEND: {
+            struct SlyzNotifyDraft *d =
+                slyz_notify_draft(g_tty_drafts, (int)arg_int(args, argc, 0));
+            if (!d) { slyz_ret_int(ret, -1); return 0; }
+            if (!slyz_notify_ready(d)) {
+                slyz_notify_release(d);
+                slyz_ret_int(ret, -1);
+                return 0;
+            }
+            /* pid = 0：内核宿主不是一个可以接收事件回投的进程，
+             * 按钮点击只能按 delivery 落队列或拉起应用。 */
+            int nid = notification_send("slyztty", 0, &d->req, d->req.hook_func);
+            slyz_notify_release(d);
+            slyz_ret_int(ret, (int64_t)nid);
+            return 0;
+        }
+
+        case SLE_SYS_NOTIFY_HOOK:
+            /* 内核宿主没有事件循环可回调，绑定请求如实拒绝，
+             * 不做"记下来但永远不触发"的假动作。 */
+            slyz_ret_int(ret, -1);
+            return 0;
+
+        case SLE_SYS_NOTIFY_CANCEL:
+            slyz_ret_int(ret, (int64_t)notification_cancel(
+                              (uint32_t)arg_int(args, argc, 0)));
+            return 0;
+
+        case SLE_SYS_NOTIFY_COUNT:
+            slyz_ret_int(ret, (int64_t)notification_count());
+            return 0;
+
+        case SLE_SYS_NOTIFY_READ:
+            slyz_ret_int(ret, (int64_t)notification_mark_read(
+                              (uint32_t)arg_int(args, argc, 0)));
+            return 0;
+
+        case SLE_SYS_NOTIFY_REMOVE:
+            slyz_ret_int(ret, (int64_t)notification_remove(
+                              (uint32_t)arg_int(args, argc, 0)));
+            return 0;
+
+        case SLE_SYS_NOTIFY_LIST: {
+            int idx = (int)arg_int(args, argc, 0);
+            int total = notification_count();
+            if (idx < 0 || idx >= total) { slyz_ret_nil(ret); return 0; }
+            const struct NotifyRecord *r = notification_at(total - 1 - idx);
+            if (!r) { slyz_ret_nil(ret); return 0; }
+
+            if (!slyz3_ret_arr(vm, ret, SLE_NOTIFY_FIELDS)) return -1;
+
+            struct SlyzVal v;
+            v.type = SLYZ_T_INT;
+            v.aux = 0;
+            v.u.i = (int64_t)r->id;
+            slyz3_arr_set(vm, ret, SLE_NOTIFY_F_ID, v);
+            v.u.i = (int64_t)r->button_count;
+            slyz3_arr_set(vm, ret, SLE_NOTIFY_F_BUTTONS, v);
+            v.u.i = (int64_t)r->read;
+            slyz3_arr_set(vm, ret, SLE_NOTIFY_F_READ, v);
+            v.u.i = (int64_t)r->delivery;
+            slyz3_arr_set(vm, ret, SLE_NOTIFY_F_DELIVERY, v);
+
+            struct SlyzVal s;
+            if (slyz3_ret_str(vm, &s, r->app, t3_strlen(r->app))) {
+                slyz3_arr_set(vm, ret, SLE_NOTIFY_F_APP, s);
+                slyz3_val_release(vm, s);
+            }
+            if (slyz3_ret_str(vm, &s, r->title, t3_strlen(r->title))) {
+                slyz3_arr_set(vm, ret, SLE_NOTIFY_F_TITLE, s);
+                slyz3_val_release(vm, s);
+            }
+            if (slyz3_ret_str(vm, &s, r->body, t3_strlen(r->body))) {
+                slyz3_arr_set(vm, ret, SLE_NOTIFY_F_BODY, s);
+                slyz3_val_release(vm, s);
+            }
+            return 0;
+        }
+
+        case SLE_SYS_NOTIFY_PENDING: {
+            struct SaylterNotifyAction act;
+            if (!notification_pending_action(&act, 1)) {
+                slyz_ret_nil(ret);
+                return 0;
+            }
+            if (!slyz3_ret_arr(vm, ret, 3)) return -1;
+            struct SlyzVal v;
+            v.type = SLYZ_T_INT;
+            v.aux = 0;
+            v.u.i = (int64_t)act.id;
+            slyz3_arr_set(vm, ret, 0, v);
+            v.u.i = (int64_t)act.button;
+            slyz3_arr_set(vm, ret, 1, v);
+            v.u.i = (int64_t)act.at_ms;
+            slyz3_arr_set(vm, ret, 2, v);
+            return 0;
+        }
+
+        case SLE_SYS_NOTIFY_LAUNCH:
+            /* 内核宿主不是被通知拉起的，永远没有启动参数。 */
+            if (!slyz3_ret_str(vm, ret, "", 0)) return -1;
+            return 0;
 
         case SLE_SYS_FS_READ: {
             int len = 0;
