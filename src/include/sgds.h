@@ -273,7 +273,7 @@ struct sgds_cmd_fill_rect {
 } __attribute__((packed));
 
 struct sgds_cmd_copy_rect {
-    struct sgds_cmd_hdr hdr;   /* hdr.size = 8 + 44 */
+    struct sgds_cmd_hdr hdr;   /* hdr.size = 8 + 40 = 48 */
     uint32_t src;
     uint32_t src_off;
     uint32_t src_stride;
@@ -287,20 +287,21 @@ struct sgds_cmd_copy_rect {
 } __attribute__((packed));
 
 struct sgds_cmd_wait_fence {
-    struct sgds_cmd_hdr hdr;   /* hdr.size = 8 + 16 */
+    struct sgds_cmd_hdr hdr;   /* hdr.size = 8 + 16 = 24 */
     uint32_t queue;
     uint32_t pad;              /* 保留，必须为 0 */
     uint64_t fence;
 } __attribute__((packed));
 
 struct sgds_cmd_signal_fence {
-    struct sgds_cmd_hdr hdr;   /* hdr.size = 8 + 8 */
+    struct sgds_cmd_hdr hdr;   /* hdr.size = 8 + 8 = 16 */
     uint64_t value;
 } __attribute__((packed));
 
 struct sgds_cmd_event {
-    struct sgds_cmd_hdr hdr;   /* hdr.size = 8 + 4 */
+    struct sgds_cmd_hdr hdr;   /* hdr.size = 8 + 8 = 16 */
     uint32_t tag;
+    uint32_t pad;              /* 保留，必须为 0：把命令补齐到 8 字节边界 */
 } __attribute__((packed));
 
 /* 1.0 的单条命令流上限。64 KiB 足以容纳一帧的全部脏矩形，
@@ -359,18 +360,42 @@ int32_t sgds_reset(uint32_t engines, uint32_t flags);
  * 复述一遍校验逻辑——两套语义是 bug 温床。
  * ------------------------------------------------------------ */
 
-int32_t sgds_device_open(const struct sgds_device_open *req);
+int32_t sgds_device_open(struct sgds_device_open *req);
 int32_t sgds_device_close(sgds_handle_t device);
-int32_t sgds_context_create(const struct sgds_context_desc *req);
+int32_t sgds_context_create(struct sgds_context_desc *req);
 int32_t sgds_context_destroy(sgds_handle_t context);
-int32_t sgds_alloc(const struct sgds_alloc_desc *req);
+int32_t sgds_alloc(struct sgds_alloc_desc *req);
 int32_t sgds_free(sgds_handle_t alloc);
-int32_t sgds_queue_create(const struct sgds_queue_desc *req);
+int32_t sgds_queue_create(struct sgds_queue_desc *req);
 int32_t sgds_queue_destroy(sgds_handle_t queue);
-int32_t sgds_submit(const struct sgds_submit *req);
-int32_t sgds_fence_wait(const struct sgds_fence_wait *req);
-int32_t sgds_scanout_bind(const struct sgds_scanout_bind *req);
-int32_t sgds_flip(const struct sgds_flip *req);
+int32_t sgds_submit(struct sgds_submit *req);
+int32_t sgds_fence_wait(struct sgds_fence_wait *req);
+int32_t sgds_scanout_bind(struct sgds_scanout_bind *req);
+int32_t sgds_flip(struct sgds_flip *req);
+
+/* ------------------------------------------------------------
+ * 内核内置客户端的取用入口
+ * ------------------------------------------------------------
+ * 桌面合成器不该自己构造句柄，也不该知道第一/第二块扫描面分别
+ * 是哪块物理内存：给它句柄和步长，让它只关心"这帧画到哪、翻哪块"。
+ * ------------------------------------------------------------ */
+
+/* 第 index 块（0/1）扫描面包装出来的 allocation 句柄；不可用返回 0。 */
+sgds_handle_t sgds_scanout_alloc(uint32_t index);
+
+/* 扫描面的行字节数（与当前模式 pitch 一致）；不可用返回 0。 */
+uint32_t sgds_scanout_stride(void);
+
+/* allocation 的 CPU 可写地址（identity 映射下与 GPU VA 相同）。
+ * 只给内核内置客户端与自测用；系统调用不暴露它——用户态拿不到
+ * 内核虚拟地址，这是安全边界。无效句柄返回 0。 */
+uint32_t sgds_alloc_va(sgds_handle_t alloc);
+
+/* 命令流里 EVENT 指令的累计触发次数（诊断用）。 */
+uint64_t sgds_event_count(void);
+
+/* vbe_swap 自动接管呈现的累计次数（与显式 FLIP 的 flips 分开计）。 */
+uint64_t sgds_present_count(void);
 
 /* ------------------------------------------------------------
  * 呈现接入

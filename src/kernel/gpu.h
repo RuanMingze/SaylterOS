@@ -135,6 +135,23 @@ int gpu_copy_all(void);
 void gpu_batch_begin(void);
 void gpu_batch_end(void);
 
+/* 异步批处理：只 notify，不等宿主往返。等待被推迟到下一次提交前
+ * （内部守门）或 gpu_sync()。用于把呈现延迟从关键路径上拿走。 */
+void gpu_batch_end_async(void);
+int  gpu_sync(void);
+
+/* ------------------------------------------------------------
+ * 扫描源双缓冲（仅 virtio 后端支持）
+ * ------------------------------------------------------------
+ * 两块扫描面各绑一个 device resource，翻页只切指针、不搬像素。
+ * 其它后端返回：slots=1、switch=-1、upload=-1，调用方据此回退。
+ * ------------------------------------------------------------ */
+int  gpu_scanout_slots(void);
+int  gpu_scanout_slot_index(void);
+int  gpu_scanout_switch_slot(int slot, int async);
+int  gpu_scanout_upload_slot(int slot, uint16_t x, uint16_t y,
+                             uint16_t w, uint16_t h, int async);
+
 /* 永久关闭后端（超时/自测失败后内部也会调用） */
 void gpu_shutdown(void);
 

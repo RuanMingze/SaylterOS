@@ -41,7 +41,8 @@ extern void kserial_dec32(uint32_t v);
 /* ============================================================
  * SlyzFS 接口
  * ------------------------------------------------------------
- * 目录项结构必须与 slyzfs_bridge.cpp 的 SlyzDirEntry 逐字节一致。
+ * 目录项结构必须与 src/include/slysfs.h 的 struct SlysDirEntry
+ * 逐字节一致（280 字节，SlyzFS v2 模块 ABI）。
  * 这里只用到 type 与 size，但结构体大小必须相同，否则读取会越界。
  * ============================================================ */
 
@@ -1170,4 +1171,171 @@ void image_draw_circle(int handle, int cx, int cy, int radius) {
             }
         }
     }
+}
+
+/* ============================================================
+ * 画进调用方提供的 ARGB 缓冲
+ * ------------------------------------------------------------
+ * ring3 应用的窗口内容是自己的离屏表面，不是桌面帧缓冲。
+ * 这三个函数与上面的 image_draw* 排版语义完全一致，只是把
+ * "写 backbuffer"换成"写 dst + stride"，并按 (dw, dh) 裁剪。
+ *
+ * 目标按不透明表面处理：目标像素的 alpha 恒为 0xFF，源像素按
+ * 标准 over 合成。图片可能比表面大，越界像素直接跳过，
+ * 不写坏表面之外的内存。
+ * ============================================================ */
+
+static void blit_put(uint32_t *line, int x, uint32_t s) {
+    uint32_t a = s >> 24;
+    if (a == 0) return;
+    if (a == 255) {
+        line[x] = 0xFF000000u | (s & 0x00FFFFFFu);
+        return;
+    }
+    uint32_t d = line[x];
+    uint32_t ia = 255u - a;
+    uint32_t r = (((s >> 16) & 0xFFu) * a + ((d >> 16) & 0xFFu) * ia) / 255u;
+    uint32_t g = (((s >> 8) & 0xFFu) * a + ((d >> 8) & 0xFFu) * ia) / 255u;
+    uint32_t b = ((s & 0xFFu) * a + (d & 0xFFu) * ia) / 255u;
+    line[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+int image_blit_argb(int handle, uint32_t *dst, int stride, int dw, int dh,
+                    int x, int y) {
+    if (handle < 0 || handle >= IMAGE_CACHE_MAX || !dst) return 0;
+    if (stride < dw || dw <= 0 || dh <= 0) return 0;
+
+    struct ImageEntry *e = &g_images[handle];
+    if (!e->used || !e->px) return 0;
+
+    int sy0 = 0;
+    int sy1 = e->h;
+    int sx0 = 0;
+    int sx1 = e->w;
+    if (y + sy1 <= 0 || y >= dh || x + sx1 <= 0 || x >= dw) return 0;
+    if (y + sy0 < 0) sy0 = -y;
+    if (x + sx0 < 0) sx0 = -x;
+    if (y + sy1 > dh) sy1 = dh - y;
+    if (x + sx1 > dw) sx1 = dw - x;
+
+    int drawn = 0;
+    for (int sy = sy0; sy < sy1; sy++) {
+        const uint32_t *src = e->px + (uint32_t)sy * (uint32_t)e->w;
+        uint32_t *line = dst + (uint32_t)(y + sy) * (uint32_t)stride;
+        for (int sx = sx0; sx < sx1; sx++) {
+            blit_put(line, x + sx, src[sx]);
+            drawn++;
+        }
+    }
+    return drawn;
+}
+
+int image_blit_scaled_argb(int handle, uint32_t *dst, int stride, int dw, int dh,
+                           int x, int y, int w, int h) {
+    if (handle < 0 || handle >= IMAGE_CACHE_MAX || !dst) return 0;
+    if (stride < dw || dw <= 0 || dh <= 0) return 0;
+    if (w <= 0 || h <= 0) return 0;
+
+    struct ImageEntry *e = &g_images[handle];
+    if (!e->used || !e->px) return 0;
+
+    int dx0 = 0;
+    int dy0 = 0;
+    int dx1 = w;
+    int dy1 = h;
+    if (x >= dw || x + w <= 0 || y >= dh || y + h <= 0) return 0;
+    if (x + dx0 < 0) dx0 = -x;
+    if (y + dy0 < 0) dy0 = -y;
+    if (x + dx1 > dw) dx1 = dw - x;
+    if (y + dy1 > dh) dy1 = dh - y;
+    if (dx0 >= dx1 || dy0 >= dy1) return 0;
+
+    int iw = e->w;
+    int ih = e->h;
+
+    int drawn = 0;
+    for (int dy = dy0; dy < dy1; dy++) {
+        int sy = (int)(((int64_t)dy * ih) / h);
+        if (sy >= ih) sy = ih - 1;
+
+        const uint32_t *src = e->px + (uint32_t)sy * (uint32_t)iw;
+        uint32_t *line = dst + (uint32_t)(y + dy) * (uint32_t)stride;
+
+        int sx = (int)(((int64_t)dx0 * iw) / w);
+        int acc = (int)(((int64_t)dx0 * iw) % w);
+
+        for (int dx = dx0; dx < dx1; dx++) {
+            if (sx >= iw) sx = iw - 1;
+            blit_put(line, x + dx, src[sx]);
+            drawn++;
+
+            acc += iw;
+            while (acc >= w) {
+                acc -= w;
+                sx++;
+            }
+        }
+    }
+    return drawn;
+}
+
+int image_blit_circle_argb(int handle, uint32_t *dst, int stride, int dw, int dh,
+                           int cx, int cy, int radius) {
+    if (handle < 0 || handle >= IMAGE_CACHE_MAX || !dst) return 0;
+    if (stride < dw || dw <= 0 || dh <= 0) return 0;
+    if (radius <= 0) return 0;
+    if (radius > 1024) radius = 1024;
+
+    struct ImageEntry *e = &g_images[handle];
+    if (!e->used || !e->px) return 0;
+
+    /* 非正方形图片先居中裁成正方形再映射到圆内，与 image_draw_circle
+     * 一致：宽图不会被压扁，头像比例不变。 */
+    int side = e->w < e->h ? e->w : e->h;
+    if (side <= 0) return 0;
+
+    int ox = (e->w - side) / 2;
+    int oy = (e->h - side) / 2;
+    int diameter = radius * 2;
+    int r2 = radius * radius;
+
+    int drawn = 0;
+    for (int dy = -radius; dy < radius; dy++) {
+        int py = cy + dy;
+        if (py < 0 || py >= dh) continue;
+
+        int span = img_isqrt(r2 - dy * dy);
+        if (span <= 0) continue;
+
+        int dx0 = -span;
+        int dx1 = span + 1;
+        if (cx + dx0 < 0) dx0 = -cx;
+        if (cx + dx1 > dw) dx1 = dw - cx;
+        if (dx0 >= dx1) continue;
+
+        int mapped = dy + radius;
+        int sy = oy + (int)(((int64_t)mapped * side) / diameter);
+        if (sy >= e->h) sy = e->h - 1;
+        if (sy < 0) sy = 0;
+
+        const uint32_t *src = e->px + (uint32_t)sy * (uint32_t)e->w;
+        uint32_t *line = dst + (uint32_t)py * (uint32_t)stride;
+
+        int sx = ox + (int)(((int64_t)(dx0 + radius) * side) / diameter);
+        int acc = (int)(((int64_t)(dx0 + radius) * side) % diameter);
+
+        for (int dx = dx0; dx < dx1; dx++) {
+            if (sx >= ox + side) sx = ox + side - 1;
+            if (sx < 0) sx = 0;
+            blit_put(line, cx + dx, src[sx]);
+            drawn++;
+
+            acc += side;
+            while (acc >= diameter) {
+                acc -= diameter;
+                sx++;
+            }
+        }
+    }
+    return drawn;
 }

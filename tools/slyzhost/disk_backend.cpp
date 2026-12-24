@@ -33,7 +33,7 @@
 namespace slyzhost {
 
 /* 一个扇区的字节数。SlyzFS v2 的 SlysFsApi 只认 512 字节扇区，
- * 这里直接写死，避免再去依赖已废弃的 disk_io.h。 */
+ * 这里直接写死，不依赖任何文件系统层的头文件。 */
 static constexpr uint32_t kSectorSize = 512u;
 
 namespace {
@@ -263,8 +263,8 @@ namespace slyzhost {
  * 扇区读写 —— 供 slys_module.cpp 的 SysV 跳板直接调用
  * ------------------------------------------------------------
  * 返回值沿用 SlysFsApi 的语义：1 成功，0 失败。
- * 上层不再有 disk_io.h 那套 bool 接口：那份接口是给已废弃的
- * src/fs/slyzfs.cpp 用的，v2 模块只认函数指针。
+ * 上层不再有 v0.1 那套 bool 接口（那份接口已随 slyzfs.cpp 一起移除），
+ * v2 模块只认函数指针。
  * ============================================================ */
 
 bool disk_read_sector(uint32_t lba, void* buf) {

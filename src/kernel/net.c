@@ -2350,11 +2350,30 @@ static int http_join(const char *cur, const char *loc, char *dst, int cap) {
     return http_copy(dst, cap, buf);
 }
 
-int net_http_get_ex(const char *url, char *out, int cap, int *status_out,
-                    char *ctype_out, int ctype_cap, int insecure) {
+/* ============================================================
+ * HTTP 客户端（GET / POST 共用一条实现）
+ * ------------------------------------------------------------
+ * 为什么抽成一条：SNS 客户端要 POST（注册设备、ack），浏览器只要
+ * GET。两套实现意味着重定向、chunked、TLS 校验这些细节要维护两份，
+ * 而它们恰恰是最容易只改一边的地方（改完 GET 好好的，POST 还在用
+ * 老的头部解析）。
+ *
+ * body / ctype / auth 传 0 就是纯 GET，语义与旧的 net_http_get_ex
+ * 完全一致。
+ * ============================================================ */
+
+static int http_client_ex(const char *method, const char *url,
+                          const char *body, int req_body_len,
+                          const char *ctype, const char *auth,
+                          char *out, int cap, int *status_out,
+                          char *ctype_out, int ctype_cap, int insecure) {
     if (!url || !out || cap < 2048) return NET_HTTP_ERR_CONNECT;
     if (status_out) *status_out = 0;
     if (ctype_out && ctype_cap > 0) ctype_out[0] = '\0';
+
+    if (!method || !method[0]) method = "GET";
+    if (req_body_len < 0) req_body_len = 0;
+    if (!body) req_body_len = 0;
 
     char cur[512];
     if (!http_copy(cur, (int)sizeof(cur), url)) return NET_HTTP_ERR_CONNECT;
@@ -2401,28 +2420,73 @@ int net_http_get_ex(const char *url, char *out, int cap, int *status_out,
         }
     }
 
-    char req[512];
+    char req[768];
     int rp = 0;
     req[0] = '\0';
 
-    http_append(req, (int)sizeof(req), &rp, "GET ");
+    http_append(req, (int)sizeof(req), &rp, method);
+    http_append(req, (int)sizeof(req), &rp, " ");
     http_append(req, (int)sizeof(req), &rp, path);
     http_append(req, (int)sizeof(req), &rp, " HTTP/1.0\r\nHost: ");
     http_append(req, (int)sizeof(req), &rp, host);
     http_append(req, (int)sizeof(req), &rp,
                 "\r\nUser-Agent: SaylterOS/" SAYLTER_VERSION " (x86_64)\r\n"
-                "Accept: text/html,application/xhtml+xml,text/plain,*/*\r\n"
-                "Connection: close\r\n\r\n");
+                "Accept: text/html,application/xhtml+xml,text/plain,*/*\r\n");
+
+    /* POST 头：认证与正文长度必须显式给。HTTP/1.0 下没有
+     * Transfer-Encoding: chunked 的余地，服务器只按 Content-Length
+     * 读正文，少这一行请求体会被整段丢掉。 */
+    if (auth && auth[0]) {
+        http_append(req, (int)sizeof(req), &rp, "Authorization: Bearer ");
+        http_append(req, (int)sizeof(req), &rp, auth);
+        http_append(req, (int)sizeof(req), &rp, "\r\n");
+    }
+    if (req_body_len > 0) {
+        char num[16];
+        int n = 0;
+        uint32_t v = (uint32_t)req_body_len;
+        char tmp[16];
+        int tn = 0;
+        if (v == 0) tmp[tn++] = '0';
+        while (v > 0 && tn < (int)sizeof(tmp)) {
+            tmp[tn++] = (char)('0' + v % 10u);
+            v /= 10u;
+        }
+        while (tn > 0 && n < (int)sizeof(num) - 1) num[n++] = tmp[--tn];
+        num[n] = '\0';
+
+        if (ctype && ctype[0]) {
+            http_append(req, (int)sizeof(req), &rp, "Content-Type: ");
+            http_append(req, (int)sizeof(req), &rp, ctype);
+            http_append(req, (int)sizeof(req), &rp, "\r\n");
+        }
+        http_append(req, (int)sizeof(req), &rp, "Content-Length: ");
+        http_append(req, (int)sizeof(req), &rp, num);
+        http_append(req, (int)sizeof(req), &rp, "\r\n");
+    }
+    http_append(req, (int)sizeof(req), &rp, "Connection: close\r\n\r\n");
 
     if (is_tls) {
         if (tls_write(req, (uint32_t)rp) != rp) {
             tls_close();
             return NET_HTTP_ERR_TLS;
         }
+        if (req_body_len > 0) {
+            if (tls_write((char *)body, (uint32_t)req_body_len) != req_body_len) {
+                tls_close();
+                return NET_HTTP_ERR_TLS;
+            }
+        }
     } else {
         if (net_tcp_send(req, (uint32_t)rp, 4000u) < 0) {
             net_tcp_close();
             return NET_HTTP_ERR_CONNECT;
+        }
+        if (req_body_len > 0) {
+            if (net_tcp_send((char *)body, (uint32_t)req_body_len, 4000u) < 0) {
+                net_tcp_close();
+                return NET_HTTP_ERR_CONNECT;
+            }
         }
     }
 
@@ -2555,6 +2619,29 @@ int net_http_get_ex(const char *url, char *out, int cap, int *status_out,
     }
 
     return NET_HTTP_ERR_CONNECT;
+}
+
+int net_http_get_ex(const char *url, char *out, int cap, int *status_out,
+                    char *ctype_out, int ctype_cap, int insecure) {
+    return http_client_ex("GET", url, 0, 0, 0, 0,
+                          out, cap, status_out, ctype_out, ctype_cap, insecure);
+}
+
+/* POST：SNS 客户端的注册与 ack 走这条。
+ * auth 是 Bearer 后面的 token（不带 "Bearer " 前缀）；
+ * body 为 JSON 文本，长度由调用方给出——这里不算 strlen，
+ * 因为调用方可能传一个不以 NUL 结尾的缓冲。 */
+int net_http_post(const char *url, const char *body, int body_len,
+                  const char *ctype, const char *auth,
+                  char *out, int cap, int *status_out, int insecure) {
+    return http_client_ex("POST", url, body, body_len, ctype, auth,
+                          out, cap, status_out, 0, 0, insecure);
+}
+
+int net_http_get_auth(const char *url, const char *auth,
+                      char *out, int cap, int *status_out, int insecure) {
+    return http_client_ex("GET", url, 0, 0, 0, auth,
+                          out, cap, status_out, 0, 0, insecure);
 }
 
 int net_http_get(const char *url, char *out, int cap, int *status_out,
@@ -2846,6 +2933,12 @@ struct NetAsyncReq {
     char *out;
     int cap;
     int insecure;
+    /* POST 的请求体与 Bearer token。定长拷贝：异步任务运行时调用方
+     * 早已返回，堆指针或栈指针都不能留。512 字节足够 SNS 的注册
+     * 请求与 ack 列表（一次最多 ack 20 条 43 字符的 id）。 */
+    char body[512];
+    int  body_len;
+    char auth[80];
     volatile int code;
     volatile int len;
     volatile uint32_t total;
@@ -2868,8 +2961,11 @@ int net_http_job_should_cancel(void) {
     return __atomic_load_n(&g_async_cancel, __ATOMIC_ACQUIRE);
 }
 
-int net_async_submit(int kind, const char *url, uint32_t offset, uint32_t length,
-                     char *out, int cap, int insecure) {
+static int net_async_submit_ex(int kind, const char *url,
+                               const char *body, int body_len,
+                               const char *auth,
+                               uint32_t offset, uint32_t length,
+                               char *out, int cap, int insecure) {
     if (!url || !url[0] || !out || cap < 512) return -1;
 
     int slot = -1;
@@ -2895,6 +2991,27 @@ int net_async_submit(int kind, const char *url, uint32_t offset, uint32_t length
     r->out = out;
     r->cap = cap;
     r->insecure = insecure;
+    r->body[0] = '\0';
+    r->body_len = 0;
+    r->auth[0] = '\0';
+
+    /* 正文与 token 必须在置 PENDING 之前拷完：worker 任务一旦看到
+     * PENDING 就可能立刻开工，谁先写谁后写没有保证。 */
+    if (body && body_len > 0) {
+        int n = body_len;
+        if (n > (int)sizeof(r->body) - 1) n = (int)sizeof(r->body) - 1;
+        for (int k = 0; k < n; k++) r->body[k] = body[k];
+        r->body[n] = '\0';
+        r->body_len = n;
+    }
+    if (auth && auth[0]) {
+        int n = 0;
+        while (auth[n] && n < (int)sizeof(r->auth) - 1) {
+            r->auth[n] = auth[n];
+            n++;
+        }
+        r->auth[n] = '\0';
+    }
     __atomic_store_n(&r->code, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&r->len, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&r->total, 0, __ATOMIC_RELEASE);
@@ -2913,6 +3030,25 @@ int net_async_submit(int kind, const char *url, uint32_t offset, uint32_t length
         printk("[HTTP] worker tid=%d start\n", id);
     }
     return slot;
+}
+
+int net_async_submit(int kind, const char *url, uint32_t offset,
+                     uint32_t length, char *out, int cap, int insecure) {
+    return net_async_submit_ex(kind, url, 0, 0, 0, offset, length,
+                               out, cap, insecure);
+}
+
+int net_async_submit_post(const char *url, const char *body, int body_len,
+                          const char *auth, char *out, int cap,
+                          int insecure) {
+    return net_async_submit_ex(NET_ASYNC_POST, url, body, body_len, auth,
+                               0, 0, out, cap, insecure);
+}
+
+int net_async_submit_get_auth(const char *url, const char *auth,
+                              char *out, int cap, int insecure) {
+    return net_async_submit_ex(NET_ASYNC_GET_AUTH, url, 0, 0, auth,
+                               0, 0, out, cap, insecure);
 }
 
 int net_async_state(int ticket) {
@@ -3057,6 +3193,13 @@ static void net_async_task(void) {
             n = net_http_get_range(r->url, r->offset, r->length,
                                    (uint8_t *)r->out, r->cap,
                                    &code, &total, r->insecure);
+        } else if (r->kind == NET_ASYNC_POST) {
+            n = net_http_post(r->url, r->body, r->body_len,
+                              "application/json", r->auth,
+                              r->out, r->cap, &code, r->insecure);
+        } else if (r->kind == NET_ASYNC_GET_AUTH) {
+            n = net_http_get_auth(r->url, r->auth, r->out, r->cap,
+                                  &code, r->insecure);
         } else {
             n = net_http_get_ex(r->url, r->out, r->cap, &code, 0, 0,
                                 r->insecure);
@@ -3074,7 +3217,8 @@ static void net_async_task(void) {
                          __ATOMIC_RELEASE);
 
         printk("[HTTP] %s n=%d code=%d cancelled=%d url=%s\n",
-               r->kind == NET_ASYNC_RANGE ? "range" : "get",
+               r->kind == NET_ASYNC_RANGE ? "range" :
+               (r->kind == NET_ASYNC_POST ? "post" : "get"),
                n, code, cancelled, r->url);
     }
 

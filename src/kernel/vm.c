@@ -6,9 +6,10 @@
  *   0x100000 - 0x3F0000  内核镜像
  *   0x3F0000 - 0x400000  内核初始栈
  *   0x400000 - 0xA00000  内核堆（mem.c）
- *   0xA00000 - 0x1200000 VBE backbuffer
- *   0x1200000 - 0x134E100 内核 BSS
- *   => 24MB（0x1800000）以上没有任何内核静态占用，作为 4KB 帧池起点。
+ *   0xA00000 - 0x1600000 VBE 扫描缓冲（12MB，两块 1600x900 双缓冲）
+ *   0x1600000 - ...      内核 BSS（BSS 结束向上对齐后即帧池起点）
+ *   => 帧池起点 = max(24MB, _bss_end)；模块固定区 [32MB, 160MB) 预占，
+ *      [160MB, RAM) 继续可用。
  *
  * 页表事实：
  *   PML4 = 0x70000，PDPT = 0x71000，PD[0..3] = 0x72000..0x75000。
@@ -79,9 +80,16 @@ extern void kserial_putchar(char c);
  * 覆盖掉（表现为音频任务跳到 0x0200xxxx 触发 #GP）。
  *
  * 因此把整个固定模块区在位图里预先标记为占用，帧池只使用
- * [24MB, 32MB) 与 [160MB, RAM) 两段。 */
+ * [帧池起点, 32MB) 与 [160MB, RAM) 两段。
+ *
+ * 帧池起点不是写死的 24MB：12MB 扫描缓冲把内核 BSS 推到 22MB 起，
+ * BSS 结束位置随内核增长而变，写死起点会在 BSS 变大后把内核数据
+ * 当成空闲帧发出去（表现为文件系统对象随机被清零）。这里按
+ * _bss_end 向上对齐取起点，BSS 再长也不会被踩。 */
 #define VM_MODULE_ARENA_BASE 0x02000000u      /* 32MB */
 #define VM_MODULE_ARENA_END  0x0A000000u      /* 160MB */
+
+extern char _bss_end[];
 
 /* PTE 标志 */
 #define VM_PTE_PRESENT    0x001ull
@@ -162,7 +170,7 @@ static uint8_t vm_cmos_read(uint8_t reg) {
  * 注意基准是 16MB 而不是 1MB：用 1MB 作基准会在 64MB 机器上
  * 少算 15MB，帧池凭空缩水。
  * 读不到（< 32MB）时退回 32MB 的保守假设，只启用
- * 24MB..28MB 这一小段帧池。上限 256MB 是位图容量（65536 帧）决定的。
+ * 帧池起点到 28MB 这一小段。上限 256MB 是位图容量（65536 帧）决定的。
  * ============================================================ */
 static uint64_t vm_detect_ram(void) {
     uint8_t lo = vm_cmos_read(0x34);
@@ -666,6 +674,18 @@ static int vm_demand_setup(void) {
     return 1;
 }
 
+/* 帧池起点：24MB 与"内核 BSS 结束向上对齐"取较大者。
+ * BSS 是 NOLOAD 但确实占物理内存，帧池若从它中间开始，第一次缺页
+ * 分配就会把内核静态数据当像素缓冲写掉。 */
+static uint32_t vm_frame_base_resolve(void) {
+    uint32_t base = VM_FRAME_BASE;
+    uint32_t bss_end = (uint32_t)(uintptr_t)_bss_end;
+
+    bss_end = (bss_end + (VM_PAGE_SIZE - 1u)) & ~(VM_PAGE_SIZE - 1u);
+    if (bss_end > base) base = bss_end;
+    return base;
+}
+
 void vm_init(void) {
     if (g_vm_ready) {
         return;
@@ -683,7 +703,7 @@ void vm_init(void) {
     uint32_t end = (uint32_t)(g_ram_bytes - VM_FRAME_RESERVE);
     end &= ~(VM_PAGE_SIZE - 1u);
 
-    g_frame_base = VM_FRAME_BASE;
+    g_frame_base = vm_frame_base_resolve();
     if (end <= g_frame_base) {
         g_frame_count = 0;
         g_frame_free = 0;

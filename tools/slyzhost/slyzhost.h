@@ -14,7 +14,8 @@
  *   由 slyz3c --baremetal 编成 .slys 裸机模块，内核只负责加载并
  *   按 slysfs.h 的 ABI 转发调用。本工具走的是同一条路：把同一个
  *   .slys 加载进自己的地址空间，用同一张 SlysFsApi 驱动它。
- *   src/fs/slyzfs.cpp 是 v0.1 的旧实现，已经废弃，不要再链它。
+ *   v0.1 的 C++ 实现（slyzfs.cpp / slyzfs_bridge.cpp / kernel_disk.cpp）
+ *   已从代码库移除，不要再引入任何那套接口。
  *
  * 输出约定（扩展按这个解析，改动时同步 extension 侧）：
  *   - fs 子命令：stdout 只有一个 JSON 对象，失败也是 JSON（带 ok:false）；

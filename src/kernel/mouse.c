@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include "io.h"
 #include "mouse.h"
+#include "vmguest.h"
 #include "i2c_tp.h"
 #include "usb_msc.h"
 #include "net.h"
@@ -700,6 +701,13 @@ static void mouse_drain_hw(void) {
 
 uint8_t ps2_mouse_init(void) {
     static int initialized = 0;
+
+    /* VMware 的 vmmouse 已接管指针时不要再打开 PS/2 相对设备：
+     * 两条路径同时上报位移会让指针速度翻倍、点击边沿重复。
+     * 这里返回 1 让调用方以为"设备可用"，实际数据由 vmguest 投递。 */
+    if (vmguest_mouse_active()) {
+        return 1;
+    }
 
     if (initialized) {
         /* 曾经退出过 GUI 会调用 ps2_mouse_disable 关闭上报，

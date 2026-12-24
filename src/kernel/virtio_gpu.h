@@ -89,6 +89,34 @@ int virtio_gpu_copy_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
 void virtio_gpu_batch_begin(void);
 int  virtio_gpu_batch_end(void);
 
+/* 异步结束：把本批命令 notify 出去后立即返回，不等设备完成。
+ * 等待被推迟到下一次提交之前（vgpu_submit_guard）或显式
+ * virtio_gpu_sync()，从而让宿主往返与 CPU 的下一帧工作重叠。
+ * 返回 0 表示已提交，-1/-2 表示提交阶段就失败。 */
+int  virtio_gpu_batch_end_async(void);
+
+/* 等待所有异步提交完成并校验响应。返回 0 表示全部合法。 */
+int  virtio_gpu_sync(void);
+
+/* ---- 扫描源双缓冲 ----
+ * slot 0 = 主资源（virtio 扫描输出默认指向的那块），
+ * slot 1 = 第二块扫描面（后台块）。两块各自绑定了不同的物理内存，
+ * 翻页只需要 SET_SCANOUT 切指针，不需要搬运像素。 */
+
+/* 可用扫描源数量：1 = 只有主资源，2 = 支持交替翻页。 */
+int  virtio_gpu_slot_count(void);
+
+/* 当前扫描输出指向的 slot。 */
+int  virtio_gpu_scanout_slot(void);
+
+/* 把 slot 的矩形上传到宿主资源并刷新。
+ * async = 1 时不等待设备完成（延迟隐藏），0 时同步等待。 */
+int  virtio_gpu_slot_upload(int slot, uint16_t x, uint16_t y,
+                            uint16_t w, uint16_t h, int async);
+
+/* 把扫描输出切到指定 slot。async 语义同 slot_upload。 */
+int  virtio_gpu_slot_switch(int slot, int async);
+
 /* 整屏搬运 */
 int virtio_gpu_copy_all(void);
 

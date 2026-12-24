@@ -288,6 +288,31 @@ static uint64_t g_batch_fence[VGPU_BATCH_MAX];
 static uint32_t g_batch_count;
 static int      g_batch_active;
 
+/* ------------------------------------------------------------
+ * 扫描源双缓冲
+ * ------------------------------------------------------------
+ * 两块扫描面各挂一个 resource：slot 0 = 主 resource（就是 gpu_start
+ * 时 attach 的那块，virtio 的扫描输出默认指向它），slot 1 = 后台块。
+ * 翻页只需要 SET_SCANOUT 切指针，不必把整帧从后台块搬回前台块。
+ *
+ * g_pending 记录"已提交但还没确认完成"的异步批次。异步提交的目的
+ * 是把宿主往返等待从渲染关键路径上移走：一帧提交完立刻返回处理输入，
+ * 真正的等待推迟到下一次提交之前（那时设备通常已经完成，等待≈0）。
+ * ------------------------------------------------------------ */
+
+#define VGPU_RESOURCE_SECOND  2u
+
+static uint32_t g_slot_resource[2];   /* slot -> resource id，0 = 未注册 */
+static int      g_scanout_slot;       /* 当前扫描输出指向的 slot */
+static int      g_pending;
+static uint32_t g_pending_n;
+static uint16_t g_pending_base;
+
+/* 前向声明：同步命令与批处理入队之前都要先确认"上一批已回收"，
+ * 这两个函数的实现在批处理一节，但调用点在文件更靠前的位置。 */
+static int vgpu_pending_wait(void);
+static int vgpu_submit_guard(void);
+
 /* ============================================================
  * 基础工具
  * ============================================================ */
@@ -634,7 +659,16 @@ static struct vgpu_ctrl_hdr vq_resp_hdr(void) {
 static int vgpu_cmd(void *req, uint32_t len, uint32_t expect,
                     uint64_t timeout_cycles) {
     struct vgpu_ctrl_hdr *h = (struct vgpu_ctrl_hdr *)req;
-    uint64_t fence = ++g_fence_seq;
+    uint64_t fence;
+
+    /* 上一批异步提交还没回收时先等完：请求/响应缓冲是共用的，
+     * 覆盖它会让设备把旧响应写成新请求的结果。 */
+    if (vgpu_submit_guard() != 0) {
+        vgpu_set_err("previous batch failed");
+        return -3;
+    }
+
+    fence = ++g_fence_seq;
 
     h->flags = VGPU_FLAG_FENCE;
     h->fence_id = fence;
@@ -780,11 +814,12 @@ static int vgpu_get_display_info(void) {
     return 0;
 }
 
-static int vgpu_create_resource(uint32_t width, uint32_t height) {
+static int vgpu_create_resource(uint32_t resource_id, uint32_t width,
+                                uint32_t height) {
     struct vgpu_resource_create_2d req;
     vgpu_zero(&req, sizeof(req));
     req.hdr.type = VGPU_CMD_RESOURCE_CREATE_2D;
-    req.resource_id = g_vg.resource_id;
+    req.resource_id = resource_id;
     req.format = VGPU_FORMAT_B8G8R8X8_UNORM;
     req.width = width;
     req.height = height;
@@ -793,7 +828,8 @@ static int vgpu_create_resource(uint32_t width, uint32_t height) {
                     VGPU_TIMEOUT_CYCLES);
 }
 
-static int vgpu_attach_backing(uint32_t phys, uint32_t bytes) {
+static int vgpu_attach_backing(uint32_t resource_id, uint32_t phys,
+                               uint32_t bytes) {
     struct {
         struct vgpu_attach_backing hdr;
         struct vgpu_mem_entry entry;
@@ -801,7 +837,7 @@ static int vgpu_attach_backing(uint32_t phys, uint32_t bytes) {
 
     vgpu_zero(&req, sizeof(req));
     req.hdr.hdr.type = VGPU_CMD_RESOURCE_ATTACH_BACKING;
-    req.hdr.resource_id = g_vg.resource_id;
+    req.hdr.resource_id = resource_id;
     req.hdr.nr_entries = 1u;
     req.entry.addr = (uint64_t)phys;
     req.entry.length = bytes;
@@ -813,8 +849,13 @@ static int vgpu_attach_backing(uint32_t phys, uint32_t bytes) {
 
 /* 命令构造与提交分开：批处理需要"只构造、稍后统一提交"，
  * 逐条路径需要"构造完立刻提交"，两边共用同一份构造逻辑，
- * 避免 offset 计算这类细节出现两份互相漂移的实现。 */
+ * 避免 offset 计算这类细节出现两份互相漂移的实现。
+ *
+ * resource_id 必须显式传入而不是读全局：双缓冲下图形栈有两块扫描面
+ * （各自对应一个 resource），上传哪一块由调用方决定，用全局变量会在
+ * 翻页时把这一帧传到上一块的资源里，表现为画面停在上一帧。 */
 static void vgpu_build_transfer(struct vgpu_transfer_2d *req,
+                                uint32_t resource_id,
                                 uint32_t x, uint32_t y,
                                 uint32_t w, uint32_t h) {
     vgpu_zero(req, (uint32_t)sizeof(*req));
@@ -825,10 +866,11 @@ static void vgpu_build_transfer(struct vgpu_transfer_2d *req,
     req->r.height = h;
     req->offset = (uint64_t)y * (uint64_t)g_vg.scanout_w * 4ull +
                   (uint64_t)x * 4ull;
-    req->resource_id = g_vg.resource_id;
+    req->resource_id = resource_id;
 }
 
 static void vgpu_build_flush(struct vgpu_resource_flush *req,
+                             uint32_t resource_id,
                              uint32_t x, uint32_t y,
                              uint32_t w, uint32_t h) {
     vgpu_zero(req, (uint32_t)sizeof(*req));
@@ -837,25 +879,27 @@ static void vgpu_build_flush(struct vgpu_resource_flush *req,
     req->r.y = y;
     req->r.width = w;
     req->r.height = h;
-    req->resource_id = g_vg.resource_id;
+    req->resource_id = resource_id;
 }
 
 /* 把 backbuffer 的一段矩形传到宿主资源。
  * offset 是相对资源起点的字节偏移，资源 pitch 固定为 width*4。 */
-static int vgpu_transfer_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+static int vgpu_transfer_rect(uint32_t resource_id,
+                              uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                               uint64_t timeout_cycles) {
     struct vgpu_transfer_2d req;
 
-    vgpu_build_transfer(&req, x, y, w, h);
+    vgpu_build_transfer(&req, resource_id, x, y, w, h);
     return vgpu_cmd(&req, (uint32_t)sizeof(req), VGPU_RESP_OK_NODATA,
                     timeout_cycles);
 }
 
-static int vgpu_flush_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+static int vgpu_flush_rect(uint32_t resource_id,
+                           uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                            uint64_t timeout_cycles) {
     struct vgpu_resource_flush req;
 
-    vgpu_build_flush(&req, x, y, w, h);
+    vgpu_build_flush(&req, resource_id, x, y, w, h);
     return vgpu_cmd(&req, (uint32_t)sizeof(req), VGPU_RESP_OK_NODATA,
                     timeout_cycles);
 }
@@ -882,7 +926,8 @@ static int vgpu_take_scanout(void) {
     uint32_t w = g_vg.scanout_w;
     uint32_t h = g_vg.scanout_h;
 
-    if (vgpu_transfer_rect(0, 0, w, h, VGPU_TIMEOUT_CYCLES) != 0) {
+    if (vgpu_transfer_rect(g_vg.resource_id, 0, 0, w, h,
+                          VGPU_TIMEOUT_CYCLES) != 0) {
         return -1;
     }
     if (vgpu_set_scanout(0, g_vg.resource_id, 0, 0, w, h,
@@ -895,7 +940,8 @@ static int vgpu_take_scanout(void) {
      * VGA，否则屏幕会停在半帧内容上。 */
     g_vg.scanout_active = 1;
 
-    if (vgpu_flush_rect(0, 0, w, h, VGPU_TIMEOUT_CYCLES) != 0) {
+    if (vgpu_flush_rect(g_vg.resource_id, 0, 0, w, h,
+                        VGPU_TIMEOUT_CYCLES) != 0) {
         return -1;
     }
 
@@ -997,6 +1043,9 @@ static int vgpu_batch_push(uint32_t expect, const void *req, uint32_t len) {
     uint64_t fence;
     struct vgpu_ctrl_hdr *h;
 
+    if (vgpu_submit_guard() != 0) {
+        return -1;
+    }
     if (len == 0 || len > sizeof(g_batch_req[0])) {
         return -1;
     }
@@ -1023,7 +1072,47 @@ static int vgpu_batch_push(uint32_t expect, const void *req, uint32_t len) {
     return 0;
 }
 
-static int vgpu_batch_flush(void) {
+/* 校验一批响应：fence 必须逐条对上，类型必须是期望的响应码。 */
+static int vgpu_batch_validate(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        struct vgpu_ctrl_hdr rh = vq_resp_hdr_from(g_batch_resp[i]);
+
+        if (rh.fence_id != g_batch_fence[i]) {
+            kserial_puts("[VGPU] batch fence mismatch idx=");
+            kserial_dec32(i);
+            kserial_puts(" want=");
+            kserial_hex32((uint32_t)g_batch_fence[i]);
+            kserial_puts(" got=");
+            kserial_hex32((uint32_t)rh.fence_id);
+            kserial_puts("\n");
+            vgpu_set_err("batch fence mismatch");
+            return -2;
+        }
+        if (rh.type != (uint32_t)g_batch_type[i]) {
+            kserial_puts("[VGPU] batch reject idx=");
+            kserial_dec32(i);
+            kserial_puts(" want=");
+            kserial_hex32((uint32_t)g_batch_type[i]);
+            kserial_puts(" got=");
+            kserial_hex32(rh.type);
+            kserial_puts(" fence=");
+            kserial_hex32((uint32_t)rh.fence_id);
+            kserial_puts("\n");
+            vgpu_set_err_u32("batch response ", rh.type);
+            return vgpu_note_failure(-2);
+        }
+    }
+    g_vg.fences += n;
+    return 0;
+}
+
+/* 把当前批次压进 avail ring 并 notify。
+ *   wait = 1：提交后立刻等设备完成并校验（同步语义）
+ *   wait = 0：只提交，把等待留给 vgpu_pending_wait()；调用方可以继续
+ *             处理输入，宿主往返延迟与 CPU 工作重叠
+ * 两种模式都保证：同一时刻最多只有一批在途，描述符与请求缓冲不会被
+ * 下一批覆盖（异步批次的提交由 vgpu_submit_guard 兜住）。 */
+static int vgpu_batch_submit(int wait) {
     uint32_t n = g_batch_count;
     uint16_t base;
     uint64_t start;
@@ -1065,6 +1154,17 @@ static int vgpu_batch_flush(void) {
 
     vgpu_notify_queue0();
 
+    g_vg.batch_flushes++;
+    g_vg.batch_cmds += n;
+    g_batch_count = 0;
+
+    if (!wait) {
+        g_pending = 1;
+        g_pending_n = n;
+        g_pending_base = base;
+        return 0;
+    }
+
     start = vgpu_rdtsc();
     for (;;) {
         vgpu_mfence();
@@ -1072,7 +1172,6 @@ static int vgpu_batch_flush(void) {
             break;
         }
         if (vgpu_rdtsc() - start > VGPU_TIMEOUT_CYCLES) {
-            g_batch_count = 0;
             return vgpu_note_failure(-1);
         }
         vgpu_pause();
@@ -1080,60 +1179,74 @@ static int vgpu_batch_flush(void) {
 
     vgpu_mfence();
 
-    for (i = 0; i < n; i++) {
-        struct vgpu_ctrl_hdr rh = vq_resp_hdr_from(g_batch_resp[i]);
-
-        if (rh.fence_id != g_batch_fence[i]) {
-            kserial_puts("[VGPU] batch fence mismatch idx=");
-            kserial_dec32(i);
-            kserial_puts(" want=");
-            kserial_hex32((uint32_t)g_batch_fence[i]);
-            kserial_puts(" got=");
-            kserial_hex32((uint32_t)rh.fence_id);
+    int rc = vgpu_batch_validate(n);
+    if (rc == 0) {
+        g_vg.timeout_streak = 0;
+        /* 第一次批量提交留一条串口证据：批处理不是只在基准命令里跑通，
+         * 真实渲染路径（dirty_swap_all / SYS_FB_PRESENT）确实在用它。 */
+        if (g_vg.batch_flushes == 1u) {
+            kserial_puts("[VGPU] batch path active, first batch cmds=");
+            kserial_dec32(n);
             kserial_puts("\n");
-            g_batch_count = 0;
-            vgpu_set_err("batch fence mismatch");
-            return -2;
-        }
-        if (rh.type != (uint32_t)g_batch_type[i]) {
-            kserial_puts("[VGPU] batch reject idx=");
-            kserial_dec32(i);
-            kserial_puts(" want=");
-            kserial_hex32((uint32_t)g_batch_type[i]);
-            kserial_puts(" got=");
-            kserial_hex32(rh.type);
-            kserial_puts(" fence=");
-            kserial_hex32((uint32_t)rh.fence_id);
-            kserial_puts("\n");
-            g_batch_count = 0;
-            vgpu_set_err_u32("batch response ", rh.type);
-            return vgpu_note_failure(-2);
         }
     }
+    return rc;
+}
 
-    g_vg.batch_flushes++;
-    g_vg.batch_cmds += n;
-    g_vg.fences += n;
-    g_vg.timeout_streak = 0;
-    g_batch_count = 0;
+/* 等待在途的异步批次。返回 0 表示全部完成且响应合法。 */
+static int vgpu_pending_wait(void) {
+    uint64_t start;
 
-    /* 第一次批量提交留一条串口证据：批处理不是只在基准命令里跑通，
-     * 真实渲染路径（dirty_swap_all / SYS_FB_PRESENT）确实在用它。 */
-    if (g_vg.batch_flushes == 1u) {
-        kserial_puts("[VGPU] batch path active, first batch cmds=");
-        kserial_dec32(n);
-        kserial_puts("\n");
+    if (!g_pending) return 0;
+
+    start = vgpu_rdtsc();
+    for (;;) {
+        vgpu_mfence();
+        if (g_used.idx == (uint16_t)(g_pending_base + g_pending_n)) {
+            break;
+        }
+        if (vgpu_rdtsc() - start > VGPU_TIMEOUT_CYCLES) {
+            g_pending = 0;
+            g_vg.timeout_streak++;
+            return vgpu_note_failure(-1);
+        }
+        vgpu_pause();
     }
-    return 0;
+
+    vgpu_mfence();
+    {
+        uint32_t n = g_pending_n;
+
+        g_pending = 0;
+        g_vg.timeout_streak = 0;
+        return vgpu_batch_validate(n);
+    }
+}
+
+/* 任何新提交之前的守门：上一批还在途就先等完。
+ * 没有这一步，第二批会覆盖第一批仍在被设备读取的请求/响应缓冲。 */
+static int vgpu_submit_guard(void) {
+    if (!g_pending) return 0;
+    return vgpu_pending_wait();
+}
+
+int virtio_gpu_sync(void) {
+    if (!virtio_gpu_ready()) return -1;
+    return vgpu_pending_wait();
+}
+
+int virtio_gpu_batch_end_async(void) {
+    if (!g_batch_active) return 0;
+    g_batch_active = 0;
+    return vgpu_batch_submit(0);
 }
 
 int virtio_gpu_batch_end(void) {
-    int rc;
-
-    if (!g_batch_active) return 0;
+    if (!g_batch_active) {
+        return vgpu_pending_wait();
+    }
     g_batch_active = 0;
-    rc = vgpu_batch_flush();
-    return rc;
+    return vgpu_batch_submit(1);
 }
 
 /* ============================================================
@@ -1287,6 +1400,12 @@ int virtio_gpu_start(void) {
     g_ready = 0;
     g_busy = 0;
     g_fence_seq = 0;
+    g_slot_resource[0] = g_vg.resource_id;
+    g_slot_resource[1] = 0;
+    g_scanout_slot = 0;
+    g_pending = 0;
+    g_batch_count = 0;
+    g_batch_active = 0;
     g_vg.scanout_w = width;
     g_vg.scanout_h = height;
     g_vg.scanout_active = 0;
@@ -1321,16 +1440,35 @@ int virtio_gpu_start(void) {
                (unsigned int)width, (unsigned int)height);
     }
 
-    if (vgpu_create_resource(width, height) != 0) {
+    if (vgpu_create_resource(g_vg.resource_id, width, height) != 0) {
         printk("[VGPU] RESOURCE_CREATE_2D failed: %s\n", g_vg.err);
         vgpu_fail("resource create failed");
         return 0;
     }
 
-    if (vgpu_attach_backing(bb_phys, bb_bytes) != 0) {
+    if (vgpu_attach_backing(g_vg.resource_id, bb_phys, bb_bytes) != 0) {
         printk("[VGPU] RESOURCE_ATTACH_BACKING failed: %s\n", g_vg.err);
         vgpu_fail("attach backing failed");
         return 0;
+    }
+
+    /* 双缓冲第二块：给后台块也建一个 resource 并挂上它的物理内存。
+     * 有了它，翻页只是切换扫描源指针，不需要把整帧从后台块拷到
+     * 前台块——这是唯一能真正省掉每帧 5.6MB 搬运的做法。 */
+    {
+        uint32_t second = vbe_second_buffer_phys();
+
+        if (second != 0) {
+            if (vgpu_create_resource(VGPU_RESOURCE_SECOND, width, height) == 0 &&
+                vgpu_attach_backing(VGPU_RESOURCE_SECOND, second, bb_bytes) == 0) {
+                g_slot_resource[1] = VGPU_RESOURCE_SECOND;
+                printk("[VGPU] second resource %u attached at 0x%x "
+                       "(flip capable)\n",
+                       (unsigned)VGPU_RESOURCE_SECOND, (unsigned)second);
+            } else {
+                printk("[VGPU] second resource attach failed: %s\n", g_vg.err);
+            }
+        }
     }
 
     g_ready = 1;
@@ -1396,15 +1534,15 @@ int virtio_gpu_copy_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
         struct vgpu_resource_flush fl;
 
         if (g_batch_count + 2u > VGPU_BATCH_MAX) {
-            int frc = vgpu_batch_flush();
+            int frc = vgpu_batch_submit(1);
             if (frc != 0) {
                 g_busy = 0;
                 return frc;
             }
         }
 
-        vgpu_build_transfer(&tr, x, y, w, h);
-        vgpu_build_flush(&fl, x, y, w, h);
+        vgpu_build_transfer(&tr, g_vg.resource_id, x, y, w, h);
+        vgpu_build_flush(&fl, g_vg.resource_id, x, y, w, h);
 
         if (vgpu_batch_push(VGPU_RESP_OK_NODATA, &tr,
                             (uint32_t)sizeof(tr)) != 0 ||
@@ -1418,9 +1556,11 @@ int virtio_gpu_copy_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
         return 0;
     }
 
-    int rc = vgpu_transfer_rect(x, y, w, h, VGPU_TIMEOUT_CYCLES);
+    int rc = vgpu_transfer_rect(g_vg.resource_id, x, y, w, h,
+                                VGPU_TIMEOUT_CYCLES);
     if (rc == 0) {
-        rc = vgpu_flush_rect(x, y, w, h, VGPU_TIMEOUT_CYCLES);
+        rc = vgpu_flush_rect(g_vg.resource_id, x, y, w, h,
+                             VGPU_TIMEOUT_CYCLES);
     }
 
     if (rc != 0) {
@@ -1469,6 +1609,135 @@ int virtio_gpu_copy_all(void) {
                                 (uint16_t)g_vg.scanout_h);
 }
 
+/* ============================================================
+ * 扫描源双缓冲
+ * ============================================================ */
+
+int virtio_gpu_slot_count(void) {
+    if (!virtio_gpu_ready()) return 0;
+    return (g_slot_resource[1] != 0u) ? 2 : 1;
+}
+
+int virtio_gpu_scanout_slot(void) {
+    return g_scanout_slot;
+}
+
+int virtio_gpu_slot_switch(int slot, int async) {
+    struct vgpu_set_scanout req;
+    uint32_t res;
+    int rc;
+
+    if (!virtio_gpu_ready()) return -1;
+    if (slot < 0 || slot > 1) return -1;
+    res = g_slot_resource[slot];
+    if (res == 0u) return -1;
+
+    if (!g_vg.scanout_active) {
+        /* 首次接管：先把主资源整屏传上去再 SET_SCANOUT。
+         * 之后才有"两块互相切"这回事。 */
+        if (vgpu_take_scanout() != 0) return -1;
+        if (slot == 0) return 0;
+    }
+    if (g_scanout_slot == slot) return 0;
+    if (g_busy) return -1;
+
+    g_busy = 1;
+
+    vgpu_zero(&req, sizeof(req));
+    req.hdr.type = VGPU_CMD_SET_SCANOUT;
+    req.r.x = 0;
+    req.r.y = 0;
+    req.r.width = g_vg.scanout_w;
+    req.r.height = g_vg.scanout_h;
+    req.scanout_id = 0;
+    req.resource_id = res;
+
+    rc = vgpu_batch_push(VGPU_RESP_OK_NODATA, &req, (uint32_t)sizeof(req));
+    if (rc == 0) {
+        g_scanout_slot = slot;
+        if (!g_batch_active) {
+            rc = vgpu_batch_submit(async ? 0 : 1);
+        }
+    }
+
+    g_busy = 0;
+    return rc;
+}
+
+int virtio_gpu_slot_upload(int slot, uint16_t x, uint16_t y,
+                           uint16_t w, uint16_t h, int async) {
+    struct vgpu_transfer_2d tr;
+    struct vgpu_resource_flush fl;
+    uint32_t res;
+    int rc;
+
+    if (!virtio_gpu_ready()) return -1;
+    if (slot < 0 || slot > 1) return -1;
+    res = g_slot_resource[slot];
+    if (res == 0u) return -1;
+    if (w == 0 || h == 0) return -1;
+    if ((uint32_t)x + w > g_vg.scanout_w ||
+        (uint32_t)y + h > g_vg.scanout_h) {
+        return -1;
+    }
+    if (g_busy) return -1;
+
+    g_busy = 1;
+
+    if (!g_vg.scanout_active) {
+        if (vgpu_take_scanout() != 0) {
+            g_busy = 0;
+            return -1;
+        }
+    }
+
+    /* 上传源必须是 CPU 刚写完的那块：直接把写合并缓存刷回内存，
+     * 否则设备读到的是旧行。 */
+    {
+        const uint8_t *base = (const uint8_t *)(uintptr_t)
+            ((slot == 0) ? vbe_backbuffer_phys() : vbe_second_buffer_phys());
+        uint32_t stride = vbe_backbuffer_stride();
+
+        if (base != 0 && stride != 0) {
+            if (x == 0 && (uint32_t)w * 4u >= stride) {
+                vgpu_clflush(base + (uint32_t)y * stride, (uint32_t)h * stride);
+            } else {
+                for (uint32_t row = 0; row < h; row++) {
+                    vgpu_clflush(base + ((uint32_t)y + row) * stride +
+                                 (uint32_t)x * 4u, (uint32_t)w * 4u);
+                }
+            }
+            vgpu_mfence();
+        }
+    }
+
+    if (g_batch_count + 2u > VGPU_BATCH_MAX) {
+        rc = vgpu_batch_submit(1);
+        if (rc != 0) {
+            g_busy = 0;
+            return rc;
+        }
+    }
+
+    vgpu_build_transfer(&tr, res, x, y, w, h);
+    vgpu_build_flush(&fl, res, x, y, w, h);
+
+    if (vgpu_batch_push(VGPU_RESP_OK_NODATA, &tr, (uint32_t)sizeof(tr)) != 0 ||
+        vgpu_batch_push(VGPU_RESP_OK_NODATA, &fl, (uint32_t)sizeof(fl)) != 0) {
+        g_busy = 0;
+        return -2;
+    }
+
+    if (!g_batch_active) {
+        rc = vgpu_batch_submit(async ? 0 : 1);
+        g_busy = 0;
+        return rc;
+    }
+
+    g_busy = 0;
+    return 0;
+}
+
 void virtio_gpu_shutdown(void) {
     if (!g_vg.present) {
         return;
@@ -1482,6 +1751,13 @@ void virtio_gpu_shutdown(void) {
     g_ready = 0;
     g_vg.ready = 0;
     g_vg.scanout_active = 0;
+    /* 队列已不可用：在途状态必须清空，否则后续提交会永远卡在
+     * "等上一批回收"上（那个批次已经不可能被设备确认了）。 */
+    g_pending = 0;
+    g_batch_count = 0;
+    g_batch_active = 0;
+    g_scanout_slot = 0;
+    g_slot_resource[1] = 0;
 }
 
 int virtio_gpu_scanout_active(void) {

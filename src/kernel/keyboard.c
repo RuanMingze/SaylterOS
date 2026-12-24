@@ -13,6 +13,7 @@
 #include "usb_msc.h"
 #include "net.h"
 #include "a11y.h"
+#include "keyboard.h"
 
 #define KB_HEAD      (*(volatile uint16_t *)0xA000)
 #define KB_TAIL      (*(volatile uint16_t *)0xA002)
@@ -451,6 +452,17 @@ static char kb_read_char_raw(void) {
         ext_prefix = 0;
         if (sc & 0x80) return 0;
 
+        /* Insert 兼作剪贴板快捷键：Ctrl+Ins 复制、Shift+Ins 粘贴。
+         * 这是老终端沿用了三十年的习惯（xterm 与 Windows 控制台一致），
+         * 比 Ctrl+Shift+C/V 更早出现，两套都支持才不挑用户。 */
+        if (code == 0x52) {
+            int sh = shift_pressed || a11y_shift_latched();
+            int ct = ctrl_pressed || a11y_ctrl_latched();
+
+            if (ct && !sh) return KB_KEY_COPY;
+            if (sh && !ct) return KB_KEY_PASTE;
+        }
+
         switch (code) {
             case 0x48: return (char)0xF6; /* up arrow */
             case 0x4B: return (char)0xF1; /* left arrow */
@@ -517,6 +529,14 @@ static char kb_read_char_raw(void) {
      * Ctrl+字母映射，这里单独给出一个专用键码 0xFE。 */
     if (ctrl_on && code == 0x39) {
         return (char)0xFE;
+    }
+
+    /* Ctrl+Shift+C / Ctrl+Shift+V：现代终端与浏览器通用的剪贴板组合键。
+     * 必须排在下面的 Ctrl+字母映射之前，否则 Ctrl+Shift+C 会被翻成
+     * 0x03（Ctrl+C），用户一复制就把正在跑的命令中断了。 */
+    if (ctrl_on && shift_on) {
+        if (code == 0x2E) return KB_KEY_COPY;   /* C */
+        if (code == 0x2F) return KB_KEY_PASTE;  /* V */
     }
 
     /* Ctrl + 字母 → ASCII 控制码（Ctrl+A=1 ... Ctrl+Z=26）。
@@ -638,6 +658,17 @@ char scancode_to_char(uint8_t sc) {
         ext_prefix = 0;
         if (sc & 0x80) return 0;
 
+        /* Insert 兼作剪贴板快捷键，与 kb_read_char_raw 保持一致：
+         * Ctrl+Ins 复制、Shift+Ins 粘贴。GUI 侧走这条直读路径，
+         * 两处都改才不会出现"终端能粘、窗口不能粘"。 */
+        if (code == 0x52) {
+            int sh = shift_pressed || a11y_shift_latched();
+            int ct = ctrl_pressed || a11y_ctrl_latched();
+
+            if (ct && !sh) return KB_KEY_COPY;
+            if (sh && !ct) return KB_KEY_PASTE;
+        }
+
         switch (code) {
             case 0x48: return (char)0xF6;
             case 0x4B: return (char)0xF1;
@@ -707,6 +738,14 @@ char scancode_to_char(uint8_t sc) {
      * Ctrl+字母映射，这里单独给出一个专用键码 0xFE。 */
     if (ctrl_on && code == 0x39) {
         return (char)0xFE;
+    }
+
+    /* Ctrl+Shift+C / Ctrl+Shift+V：现代终端与浏览器通用的剪贴板组合键。
+     * 必须排在下面的 Ctrl+字母映射之前，否则 Ctrl+Shift+C 会被翻成
+     * 0x03（Ctrl+C），用户一复制就把正在跑的命令中断了。 */
+    if (ctrl_on && shift_on) {
+        if (code == 0x2E) return KB_KEY_COPY;   /* C */
+        if (code == 0x2F) return KB_KEY_PASTE;  /* V */
     }
 
     /* Ctrl + 字母 → ASCII 控制码（Ctrl+A=1 ... Ctrl+Z=26）。

@@ -36,6 +36,7 @@
 
 #include "slyz3.h"
 #include "saylter_version.h"
+#include "slyz_notify.h"
 
 /* ============================================================
  * 全局状态
@@ -523,6 +524,110 @@ static const char *ver_text(int key) {
  * 系统调用分发
  * ============================================================ */
 
+/* ---------------- 命令行宿主的通知表 ----------------
+ * 这个宿主没有桌面通知中心，但 notify.* 不能因此变成"静默无效"：
+ * 脚本在真机与命令行上的行为必须一致到"能看见结果"。
+ * 这里完整实现草稿构建与历史查询，提交时把通知打一行到 stdout，
+ * 并保留最近 64 条供 list / count / read / remove 查询。
+ *
+ * 能力边界（如实写在代码里，不假装支持）：
+ *   - 没有点击来源，pending 永远为空；
+ *   - 没有窗口事件队列，notify.hook 返回 -1；
+ *   - delivery 三档在这里都不产生额外行为，只记录下来。
+ */
+#define HOST_NOTIFY_MAX 64
+
+struct HostNotifyRec {
+    uint32_t id;
+    uint32_t delivery;
+    uint32_t read;
+    uint32_t buttons;
+    char     app[SAYLTER_NOTIFY_APP_MAX];
+    char     title[SAYLTER_NOTIFY_TITLE_MAX];
+    char     body[SAYLTER_NOTIFY_BODY_MAX];
+    char     button_text[SAYLTER_NOTIFY_BTN_MAX][SAYLTER_NOTIFY_BTN_TEXT];
+};
+
+static struct HostNotifyRec g_notify[HOST_NOTIFY_MAX];
+static int      g_notify_n = 0;
+static uint32_t g_notify_next = 1;
+static struct SlyzNotifyDraft g_ndrafts[SLYZ_NOTIFY_DRAFT_MAX];
+
+static int64_t args_i(struct SlyzVal *args, uint16_t argc, int i) {
+    if (!args || i < 0 || i >= (int)argc) return 0;
+    return args[i].u.i;
+}
+
+static void host_copy(char *dst, const char *src, int cap) {
+    int i = 0;
+    if (cap <= 0) return;
+    while (src && src[i] && i < cap - 1) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+/* 把一条通知打成一行动画友好的文本。多行正文压成一行，
+ * 命令行里换行会把下一条输出挤到看不见的地方。 */
+static void host_notify_print(const struct HostNotifyRec *r) {
+    if (!output_allowed(1)) return;
+    printf("[notify #%u] %s: %s", (unsigned)r->id, r->app,
+           r->title[0] ? r->title : "");
+    if (r->body[0]) {
+        printf(" - ");
+        for (const char *p = r->body; *p; p++) {
+            fputc(*p == '\n' ? ' ' : *p, stdout);
+        }
+    }
+    if (r->buttons > 0) {
+        printf("  [");
+        for (uint32_t b = 0; b < r->buttons; b++) {
+            printf("%s%s", b ? " | " : "", r->button_text[b]);
+        }
+        printf("]");
+    }
+    printf("\n");
+    fflush(stdout);
+}
+
+static int host_notify_push(const struct SaylterNotifySend *req) {
+    if (g_notify_n >= HOST_NOTIFY_MAX) {
+        for (int i = 0; i + 1 < g_notify_n; i++) g_notify[i] = g_notify[i + 1];
+        g_notify_n--;
+    }
+    struct HostNotifyRec *r = &g_notify[g_notify_n++];
+    memset(r, 0, sizeof(*r));
+    r->id = g_notify_next++;
+    r->delivery = req->delivery;
+    r->buttons = req->buttons;
+    host_copy(r->app, "slyzrun-cli", SAYLTER_NOTIFY_APP_MAX);
+    host_copy(r->title, req->title, SAYLTER_NOTIFY_TITLE_MAX);
+    host_copy(r->body, req->body, SAYLTER_NOTIFY_BODY_MAX);
+    for (uint32_t b = 0; b < req->buttons && b < SAYLTER_NOTIFY_BTN_MAX; b++) {
+        host_copy(r->button_text[b], req->button_text[b], SAYLTER_NOTIFY_BTN_TEXT);
+    }
+    host_notify_print(r);
+    return (int)r->id;
+}
+
+static struct HostNotifyRec *host_notify_find(uint32_t id) {
+    for (int i = 0; i < g_notify_n; i++) {
+        if (g_notify[i].id == id) return &g_notify[i];
+    }
+    return NULL;
+}
+
+static int host_notify_drop(uint32_t id) {
+    for (int i = 0; i < g_notify_n; i++) {
+        if (g_notify[i].id != id) continue;
+        for (int k = i; k + 1 < g_notify_n; k++) g_notify[k] = g_notify[k + 1];
+        g_notify_n--;
+        return 1;
+    }
+    return 0;
+}
+
 static int host_sys(struct Slyz3Vm *vm, uint16_t id,
                     struct SlyzVal *args, uint16_t argc,
                     struct SlyzVal *ret) {
@@ -544,10 +649,150 @@ static int host_sys(struct Slyz3Vm *vm, uint16_t id,
         slyz3_ret_nil(ret);
         return 0;
 
+    /* ---------------- 通知（T2） ---------------- */
+
+    case SLE_SYS_NOTIFY_BEGIN:
+        slyz3_ret_int(ret, (int64_t)slyz_notify_begin(g_ndrafts));
+        return 0;
+
+    case SLE_SYS_NOTIFY_TITLE:
+    case SLE_SYS_NOTIFY_BODY:
+    case SLE_SYS_NOTIFY_ICON:
+    case SLE_SYS_NOTIFY_IMAGE: {
+        struct SlyzNotifyDraft *d =
+            slyz_notify_draft(g_ndrafts, (int)args_i(args, argc, 0));
+        const char *s = arg_str(args, argc, 1, NULL);
+        if (!d || !s) { slyz3_ret_int(ret, -1); return 0; }
+
+        char *dst = d->req.title;
+        int cap = SAYLTER_NOTIFY_TITLE_MAX;
+        if (id == SLE_SYS_NOTIFY_BODY) {
+            dst = d->req.body;
+            cap = SAYLTER_NOTIFY_BODY_MAX;
+        } else if (id == SLE_SYS_NOTIFY_ICON) {
+            dst = d->req.icon;
+            cap = SAYLTER_NOTIFY_ICON_MAX;
+        } else if (id == SLE_SYS_NOTIFY_IMAGE) {
+            dst = d->req.image;
+            cap = SAYLTER_NOTIFY_IMAGE_MAX;
+        }
+        slyz3_ret_int(ret, slyz_notify_set(dst, cap, s, -1) == 0 ? 0 : -1);
+        return 0;
+    }
+
+    case SLE_SYS_NOTIFY_BUTTON: {
+        struct SlyzNotifyDraft *d =
+            slyz_notify_draft(g_ndrafts, (int)args_i(args, argc, 0));
+        const char *s = arg_str(args, argc, 1, NULL);
+        if (!d || !s) { slyz3_ret_int(ret, -1); return 0; }
+        slyz3_ret_int(ret, (int64_t)slyz_notify_add_button(d, s, -1));
+        return 0;
+    }
+
+    case SLE_SYS_NOTIFY_DELIVERY: {
+        struct SlyzNotifyDraft *d =
+            slyz_notify_draft(g_ndrafts, (int)args_i(args, argc, 0));
+        if (!d) { slyz3_ret_int(ret, -1); return 0; }
+        slyz3_ret_int(ret, (int64_t)slyz_notify_set_delivery(
+                          d, (int)args_i(args, argc, 1)));
+        return 0;
+    }
+
+    case SLE_SYS_NOTIFY_TTL: {
+        struct SlyzNotifyDraft *d =
+            slyz_notify_draft(g_ndrafts, (int)args_i(args, argc, 0));
+        if (!d) { slyz3_ret_int(ret, -1); return 0; }
+        slyz3_ret_int(ret, (int64_t)slyz_notify_set_ttl(
+                          d, args_i(args, argc, 1)));
+        return 0;
+    }
+
+    case SLE_SYS_NOTIFY_SEND: {
+        struct SlyzNotifyDraft *d =
+            slyz_notify_draft(g_ndrafts, (int)args_i(args, argc, 0));
+        if (!d) { slyz3_ret_int(ret, -1); return 0; }
+        if (!slyz_notify_ready(d)) {
+            slyz_notify_release(d);
+            slyz3_ret_int(ret, -1);
+            return 0;
+        }
+        int nid = host_notify_push(&d->req);
+        slyz_notify_release(d);
+        slyz3_ret_int(ret, (int64_t)nid);
+        return 0;
+    }
+
+    case SLE_SYS_NOTIFY_HOOK:
+        /* 命令行宿主没有事件队列可回投，绑定请求如实拒绝。 */
+        slyz3_ret_int(ret, -1);
+        return 0;
+
+    case SLE_SYS_NOTIFY_CANCEL:
+    case SLE_SYS_NOTIFY_REMOVE:
+        slyz3_ret_int(ret, (int64_t)host_notify_drop(
+                          (uint32_t)args_i(args, argc, 0)));
+        return 0;
+
+    case SLE_SYS_NOTIFY_COUNT:
+        slyz3_ret_int(ret, (int64_t)g_notify_n);
+        return 0;
+
+    case SLE_SYS_NOTIFY_READ: {
+        struct HostNotifyRec *r =
+            host_notify_find((uint32_t)args_i(args, argc, 0));
+        if (!r) { slyz3_ret_int(ret, 0); return 0; }
+        r->read = 1;
+        slyz3_ret_int(ret, 1);
+        return 0;
+    }
+
+    case SLE_SYS_NOTIFY_LIST: {
+        int idx = (int)args_i(args, argc, 0);
+        if (idx < 0 || idx >= g_notify_n) { slyz3_ret_nil(ret); return 0; }
+        struct HostNotifyRec *r = &g_notify[g_notify_n - 1 - idx];
+
+        if (!slyz3_ret_arr(vm, ret, SLE_NOTIFY_FIELDS)) return -1;
+        struct SlyzVal v;
+        v.type = SLYZ_T_INT;
+        v.aux = 0;
+        v.u.i = (int64_t)r->id;
+        slyz3_arr_set(vm, ret, SLE_NOTIFY_F_ID, v);
+        v.u.i = (int64_t)r->buttons;
+        slyz3_arr_set(vm, ret, SLE_NOTIFY_F_BUTTONS, v);
+        v.u.i = (int64_t)r->read;
+        slyz3_arr_set(vm, ret, SLE_NOTIFY_F_READ, v);
+        v.u.i = (int64_t)r->delivery;
+        slyz3_arr_set(vm, ret, SLE_NOTIFY_F_DELIVERY, v);
+
+        struct SlyzVal s;
+        if (slyz3_ret_str(vm, &s, r->app, -1)) {
+            slyz3_arr_set(vm, ret, SLE_NOTIFY_F_APP, s);
+            slyz3_val_release(vm, s);
+        }
+        if (slyz3_ret_str(vm, &s, r->title, -1)) {
+            slyz3_arr_set(vm, ret, SLE_NOTIFY_F_TITLE, s);
+            slyz3_val_release(vm, s);
+        }
+        if (slyz3_ret_str(vm, &s, r->body, -1)) {
+            slyz3_arr_set(vm, ret, SLE_NOTIFY_F_BODY, s);
+            slyz3_val_release(vm, s);
+        }
+        return 0;
+    }
+
+    case SLE_SYS_NOTIFY_PENDING:
+        /* 没有点击来源，队列永远是空的。返回 nil 而不是 0：
+         * 脚本里 `if (x == nil)` 与内核宿主的行为完全一致。 */
+        slyz3_ret_nil(ret);
+        return 0;
+
+    case SLE_SYS_NOTIFY_LAUNCH:
+        if (!slyz3_ret_str(vm, ret, "", 0)) return -1;
+        return 0;
+
     case SLE_SYS_INPUT: {
         const char *prompt = arg_str(args, argc, 0, NULL);
         char line[512];
-
         /* 已经 EOF 过就不要再打提示符：退出请求要等当前 step 窗口
          * 结束才生效，这期间应用还会反复调用 input，重复打印会把
          * 面板刷满同一条 "slyzfs>"。 */

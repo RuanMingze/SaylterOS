@@ -23,7 +23,7 @@
  * 按配置打开串口日志。重复调用会先释放上一份日志句柄。 */
 void faultlab_init(void);
 
-/* 故障类型（与 samples/sylfault.slyzcode 的按钮顺序一致）：
+/* 故障类型（与 samples/sylfault3.slyz3 的按钮顺序一致）：
  *   0 手动触发      1 除零          2 空指针
  *   3 非法指令      4 双重释放      5 栈溢出
  *   6 内存耗尽      7 IRQL 违规     8 安全校验失败

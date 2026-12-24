@@ -32,7 +32,8 @@ extern void *slyzfs_open(const char *path, const char *mode);
 extern int   slyzfs_read(void *fh, uint8_t *buf, int n);
 extern void  slyzfs_close(void *fh);
 
-/* 与 shell.c / gui.c 中一致（71 字节）的目录项布局，只取 size 字段。 */
+/* 与 src/include/slysfs.h 的 struct SlysDirEntry 逐字节一致（280 字节，
+ * SlyzFS v2 模块 ABI）的目录项布局，这里只取 size 字段。 */
 #pragma pack(push, 1)
 struct PeDirEntry {
     uint8_t  type;

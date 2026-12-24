@@ -18,6 +18,7 @@
 #include "io.h"
 #include "net.h"
 #include "task.h"
+#include "boot_state.h"
 
 #define AUDIO_DRIVER_PATH "system\\drivers\\audio.slys"
 
@@ -42,6 +43,14 @@ static void copy_str(char *dst, const char *src, int cap) {
 
 void audio_init(void) {
     if (g_drv) return;
+
+    /* 恢复环境不加载音频驱动：需求明确要求恢复环境禁用非必要服务。
+     * 恢复环境本来就不进 GUI，这里是第二道闸——即使有人在 recovery>
+     * 里手工执行 audiotest，也不会把 audio.slys 拉起来。 */
+    if (boot_recovery_mode()) {
+        kserial_puts("[SLYS] audio driver skipped: recovery environment\r\n");
+        return;
+    }
 
     void *entry = 0;
     char name[24];

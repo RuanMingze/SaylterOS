@@ -27,6 +27,7 @@
 #include "task.h"
 #include "io.h"
 #include "tty.h"
+#include "vmguest.h"
 
 /* 串口专用输出（实现在 shell.c）：心跳、事件这类后台日志一律走这里，
  * 不经过 printk，因此不会出现在终端屏幕上。 */
@@ -358,6 +359,11 @@ uint32_t sched_switch_count(void) {
 
 void sched_poll(void) {
     if (!g_initialized) return;
+
+    /* VMware 客户机周期任务（内部 1 秒节流）：宿主时间会漂，TTY 里
+     * 也要定期回写 RTC。GUI 主循环在 gui_core 的鼠标轮询处另行驱动，
+     * 两条路径都调同一个节流函数，不会重复同步。 */
+    vmguest_tick();
 
     uint64_t now = g_ticks;
     if (now < g_last_report_tick) return;

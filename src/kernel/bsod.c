@@ -143,7 +143,11 @@ void bsod(uint32_t stop_code, const char *reason) {
     bsod_text(16, 3, line);
 
     bsod_text(18, 3, "Press the power button or reset the machine to restart.");
-    bsod_text(20, 3, "If this persists, check the serial log for the crash reason.");
+    /* 屏幕上这两行是用户唯一能带走的东西，必须自足：
+     * 不能再写"去看串口日志"——QEMU 用户不知道串口是什么，真机用户
+     * 根本没有串口，那句话等于把人指进死胡同。STOP 码与 Reason 就
+     * 在上方，抄下来即可定位。 */
+    bsod_text(20, 3, "Write down the STOP code and Reason above before restarting.");
 
     /* 把刚写入的串口摘要刷进磁盘日志（若开启了串口落盘）。
      * 刷新期间串口静默，因此不会再次产生新的日志字节。 */

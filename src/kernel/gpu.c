@@ -1863,6 +1863,43 @@ void gpu_batch_end(void) {
     (void)gpu_virtio_disable();
 }
 
+void gpu_batch_end_async(void) {
+    int rc;
+
+    if (g_backend != GPU_BACKEND_VIRTIO || !g_ready) return;
+
+    rc = virtio_gpu_batch_end_async();
+    if (rc == 0) return;
+    if (virtio_gpu_ready()) return;
+    (void)gpu_virtio_disable();
+}
+
+int gpu_sync(void) {
+    if (g_backend != GPU_BACKEND_VIRTIO || !g_ready) return 0;
+    return virtio_gpu_sync();
+}
+
+int gpu_scanout_slots(void) {
+    if (g_backend != GPU_BACKEND_VIRTIO || !gpu_ready()) return 1;
+    return virtio_gpu_slot_count();
+}
+
+int gpu_scanout_slot_index(void) {
+    if (g_backend != GPU_BACKEND_VIRTIO || !gpu_ready()) return 0;
+    return virtio_gpu_scanout_slot();
+}
+
+int gpu_scanout_switch_slot(int slot, int async) {
+    if (g_backend != GPU_BACKEND_VIRTIO || !gpu_ready()) return -1;
+    return virtio_gpu_slot_switch(slot, async);
+}
+
+int gpu_scanout_upload_slot(int slot, uint16_t x, uint16_t y,
+                            uint16_t w, uint16_t h, int async) {
+    if (g_backend != GPU_BACKEND_VIRTIO || !gpu_ready()) return -1;
+    return virtio_gpu_slot_upload(slot, x, y, w, h, async);
+}
+
 int gpu_copy_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     if (!gpu_ready() || g_busy) {
         return -1;

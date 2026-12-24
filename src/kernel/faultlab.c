@@ -22,7 +22,8 @@ extern int   slyzfs_read(void *fh, uint8_t *buf, int n);
 extern int   slyzfs_write(void *fh, const uint8_t *buf, int n);
 extern void  slyzfs_close(void *fh);
 
-/* 与 shell.c / gui.c 保持逐字节一致的 71 字节目录项。
+/* 与 src/include/slysfs.h 的 struct SlysDirEntry 逐字节一致（280 字节，
+ * SlyzFS v2 模块 ABI）的目录项。
  * 只用到 type，但布局必须完整，否则 stat 写入会越界。 */
 #pragma pack(push, 1)
 struct FlDirEntry {

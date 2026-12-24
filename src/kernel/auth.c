@@ -16,6 +16,7 @@
 #include "crypto.h"
 #include "tty.h"
 #include "keyboard.h"
+#include "vmguest.h"
 
 /* ---- SlyzFS 接口 ---- */
 extern void* slyzfs_open(const char* path, const char* mode);
@@ -91,6 +92,10 @@ static int auth_parse_int(const char *s, int *out) {
 }
 
 static void auth_pause(void) {
+    /* 登录界面同样是"空闲等待"：宿主推来的剪贴板/拖拽事件必须在这里
+     * 也能被取走，否则用户登录前复制的文本要等到登录后才生效。 */
+    vmguest_poll();
+
     for (volatile int i = 0; i < 20000; i++) {
         __asm__ volatile ("nop");
     }

@@ -130,6 +130,18 @@ int net_http_get(const char *url, char *out, int cap, int *status_out,
 int net_http_get_ex(const char *url, char *out, int cap, int *status_out,
                     char *ctype_out, int ctype_cap, int insecure);
 
+/* POST：与 GET 共用同一条客户端实现（重定向、chunked、TLS 校验
+ * 只有一份代码）。auth 传 Bearer 后面的 token，不带 "Bearer " 前缀；
+ * body 是 JSON 文本，长度由调用方给出（不假设 NUL 结尾）。
+ * SNS 客户端的注册与 ack 走这条。 */
+int net_http_post(const char *url, const char *body, int body_len,
+                  const char *ctype, const char *auth,
+                  char *out, int cap, int *status_out, int insecure);
+
+/* 带 Bearer token 的 GET：SNS 拉取消息用（服务端的 GET 路由）。 */
+int net_http_get_auth(const char *url, const char *auth,
+                      char *out, int cap, int *status_out, int insecure);
+
 /* ============================================================
  * 异步 HTTP 任务（GUI 浏览器专用）
  * ------------------------------------------------------------
@@ -186,11 +198,28 @@ enum {
 
 enum {
     NET_ASYNC_GET   = 0,
-    NET_ASYNC_RANGE = 1
+    NET_ASYNC_RANGE = 1,
+    /* POST：SNS 客户端的注册 / ack。请求体与 Bearer token 都拷进
+     * 请求槽（定长，不走动态分配）：异步任务运行期间调用方的栈
+     * 早就退掉了，指针不能留。 */
+    NET_ASYNC_POST  = 2,
+    /* 带 Bearer 的 GET：SNS 拉取消息用。不能拿 POST 冒充——
+     * 服务端的 GET 路由不认 POST，会直接 404。 */
+    NET_ASYNC_GET_AUTH = 3
 };
 
 int  net_async_submit(int kind, const char *url, uint32_t offset,
                       uint32_t length, char *out, int cap, int insecure);
+
+/* 异步 POST。body 与 auth 会被拷进请求槽，调用方可以立刻复用缓冲。 */
+int  net_async_submit_post(const char *url, const char *body, int body_len,
+                           const char *auth, char *out, int cap,
+                           int insecure);
+
+/* 带 Bearer token 的异步 GET。 */
+int  net_async_submit_get_auth(const char *url, const char *auth,
+                               char *out, int cap, int insecure);
+
 int  net_async_state(int ticket);
 int  net_async_take(int ticket, int *code, int *len, uint32_t *total);
 void net_async_release(int ticket);
