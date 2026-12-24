@@ -37,7 +37,8 @@ extern void kserial_puts(const char *s);
 extern void kserial_dec32(uint32_t v);
 extern void kserial_hex32(uint32_t v);
 
-/* 与 shell.c / pe.c 一致的 71 字节目录项，只用到 size。 */
+/* 与 src/include/slysfs.h 的 struct SlysDirEntry 逐字节一致（280 字节，
+ * SlyzFS v2 模块 ABI）的目录项，这里只用到 size。 */
 #pragma pack(push, 1)
 struct GuiPeDirEntry {
     uint8_t  type;

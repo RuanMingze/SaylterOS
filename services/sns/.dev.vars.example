@@ -1,0 +1,10 @@
+# 本地开发用的密钥样例。复制成 .dev.vars 再填真实值，.dev.vars 不进版本库。
+#
+# 生成方式（任意 32 字节随机，base64url）：
+#   node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+#
+# 两把钥匙分开是刻意的：
+#   SNS_PROVISION_KEY  只允许注册设备
+#   SNS_PUSH_KEY       允许往任意已注册设备投递
+SNS_PROVISION_KEY=replace-me-with-32-bytes-random
+SNS_PUSH_KEY=replace-me-with-32-bytes-random

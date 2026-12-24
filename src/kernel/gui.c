@@ -30,6 +30,10 @@
 #include "reboot.h"
 #include "net.h"
 #include "gui.h"
+#include "slyz_ring3.h"
+#include "notification.h"
+#include "applist.h"
+#include "sns_client.h"
 #include "debug.h"
 #include "shell.h"
 #include "html.h"
@@ -60,6 +64,7 @@
 #include "saylter_version.h"
 #include "a11y.h"
 #include "fwcfg.h"
+#include "boot_state.h"
 
 /* 界面文案统一走语言包：LTR("Files") 在当前语言为中文时返回"文件"，
  * 未收录的条目自动回退英文，新增语言不需要改任何调用点。 */
@@ -103,8 +108,9 @@ static void perf_boot_stage(const char *name) {
 /* ============================================================
  * SlyzFS 接口与目录项镜像
  * ------------------------------------------------------------
- * 结构必须与 slyzfs_bridge.cpp 的 SlyzDirEntry 逐字节一致（71 字节），
- * 否则按数组下标访问会整体错位。shell.c 里有一份同样的定义。
+ * 结构必须与 src/include/slysfs.h 的 struct SlysDirEntry 逐字节一致
+ * （280 字节，SlyzFS v2 模块 ABI），否则按数组下标访问会整体错位。
+ * shell.c 里有一份同样的定义。
  * ============================================================ */
 
 #pragma pack(push, 1)
@@ -4431,6 +4437,9 @@ static void term_execute(void) {
                 } else {
                     term_print("run: cannot start this SLYZ program", 7);
                     term_newline();
+                    term_print("     reason: ", 3);
+                    term_print(slyz_r3_last_error(), 7);
+                    term_newline();
                 }
                 term_prompt();
                 return;
@@ -7396,7 +7405,7 @@ static void slyz_stem(const char *path, char *out, int cap) {
 
 /* 启动一个 SLYZ 程序并返回它占用的窗口；失败返回 -1。
  * 已知应用映射到桌面固定的窗口 id，未知程序使用通用 Slyz 窗口。 */
-static int gui_app_open_path(const char *path) {
+static int gui_app_open_path_arg(const char *path, const char *arg) {
     if (!path || !*path) return -1;
 
     char stem[64];
@@ -7409,8 +7418,12 @@ static int gui_app_open_path(const char *path) {
     else if (g_strcmp(stem, "files") == 0) win = WIN_FILES;
     else if (g_strcmp(stem, "media") == 0) win = WIN_MEDIA;
 
-    if (!gui_app_start(win, path)) return -1;
+    if (!gui_app_start_arg(win, path, arg)) return -1;
     return win;
+}
+
+static int gui_app_open_path(const char *path) {
+    return gui_app_open_path_arg(path, 0);
 }
 
 /* 扩展名比较（大小写不敏感） */
@@ -7439,6 +7452,13 @@ static int gui_open_media(const char *path) {
 }
 
 int gui_open_file_path(const char *path) {
+    return gui_open_file_path_arg(path, 0);
+}
+
+/* 带启动参数的打开：只有 .slyz 程序会消费 arg，其余类型忽略。
+ * applist 的 launch 路径走这里——它需要把通知的参数一并交给应用，
+ * 但又不该自己去分配窗口号。 */
+int gui_open_file_path_arg(const char *path, const char *arg) {
     if (!path || !path[0]) return -1;
 
     if (gui_ext_is(path, ".mp3")) {
@@ -7446,7 +7466,7 @@ int gui_open_file_path(const char *path) {
     }
 
     if (gui_slyz_is_program(path)) {
-        int win = gui_app_open_path(path);
+        int win = gui_app_open_path_arg(path, arg);
         if (win >= 0) {
             win_open(win);
             g_focus = win;
@@ -7820,6 +7840,18 @@ static void gui_desktop_key(char key) {
         return;
     }
 
+    /* 通知中心是浮在最上面的面板：Esc 关它，其它按键继续往下走
+     * （用户可能一边看通知一边用快捷键切应用）。 */
+    if (gui_notify_key(key)) return;
+
+    /* 通知中心入口。键盘层拿不到 Win 修饰键（8042 轮询只给字符），
+     * 所以这里用无焦点时的单键 n，与 f/e/t/b/s/m 那套启动键一致。 */
+    if (g_focus < 0 && (key == 'n' || key == 'N')) {
+        if (gui_notify_center_open()) gui_notify_close_center();
+        else gui_notify_open_center();
+        return;
+    }
+
     /* PrtSc：先抓屏，再弹保存位置选择。 */
     if (key == (char)0xFB) {
         gui_dialog_open_screenshot();
@@ -8017,6 +8049,11 @@ static void gui_desktop_key(char key) {
 
 
 static void gui_desktop_click(int x, int y) {
+    /* 通知浮层是全屏最上层（连模态对话框都压得住）：点 toast、
+     * 点通知中心、点铃铛都必须先经过它。返回 1 表示这次点击
+     * 已经被通知层消化，桌面不要再往下分发。 */
+    if (gui_notify_click(x, y)) return;
+
     if (gui_dialog_active()) {
         gui_dialog_click(x, y);
         return;
@@ -8363,6 +8400,11 @@ static int gui_desktop_run(void) {
          * 应用自己开窗后才进入逐帧重绘节奏。 */
         gui_pe_frame();
 
+        /* SLYZ v3 应用：每个应用一个 ring3 进程，这里给每个存活应用
+         * 一个时间片（定时器 tick 到点强制切走，不依赖应用主动让出），
+         * 并回收退出/崩溃的进程。 */
+        slyz_r3_frame();
+
         /* 无障碍：处理 Shift 长按（筛选键）与连按（粘滞键）的确认请求。
          * 模态框内部自己渲染并读键，用户回答后立即回到正常循环；
          * 这段时间不推进 SLYZ/PE 应用，与其它模态对话框行为一致。 */
@@ -8393,15 +8435,31 @@ static int gui_desktop_run(void) {
         int old_mx = g_mx;
         int old_my = g_my;
 
+        /* 通知层的节拍：先让到期的组消失、把新通知并进组，
+         * 再采样鼠标。顺序反过来会让"这一帧刚弹出的通知"
+         * 直到下一帧才拿到 hover 判定。 */
+        gui_notify_tick();
+        gui_notify_sync();
+        sns_client_tick();
+        /* 通知子系统的节拍：过期清理与落盘节流。与渲染分开是因为
+         * 它属于内核数据，即使通知层这一帧没画东西也必须推进。 */
+        notification_tick();
+
         gui_mouse_update();
+
+        /* 通知浮层与铃铛的悬停：只更新状态并标脏，不消费输入。 */
+        gui_notify_hover(g_mx, g_my);
 
         /* 记录"输入到达"的时间戳；present 完成后就能算出输入→可见延迟。 */
         int input_seen = (old_mx != g_mx) || (old_my != g_my) ||
                          g_mclicked || g_rclicked;
         if (input_seen && !event_us) event_us = net_now_us();
 
-        /* 鼠标滚轮：模态对话框优先，其次内容区内的 SLYZ 应用，
-         * 终端窗口沿用历史滚动。 */
+        /* 鼠标滚轮：通知中心/展开组优先，其次模态对话框、内容区内的
+         * SLYZ 应用，终端窗口沿用历史滚动。 */
+        if (g_mwheel != 0 && gui_notify_wheel(g_mwheel)) {
+            g_mwheel = 0;
+        }
         if (g_mwheel != 0 && gui_dialog_active()) {
             gui_dialog_wheel(g_mwheel);
             g_mwheel = 0;
@@ -8853,6 +8911,15 @@ void gui_main(void) {
     gui_app_init();
     perf_boot_stage("apps");
 
+    /* 通知子系统：必须在 SlyzFS 就绪之后（库文件在 etc\notify\ 下），
+     * 且必须早于第一个应用启动——应用一起来就可能发通知。 */
+    notification_init();
+    /* 应用注册表：launch 档的前置。文件不存在时表为空，不是错误。 */
+    applist_reload();
+    /* SNS 客户端：配置缺失时整体休眠，本地通知不受影响。 */
+    sns_client_init();
+    perf_boot_stage("notify");
+
     /* 任务栏固定应用与顺序来自 etc\desktop.cfg */
     gui_taskbar_prefs_load();
 
@@ -8908,6 +8975,11 @@ void gui_main(void) {
         gui_boot_stage(4);
     }
     perf_boot_stage("splash3");
+
+    /* 图形启动已走完全部阶段，下一帧就是登录界面：这是"正常启动
+     * 成功"的盖章点。它只写一个裸扇区，不依赖 SlyzFS，所以文件系统
+     * 半死不活时也不会被误判成启动成功。 */
+    boot_mark_ok();
 
     for (;;) {
         int uid = gui_login_screen();

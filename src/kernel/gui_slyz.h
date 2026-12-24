@@ -30,6 +30,11 @@ void gui_app_begin_frame(void);
 
 /* 启动/停止某个窗口上的 SLYZ 程序。返回 1 成功。 */
 int  gui_app_start(int win, const char *path);
+
+/* 带启动参数的启动。参数写进 SaylterSlyzRunArgs.arg，
+ * 解释器用 notify.launch() 读取；通知 launch 档走这条。 */
+int  gui_app_start_arg(int win, const char *path, const char *arg);
+
 void gui_app_stop(int win);
 
 /* 该窗口是否由 SLYZ 应用接管 */

@@ -159,8 +159,9 @@ enum {
      * 能力要求：提交与资源类要 CAP_GPU；SCANOUT_BIND 与 RESET
      * 额外要 CAP_ADMIN（改扫描输出等于抢屏幕，属于权限问题）。
      *
-     * 当前实现状态：只有 48 / 61 / 62 可用，其余返回 SAYLTER_EIO。
-     * 这不是"预留号"，而是先把 ABI 冻结，再逐步填实现。 */
+     * 当前实现状态：48..62 全部可用。提交路径的语义校验在内核
+     * sgds_core.c 里，内核内置客户端（桌面合成器）走同一套函数，
+     * 不再另写一份。 */
     SYS_SGDS_QUERY           = 48,
     SYS_SGDS_DEVICE_OPEN     = 49,
     SYS_SGDS_DEVICE_CLOSE    = 50,
@@ -176,7 +177,130 @@ enum {
     SYS_SGDS_FLIP            = 60,
     SYS_SGDS_STATUS          = 61,
     SYS_SGDS_RESET           = 62,
-    SYS_SGDS_RESERVED        = 63
+    SYS_SGDS_RESERVED        = 63,
+
+    /* ------------------------------------------------------------
+     * Slyz3 ring3 运行时（64 起）
+     * ------------------------------------------------------------
+     * SLYZ v3 解释器不再跑在内核里：每个 .slyz 应用是一个独立 ring3
+     * 进程（slyzrun），解释器随进程一起加载，宿主能力全部经这批调用
+     * 进内核。这样应用的死循环由定时器时间片抢占，崩溃只杀自己，
+     * 内核不再为任何一个脚本帧负责。
+     *
+     * 约定与 SYS_GUI_* 一致：结构体定长、参数只走标量或用户态指针，
+     * 内核按 sizeof 校验后整块拷入内核栈，绝不直接解引用用户指针。
+     *
+     * 号段划分：
+     *   64-73   文本输出与窗口/表面/文字/事件（显示主干）
+     *   74-77   图片（BMP/PNG 解码仍在内核，进程只拿句柄）
+     *   78-83   配置与时间
+     *   84-88   音频
+     *   89-93   声明式界面（markup/style/present）
+     *   94      系统信息快照
+     *   95-98   通知系统（T2）
+     *   99      故障注入（需 CAP_ADMIN）
+     *   100-103 进程与桌面集成（exec / open / beep / proc）
+     * ------------------------------------------------------------ */
+
+    SYS_SLYZ_TEXT_OUT   = 64,  /* rdi=va, rsi=len, rdx=mode(0 标准/1 错误) */
+    SYS_SLYZ_WIN_OPEN   = 65,  /* rdi=struct SaylterWinOpen *，返回 1 = 成功 */
+    SYS_SLYZ_WIN_STATE  = 66,  /* rdi=struct SaylterWinState * */
+    SYS_SLYZ_WIN_TITLE  = 67,  /* rdi=va, rsi=len */
+    SYS_SLYZ_WIN_CLOSE  = 68,  /* 应用请求关闭自己的窗口 */
+    SYS_SLYZ_SURFACE    = 69,  /* rdi=struct SaylterSurface * */
+    SYS_SLYZ_COMMIT     = 70,  /* rdi=x, rsi=y, rdx=w, r10=h */
+    SYS_SLYZ_TEXT_DRAW  = 71,  /* rdi=struct SaylterTextDraw * */
+    SYS_SLYZ_EVENT      = 72,  /* rdi=struct SaylterGuiEvent *，1 取到 / 0 空 */
+    SYS_SLYZ_FLUSH      = 73,  /* 本帧绘制结束：主动让出剩余时间片 */
+
+    SYS_SLYZ_IMG_LOAD   = 74,  /* rdi=path, rsi=len -> 句柄 / 负错误码 */
+    SYS_SLYZ_IMG_INFO   = 75,  /* rdi=handle, rsi=&w, rdx=&h -> 0 / 负 */
+    SYS_SLYZ_IMG_DRAW   = 76,  /* rdi=handle, rsi=x, rdx=y, r10=w, r8=h */
+    SYS_SLYZ_IMG_FREE   = 77,  /* rdi=handle */
+
+    SYS_SLYZ_CFG_GET    = 78,  /* rdi=key, rsi=out, rdx=cap -> 长度 / 负 */
+    SYS_SLYZ_CFG_SET    = 79,  /* rdi=key, rsi=value -> 0 / 负 */
+    SYS_SLYZ_CFG_KEYS   = 80,  /* rdi=out, rsi=cap -> 数量；键名以 '\n' 分隔 */
+    SYS_SLYZ_TIME_NOW   = 81,  /* -> Unix 秒 */
+    SYS_SLYZ_TIME_LOCAL = 82,  /* rdi=int[7]：年月日时分秒星期 -> 0 / 负 */
+    SYS_SLYZ_TIME_TEXT  = 83,  /* rdi=kind(0 时间/1 日期), rsi=out, rdx=cap */
+
+    SYS_SLYZ_AUDIO_PLAY   = 84, /* rdi=path, rsi=len -> 0 / 负 */
+    SYS_SLYZ_AUDIO_STOP   = 85,
+    SYS_SLYZ_AUDIO_PAUSE  = 86, /* rdi=1 暂停 / 0 继续 */
+    SYS_SLYZ_AUDIO_QUERY  = 87, /* rdi=0 状态 / 1 位置 / 2 时长 -> int */
+    SYS_SLYZ_AUDIO_VOLUME = 88, /* rdi=音量 0..100；-1 = 只查询 */
+
+    SYS_SLYZ_UI_MARKUP  = 89,  /* rdi=va, rsi=len -> 0 / 负 */
+    SYS_SLYZ_UI_STYLE   = 90,  /* rdi=va, rsi=len -> 0 / 负 */
+    SYS_SLYZ_UI_PRESENT = 91,  /* -> 本轮投递的事件条数；绘制在时间片内完成 */
+    SYS_SLYZ_UI_SET     = 92,  /* rdi=控件 id, rsi=text, rdx=len -> 0 / 负 */
+    SYS_SLYZ_UI_GET     = 93,  /* rdi=控件 id, rsi=out, rdx=cap -> 长度 / 负 */
+
+    SYS_SLYZ_INFO       = 94,  /* rdi=key -> int，键值见 SLE_INFO_* */
+
+    /* ---- 通知系统（T2） ----
+     * 三个动作号对齐 Slyz API：send / cancel / list / action。
+     * send 的请求体是定长结构：标题、正文、图标、图片、最多 3 个按钮、
+     * 交付方式。超过 3 个按钮由内核直接拒绝（SAYLTER_EINVAL），
+     * 不做静默截断；delivery=launch 时还要求应用在 applist.cfg 里
+     * 有一条有效注册（.slyz 主程序 + .slyzu 卸载程序都存在）。 */
+    SYS_SLYZ_NOTIFY_SEND    = 95,  /* rdi=struct SaylterNotifySend * -> id / 负 */
+    SYS_SLYZ_NOTIFY_CANCEL  = 96,  /* rdi=id -> 1 已撤销 / 0 不存在 */
+    SYS_SLYZ_NOTIFY_LIST    = 97,  /* rdi=out, rsi=cap, rdx=&count -> 条数 / 负 */
+    SYS_SLYZ_NOTIFY_ACTION  = 98,  /* rdi=struct SaylterNotifyAction * -> 1 取到 / 0 空 */
+
+    /* 故障注入：只有 CAP_ADMIN 能做。普通应用触发 STOP 码等于把整机
+     * 打下去，这条调用绝不能对任意脚本开放。 */
+    SYS_SLYZ_FAULT          = 99,  /* rdi=kind -> 不返回（成功注入后停机） */
+
+    SYS_SLYZ_EXEC           = 100, /* rdi=cmdline, rsi=len -> 退出码 */
+    SYS_SLYZ_OPEN           = 101, /* rdi=path, rsi=len -> 0 已转交桌面打开 */
+    SYS_SLYZ_BEEP           = 102, /* rdi=频率, rsi=毫秒 */
+    SYS_SLYZ_PROC           = 103, /* rdi=下标, rsi=字段 -> int，见 SLE_PROC_* */
+
+    /* ------------------------------------------------------------
+     * 文件系统（104 起）
+     * ------------------------------------------------------------
+     * 为什么不复用 SYS_OPEN/SYS_READ：脚本的 fs.* 是"整文件读写"，
+     * 每次都要在用户态拼一遍 open/read/close 循环，而且删除、建目录、
+     * 复制、移动在通用 syscall 里根本没有对应入口。这里按脚本语义
+     * 开号，宿主实现直接调用内核 SlyzFS 桥接层 —— 与旧的内核态
+     * 宿主走同一条路径，权限检查、目录项结构都只有一份。
+     *
+     * 路径一律是 (va, len) 形式，内核侧校验 NUL 结尾与长度上限。
+     * ------------------------------------------------------------ */
+
+    SYS_SLYZ_FS_READ    = 104, /* rdi=path, rsi=len, rdx=out, r10=cap -> 字节数 */
+    SYS_SLYZ_FS_WRITE   = 105, /* rdi=path, rsi=len, rdx=text, r10=len -> 字节数 */
+    SYS_SLYZ_FS_EXISTS  = 106, /* rdi=path, rsi=len -> 1 存在 / 0 不存在 */
+    SYS_SLYZ_FS_LIST    = 107, /* rdi=path, rsi=len, rdx=out, r10=cap -> 字节数（'\n' 分隔） */
+    SYS_SLYZ_FS_ENTRIES = 108, /* 同上，每行 "name\ttype\tsize" */
+    SYS_SLYZ_FS_REMOVE  = 109, /* rdi=path, rsi=len -> 0 / 负 */
+    SYS_SLYZ_FS_MKDIR   = 110, /* rdi=path, rsi=len -> 0 / 负 */
+    SYS_SLYZ_FS_RMDIR   = 111, /* rdi=path, rsi=len -> 0 / 负 */
+    SYS_SLYZ_FS_COPY    = 112, /* rdi=src, rsi=slen, rdx=dst, r10=dlen -> 字节数 */
+    SYS_SLYZ_FS_MOVE    = 113, /* rdi=src, rsi=slen, rdx=dst, r10=dlen -> 0 / 负 */
+    SYS_SLYZ_FS_STAT    = 114, /* rdi=path, rsi=len, rdx=int32[5] -> 0 / 负 */
+    SYS_SLYZ_IMG_DRAW_CIRCLE = 115, /* rdi=handle, rsi=cx, rdx=cy, r10=radius */
+    SYS_SLYZ_UI_SHOW    = 116, /* rdi=id, rsi=id_len, rdx=on -> 0 / 负 */
+    SYS_SLYZ_UI_VALUE   = 117, /* rdi=id, rsi=id_len, rdx=value -> 0 / 负 */
+    /* rdi=槽位（SLE_THEME_*）-> 0xRRGGBB；未知槽位返回 -1。
+     * ring3 应用拿不到内核的调色板，"没有这条调用"的表现就是
+     * ui.theme() 全部落空、主题色变 0，整窗渲染成黑色。 */
+    SYS_SLYZ_THEME_GET  = 118,
+
+    /* ---- 通知系统的补充动作（119..121） ----
+     * 95..98 已经固定给 send / cancel / list / action 四个动作，
+     * 而语言层的 count / read / remove 是三条不同语义的独立动作：
+     *   count  只读一条计数，不该为了它去循环调 list；
+     *   read   改已读位，与"删除"完全是两件事；
+     *   remove 才是删除。
+     * 把 read 硬塞进 cancel 会让"标记已读"把通知删掉——这种语义
+     * 混淆比多占三个号段贵得多。 */
+    SYS_SLYZ_NOTIFY_COUNT  = 119, /* -> 通知总数 */
+    SYS_SLYZ_NOTIFY_READ   = 120, /* rdi=id -> 1 已标记 / 0 不存在 */
+    SYS_SLYZ_NOTIFY_REMOVE = 121  /* rdi=id -> 1 已删除 / 0 不存在 */
 };
 
 
@@ -213,6 +337,7 @@ enum {
 #define SAYLTER_ENOTDIR  (-7)   /* 目标不是目录 */
 #define SAYLTER_EPERM    (-8)   /* 进程缺少对应能力 */
 #define SAYLTER_ETIMEDOUT (-9)  /* 服务未在约定时间内回复（超时 / 已崩溃） */
+#define SAYLTER_EBUSY    (-10)  /* 资源忙：提交环满 / 对象仍被引用 */
 
 /* 打开模式 */
 #define SAYLTER_O_RDONLY 0u
@@ -371,6 +496,14 @@ struct SaylterDraw {
 #define SAYLTER_GUI_EV_RBUTTON 8   /* a = 1 按下 / 0 抬起, b = x, c = y */
 #define SAYLTER_GUI_EV_MOVE    9   /* a = x, b = y, c = 是否按住 */
 
+/* 通知按钮点击：a = 通知 id, b = 按钮索引, c = 保留。
+ *
+ * 这条事件由内核在用户点按钮时直接推进应用的事件队列——不是应用
+ * 去轮询的动作，也不是"下次启动再看"的落盘记录。应用的事件循环
+ * 把它分发给 notify.hook 绑定的处理函数，语义等价于 Windows 的
+ * Toast 激活回调。 */
+#define SAYLTER_GUI_EV_NOTIFY 10
+
 /* 光标形状编号（与内核 GUI_CURSOR_* 一一对应） */
 #define SAYLTER_CURSOR_ARROW 0
 #define SAYLTER_CURSOR_IBEAM 1
@@ -431,6 +564,77 @@ struct SaylterFbInfo {
     uint32_t height;
     uint32_t pitch;     /* 每行字节数 */
     uint32_t bpp;
+};
+
+/* ============================================================
+ * Slyz3 ring3 运行时（SYS_SLYZ_*）
+ * ------------------------------------------------------------
+ * 解释器搬进用户态之后，宿主能力必须有一条明确的边界。这里的
+ * 结构体就是那条边界上的一切：全部定长、全部显式宽度，内核侧
+ * 用 sizeof 与保留字段校验后才整块拷进内核栈。
+ *
+ * 窗口、表面、文字、事件四个结构体直接复用 SYS_GUI_* 的那一套
+ * （SaylterWinOpen / SaylterSurface / SaylterTextDraw /
+ * SaylterGuiEvent）：同一个桌面、同一套合成路径，Slyz 应用与
+ * ring3 PE 应用看到的行为必须一致，不允许两套语义。
+ * ============================================================ */
+
+/* 通知系统的结构体与字段上限单独放在 slyz_notify_abi.h：
+ * Windows 的 <sys/stat.h> 会把 SYS_OPEN / SYS_READ 定义成宏，
+ * 和本文件的 enum 撞名。命令行宿主只需要通知 ABI，不需要调用号表，
+ * 拆开之后它们可以安全地同时包含平台头。 */
+#include "slyz_notify_abi.h"
+
+/* SYS_SLYZ_UI_PRESENT 的事件出参。声明式界面的输入（点击/按键/值变更）
+ * 不带鼠标坐标，只需要"哪个控件、什么动作"，所以 id 用定长字符数组。
+ * 一次 present 最多带出一个事件，应用下一帧继续取（与旧 ui.present
+ * 的返回语义一致）。 */
+#define SAYLTER_UI_EV_ID_MAX 32
+
+struct SaylterUiEvent {
+    uint32_t type;                        /* SLYZUI_EV_* */
+    int32_t  code;                        /* 按键码或值 */
+    char     id[SAYLTER_UI_EV_ID_MAX];
+};
+
+/* ============================================================
+ * Slyz3 解释器进程的启动参数块
+ * ------------------------------------------------------------
+ * 内核在创建 slyzrun 进程之后、进入用户态之前，把这块结构写在
+ * 固定的一页用户地址上（USER_BASE + 16MB），解释器启动时直接读它。
+ *
+ * 为什么用固定地址而不是栈传参：栈顶在 USER_BASE + 8MB，镜像与
+ * 堆的布局都不适合在启动瞬间再算一次偏移；固定地址只依赖常量，
+ * 内核与用户态两侧不可能对不上。
+ *
+ * 16MB 这个位置不与任何一块区域重叠：
+ *   0..8MB    解释器镜像
+ *   8MB-64KB  用户栈
+ *   16MB      本参数块
+ *   32MB+     用户堆（SYS_SBRK）
+ * ============================================================ */
+
+#define SAYLTER_SLYZ_ARGS_VA    0x0000400010000000ull
+#define SAYLTER_SLYZ_ARGS_MAGIC 0x534C5A33u   /* "SLZ3" */
+#define SAYLTER_SLYZ_ARGS_VERSION 2u
+#define SAYLTER_SLYZ_PATH_MAX   128
+#define SAYLTER_SLYZ_ARG_MAX    64
+
+struct SaylterSlyzRunArgs {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t win;          /* 绑定的桌面窗口号；headless 应用为 0xFFFFFFFF */
+    uint32_t pid;          /* 内核登记的进程号（诊断用） */
+    uint32_t gui;          /* 1 = 图形会话 */
+    uint32_t reserved;
+    char     path[SAYLTER_SLYZ_PATH_MAX];
+    /* 启动参数。通知的 launch 档靠它把 "notify:<id>:<button>" 交给
+     * 应用，让"读到参数"与"启动后查 pendingActions 队列"两条路都
+     * 成立——任意一条失效都不会丢事件。
+     *
+     * 版本 1 的镜像没有这个字段，解释器按 version 判断是否存在；
+     * 新增字段放在末尾，旧解释器读 version=1 的参数块时不越界。 */
+    char     arg[SAYLTER_SLYZ_ARG_MAX];
 };
 
 #endif /* SAYLTER_SYSCALL_H */

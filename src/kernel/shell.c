@@ -40,6 +40,12 @@
 #include "unicode.h"
 #include "faultlab.h"
 #include "sgds.h"
+#include "vmguest.h"
+#include "vmrpci.h"
+#include "vmdnd.h"
+#include "vmci.h"
+#include "notification.h"
+#include "clipboard.h"
 #include "gpu.h"
 #include "gpu.h"
 #include "vbe.h"
@@ -62,12 +68,15 @@
 #include "gui_install.h"
 #include "boot_screen.h"
 #include "sfc.h"
+#include "boot_state.h"
 #include "saylter_version.h"
 
 /* ---- SlyzFS 目录项镜像结构 ----
- * 必须与 slyzfs.h 的 DirEntry 以及 bridge 层的 SlyzDirEntry 逐字节一致：
- * 71 = 1(type) + 52(name) + 2(start_cluster) + 4(size) + 4(created) + 4(modified) + 4(reserved)。
- * 不加 pack(1) 时编译器会按 4 字节对齐把结构撑到 72，数组下标访问会整体错位。 */
+ * 必须与 src/include/slysfs.h 的 struct SlysDirEntry 逐字节一致（280 字节）：
+ * 280 = 1(type) + 1(flags) + 2(name_len) + 256(name) + 4(size) + 4(start_lba)
+ *     + 4(created) + 4(modified) + 2(mode) + 1(uid) + 1(gid)。
+ * 这是 SlyzFS v2 模块 ABI；内核、fsd 与各个 GUI 模块各持一份同布局副本。
+ * 不加 pack(1) 时编译器会按 4 字节对齐把结构撑大，数组下标访问会整体错位。 */
 #pragma pack(push, 1)
 struct SlyzDirEntry {
     uint8_t  type;
@@ -95,6 +104,9 @@ extern int slyzfs_usage(uint32_t* total_clusters, uint32_t* used_clusters,
 extern int slyzfs_mklazy(void);
 /* 静默开关：启动页打印期间完成挂载，避免 [SlyzFS] 日志打乱启动画面 */
 extern void slyzfs_set_quiet(int quiet);
+/* 驱动日志静默：USB 鼠标/键盘是懒探测并按间隔重试的，进入交互会话
+ * 后必须收声，否则日志会插进正在编辑的命令行把输入冲掉。 */
+extern void usb_set_quiet(int quiet);
 /* 权限接口：登录层通过这些调用切换操作者身份 */
 extern void slyzfs_set_uid(int uid);
 extern int  slyzfs_get_uid(void);
@@ -1198,6 +1210,53 @@ static void readline(char *buf, int maxlen, uint16_t prompt_x) {
             return;
         }
 
+        /* 剪贴板快捷键：Ctrl+Shift+C / Ctrl+Ins 复制整行，
+         * Ctrl+Shift+V / Shift+Ins 把剪贴板内容插到光标处。
+         * 键码在 keyboard.c 里翻译（见 KB_KEY_COPY/KB_KEY_PASTE 的注释），
+         * 这里只做命令行语义。 */
+        if (c == KB_KEY_COPY) {
+            if (len <= 0) {
+                continue;
+            }
+            if (clipboard_set_text(buf, len, CLIP_SRC_LOCAL)) {
+                if (vmdnd_active()) {
+                    vmdnd_push_local_clipboard();
+                }
+                printk("\n[clip] copied %d bytes to system clipboard\n", len);
+            } else {
+                printk("\n[clip] copy failed (clipboard full?)\n");
+            }
+            redraw_line(buf, len, pos, prompt_x);
+            continue;
+        }
+
+        if (c == KB_KEY_PASTE) {
+            static char clipbuf[CLIP_TEXT_MAX + 1];
+            int clen = 0;
+
+            clipboard_get_text(clipbuf, (int)CLIP_TEXT_MAX, &clen);
+            if (clen > 0) {
+                /* 换行折成空格：命令行里回车等于"执行"，粘贴一段带换行
+                 * 的文本会连跑好几条命令，这在终端里是必须挡住的行为。 */
+                for (int i = 0; i < clen; i++) {
+                    if (clipbuf[i] == '\r' || clipbuf[i] == '\n') {
+                        clipbuf[i] = ' ';
+                    }
+                }
+                /* 行尾空间不够时按容量截断，不整批丢弃——用户至少能拿到
+                 * 前半段，而不是按了粘贴什么也没发生。 */
+                while (clen > 0 && len + clen > maxlen - 1) {
+                    clen--;
+                }
+                clipbuf[clen] = '\0';
+                if (clen > 0 &&
+                    shell_insert_utf8(buf, &len, &pos, maxlen, clipbuf)) {
+                    redraw_line(buf, len, pos, prompt_x);
+                }
+            }
+            continue;
+        }
+
         if (c == (char)0xF0) {
             insert_mode = !insert_mode;
             tty_set_cursor_shape(insert_mode ? 0x0F : 0x06, insert_mode ? 0x0F : 0x06);
@@ -1437,7 +1496,7 @@ static int levenshtein(const char *a, const char *b) {
 
 static const char *builtin_cmds[] = {
     "help","min","clear","cls","echo","dir","ls","pwd","cd","run","ask","dd","remove",
-    "mkdir","rmdir","rm","del","df","nano","edit","vizcormin","app","cat","run","bg","kill","gui","ime","version","uname","systeminfo","whoami","date","mem","a11y","linktest",
+    "mkdir","rmdir","rm","del","df","nano","edit","vizcormin","app","cat","run","bg","kill","gui","ime","version","uname","systeminfo","whoami","date","mem","a11y","linktest","clip",
     "reboot","poweroff","shutdown","halt","acpi","powercfg","bootmode","mouse","ps","smp","cpu",
     "useradd","passwd","su","logout","chmod","chown",
     "proc","procselftest","usertest","fdtest","ring3test","svc","svctest","vfs","schedtest","smpusertest","guibench","ttybench","textbench","winbench","dragbench","ttyfont","slyzver","serial","runexe","sfc",
@@ -2993,7 +3052,21 @@ static int try_run_slyz_by_name(const char *name) {
      * 窗口也没有可读输出；这里显式分派到 GUI 宿主。 */
     if (slyz3_is_binary(image, got)) {
         if (gui_keyboard_owned()) {
-            int win = gui_open_file_path(path);
+            /* GUI 宿主（ring3 进程）按 SlyzFS 绝对路径取镜像，
+             * 而 shell 解析出来的 path 是相对根的形式。这里补上
+             * 盘符前缀，否则宿主 stat 不到文件（表现为 "image missing"）。 */
+            char abs[SHELL_PATH_MAX + 4];
+            int ap = 0;
+            abs[ap++] = 'C';
+            abs[ap++] = ':';
+            abs[ap++] = '\\';
+            if (path[0] == 'C' && path[1] == ':') ap = 0;
+            for (int i = 0; path[i] && ap < (int)sizeof(abs) - 1; i++) {
+                abs[ap++] = path[i];
+            }
+            abs[ap] = '\0';
+
+            int win = gui_open_file_path(abs);
             kfree(image);
             if (win < 0) {
                 printk("run: cannot open SLYZ v3 window\n");
@@ -3808,12 +3881,725 @@ static void cmd_mem(void) {
 /* ---- SGDS：Saylter Graphics Display Subsystem ----
  *   sgds              状态快照（后端、状态机、扫描输出、显存预算）
  *   sgds stats        计数与耗时
+ *   sgds test         提交路径自测（分配/提交/围栏/像素/双缓冲翻转）
  *   sgds bench        多脏矩形基准：逐条提交 vs 批处理提交
  *   sgds reset        拆解后端并降级到 CPU（等价于 off）
  *   sgds off          同上；保留两个词是为了和 gpu off 的习惯对齐
  *
- * 骨架阶段 sgds_ready() 恒为 0，输出里会明确写 "not implemented"，
- * 不给出"看起来能用"的假象。 */
+ * 提交路径已完整实现；sgds_ready() 为 0 只表示没有可用的扫描面
+ * （没有 VBE 帧缓冲），此时输出会明确写 unavailable。
+ */
+/* ---- sgds test：提交路径自测 ----
+ * 覆盖：句柄创建 → VidMm 分配 → 命令流提交（异步）→ 围栏等待 →
+ * 像素读回 → 扫描面绑定 → 两块扫描面交替 FLIP → 翻转序号递增。
+ * 每一步都打印 PASS/FAIL 与实测数据，任何一步失败立即中止并返回非 0，
+ * 不接受"部分通过也算过"。 */
+static void sgds_test_zero(void *p, uint32_t n) {
+    uint8_t *b = (uint8_t *)p;
+
+    for (uint32_t i = 0; i < n; i++) b[i] = 0;
+}
+
+static void sgds_test_fail(const char *what, int32_t rc) {
+    struct sgds_query q;
+
+    sgds_query(&q);
+    printk("  [FAIL] %s (rc=%d%s%s)\n", what, (int)rc,
+           q.err[0] ? ", " : "", q.err);
+}
+
+static int sgds_selftest(void) {
+    struct sgds_device_open dev;
+    struct sgds_context_desc cdesc;
+    struct sgds_queue_desc qdesc;
+    struct sgds_alloc_desc adesc;
+    struct sgds_submit sub;
+    struct sgds_fence_wait fw;
+    struct sgds_scanout_bind bind;
+    struct sgds_flip flip;
+
+    sgds_handle_t h_dev = 0;
+    sgds_handle_t h_ctx = 0;
+    sgds_handle_t h_q = 0;
+    sgds_handle_t h_cmd = 0;
+    sgds_handle_t h_tex[2];
+    uint32_t va_cmd = 0;
+    uint32_t va_tex[2];
+    uint64_t fences[2];
+    uint32_t colors[2];
+    uint32_t t0;
+    uint32_t pass = 0;
+    uint32_t fail = 0;
+    int32_t rc;
+
+    h_tex[0] = 0;
+    h_tex[1] = 0;
+    va_tex[0] = 0;
+    va_tex[1] = 0;
+    fences[0] = 0;
+    fences[1] = 0;
+    colors[0] = 0x00FF0000u;   /* B8G8R8A8：不透明红 */
+    colors[1] = 0x000000FFu;   /* 不透明蓝 */
+
+    printk("SGDS self test (abi %u.%u)\n",
+           (unsigned)(SGDS_ABI_VERSION >> 16),
+           (unsigned)(SGDS_ABI_VERSION & 0xFFFFu));
+    t0 = net_now_us();
+
+    /* --- 1. device --- */
+    sgds_test_zero(&dev, (uint32_t)sizeof(dev));
+    dev.size = (uint32_t)sizeof(dev);
+    dev.adapter_index = 0;
+    rc = sgds_device_open(&dev);
+    if (rc != 0) {
+        sgds_test_fail("device_open", rc);
+        return 1;
+    }
+    h_dev = dev.out_handle;
+    printk("  [PASS] device open   handle 0x%x\n", (unsigned)h_dev);
+    pass++;
+
+    /* --- 2. context（BLIT） --- */
+    sgds_test_zero(&cdesc, (uint32_t)sizeof(cdesc));
+    cdesc.size = (uint32_t)sizeof(cdesc);
+    cdesc.device = h_dev;
+    cdesc.engine = SGDS_ENGINE_BLIT;
+    rc = sgds_context_create(&cdesc);
+    if (rc != 0) {
+        sgds_test_fail("context_create", rc);
+        return 1;
+    }
+    h_ctx = cdesc.out_handle;
+    printk("  [PASS] context       handle 0x%x engine BLIT\n", (unsigned)h_ctx);
+    pass++;
+
+    /* --- 3. queue（提交环 + 完成环） --- */
+    sgds_test_zero(&qdesc, (uint32_t)sizeof(qdesc));
+    qdesc.size = (uint32_t)sizeof(qdesc);
+    qdesc.context = h_ctx;
+    qdesc.depth = 64;
+    qdesc.priority = 2;
+    rc = sgds_queue_create(&qdesc);
+    if (rc != 0) {
+        sgds_test_fail("queue_create", rc);
+        goto cleanup;
+    }
+    h_q = qdesc.out_handle;
+    if (qdesc.out_depth != 64) {
+        printk("  [FAIL] queue depth clamp: asked 64, got %u\n",
+               (unsigned)qdesc.out_depth);
+        fail++;
+        goto cleanup;
+    }
+    printk("  [PASS] queue         handle 0x%x depth %u\n",
+           (unsigned)h_q, (unsigned)qdesc.out_depth);
+    pass++;
+
+    /* --- 4. 命令缓冲（256 字节，两条命令各占 64 字节槽位） --- */
+    sgds_test_zero(&adesc, (uint32_t)sizeof(adesc));
+    adesc.size = (uint32_t)sizeof(adesc);
+    adesc.device = h_dev;
+    adesc.kind = SGDS_ALLOC_SYSTEM;
+    adesc.bytes = 256;
+    adesc.align = 4096;
+    adesc.flags = SGDS_ALLOC_CPU_WRITE | SGDS_ALLOC_CPU_READ;
+    rc = sgds_alloc(&adesc);
+    if (rc != 0) {
+        sgds_test_fail("alloc cmd buffer", rc);
+        goto cleanup;
+    }
+    h_cmd = adesc.out_handle;
+    va_cmd = adesc.out_cpu_va;
+    if ((va_cmd & 4095u) != 0u) {
+        printk("  [FAIL] cmd buffer not page aligned (0x%x)\n", (unsigned)va_cmd);
+        fail++;
+        goto cleanup;
+    }
+    printk("  [PASS] cmd buffer    0x%x (cpu 0x%x, gpu 0x%x)\n",
+           (unsigned)h_cmd, (unsigned)va_cmd, (unsigned)adesc.out_gpu_va);
+    pass++;
+
+    /* --- 5. 两块 64x64 纹理（SCANOUT 能力 + 页对齐） --- */
+    for (int i = 0; i < 2; i++) {
+        sgds_test_zero(&adesc, (uint32_t)sizeof(adesc));
+        adesc.size = (uint32_t)sizeof(adesc);
+        adesc.device = h_dev;
+        adesc.kind = SGDS_ALLOC_SYSTEM;
+        adesc.bytes = 64u * 64u * 4u;
+        adesc.align = 4096;
+        adesc.flags = SGDS_ALLOC_SCANOUT | SGDS_ALLOC_CPU_WRITE |
+                      SGDS_ALLOC_CPU_READ;
+        rc = sgds_alloc(&adesc);
+        if (rc != 0) {
+            sgds_test_fail("alloc texture", rc);
+            goto cleanup;
+        }
+        h_tex[i] = adesc.out_handle;
+        va_tex[i] = adesc.out_cpu_va;
+        if ((va_tex[i] & 4095u) != 0u) {
+            printk("  [FAIL] texture %d not page aligned (0x%x)\n",
+                   i, (unsigned)va_tex[i]);
+            fail++;
+            goto cleanup;
+        }
+        printk("  [PASS] texture %d    0x%x at 0x%x\n",
+               i, (unsigned)h_tex[i], (unsigned)va_tex[i]);
+        pass++;
+    }
+
+    /* --- 6. 提交两条 FILL_RECT（异步，立即拿到围栏值） --- */
+    for (int i = 0; i < 2; i++) {
+        struct sgds_cmd_fill_rect *c =
+            (struct sgds_cmd_fill_rect *)(uintptr_t)(va_cmd + (uint32_t)i * 64u);
+
+        sgds_test_zero(c, (uint32_t)sizeof(*c));
+        c->hdr.opcode = (uint16_t)SGDS_OP_FILL_RECT;
+        c->hdr.flags = 0;
+        c->hdr.size = (uint32_t)sizeof(*c);
+        c->dst = h_tex[i];
+        c->dst_off = 0;
+        c->stride = 64u * 4u;
+        c->x = 0;
+        c->y = 0;
+        c->w = 32;
+        c->h = 32;
+        c->color = colors[i];
+
+        sgds_test_zero(&sub, (uint32_t)sizeof(sub));
+        sub.size = (uint32_t)sizeof(sub);
+        sub.queue = h_q;
+        sub.cmdbuf = h_cmd;
+        sub.cmd_offset = (uint32_t)i * 64u;
+        sub.cmd_bytes = (uint32_t)sizeof(*c);
+        rc = sgds_submit(&sub);
+        if (rc != 0) {
+            sgds_test_fail("submit fill", rc);
+            goto cleanup;
+        }
+        if (sub.fence_out64 == 0ull) {
+            printk("  [FAIL] submit returned fence 0\n");
+            fail++;
+            goto cleanup;
+        }
+        fences[i] = sub.fence_out64;
+    }
+    printk("  [PASS] submit x2     fences %u, %u\n",
+           (unsigned)(uint32_t)fences[0], (unsigned)(uint32_t)fences[1]);
+    pass++;
+
+    /* --- 7. 围栏等待（真等待，不是轮询一次就算） --- */
+    for (int i = 0; i < 2; i++) {
+        sgds_test_zero(&fw, (uint32_t)sizeof(fw));
+        fw.size = (uint32_t)sizeof(fw);
+        fw.queue = h_q;
+        fw.pad = 0;
+        fw.timeout_ms = 1000;
+        fw.fence = fences[i];
+        rc = sgds_fence_wait(&fw);
+        if (rc != 0) {
+            sgds_test_fail("fence_wait", rc);
+            goto cleanup;
+        }
+        if (fw.completed_out < fences[i]) {
+            printk("  [FAIL] fence_wait completed %u < %u\n",
+                   (unsigned)(uint32_t)fw.completed_out,
+                   (unsigned)(uint32_t)fences[i]);
+            fail++;
+            goto cleanup;
+        }
+    }
+    printk("  [PASS] fence_wait    completed >= %u\n",
+           (unsigned)(uint32_t)fences[1]);
+    pass++;
+
+    /* --- 8. 像素读回（CPU 直接读 allocation，验证真实写入） --- */
+    for (int i = 0; i < 2; i++) {
+        const uint32_t *px = (const uint32_t *)(uintptr_t)va_tex[i];
+        uint32_t a = px[0];
+        uint32_t b = px[31u * 64u + 31u];
+
+        if (a != colors[i] || b != colors[i]) {
+            printk("  [FAIL] texture %d pixels 0x%x/0x%x, expected 0x%x\n",
+                   i, (unsigned)a, (unsigned)b, (unsigned)colors[i]);
+            fail++;
+            goto cleanup;
+        }
+    }
+    printk("  [PASS] pixel verify  2 textures x 2 samples\n");
+    pass++;
+
+    /* --- 9. EVENT 指令计数 --- */
+    {
+        uint8_t *p = (uint8_t *)(uintptr_t)(va_cmd + 128u);
+        struct sgds_cmd_event *e1 = (struct sgds_cmd_event *)(void *)p;
+        struct sgds_cmd_event *e2 = (struct sgds_cmd_event *)(void *)(p + sizeof(*e1));
+        struct sgds_cmd_hdr *nop = (struct sgds_cmd_hdr *)(void *)(p + sizeof(*e1) + sizeof(*e2));
+        uint64_t before = sgds_event_count();
+        uint32_t bytes = (uint32_t)(sizeof(*e1) + sizeof(*e2) + 8u);
+
+        sgds_test_zero(p, bytes);
+        e1->hdr.opcode = (uint16_t)SGDS_OP_EVENT;
+        e1->hdr.size = (uint32_t)sizeof(*e1);
+        e1->tag = 1;
+        e2->hdr.opcode = (uint16_t)SGDS_OP_EVENT;
+        e2->hdr.size = (uint32_t)sizeof(*e2);
+        e2->tag = 2;
+        nop->opcode = (uint16_t)SGDS_OP_NOP;
+        nop->size = 8;
+
+        sgds_test_zero(&sub, (uint32_t)sizeof(sub));
+        sub.size = (uint32_t)sizeof(sub);
+        sub.queue = h_q;
+        sub.cmdbuf = h_cmd;
+        sub.cmd_offset = 128u;
+        sub.cmd_bytes = bytes;
+        rc = sgds_submit(&sub);
+        if (rc != 0) {
+            sgds_test_fail("submit event stream", rc);
+            goto cleanup;
+        }
+        sgds_test_zero(&fw, (uint32_t)sizeof(fw));
+        fw.size = (uint32_t)sizeof(fw);
+        fw.queue = h_q;
+        fw.timeout_ms = 1000;
+        fw.fence = sub.fence_out64;
+        rc = sgds_fence_wait(&fw);
+        if (rc != 0) {
+            sgds_test_fail("fence_wait event", rc);
+            goto cleanup;
+        }
+        if (sgds_event_count() != before + 2ull) {
+            printk("  [FAIL] event count %u, expected %u\n",
+                   (unsigned)(uint32_t)sgds_event_count(),
+                   (unsigned)(uint32_t)(before + 2ull));
+            fail++;
+            goto cleanup;
+        }
+        printk("  [PASS] event stream  2 events, stream status ok\n");
+        pass++;
+    }
+
+    /* --- 10. 双缓冲交替 FLIP --- */
+    {
+        sgds_handle_t hs0 = sgds_scanout_alloc(0);
+        sgds_handle_t hs1 = sgds_scanout_alloc(1);
+        uint32_t stride = sgds_scanout_stride();
+        uint32_t mode_pitch = (uint32_t)vbe_current.width * 4u;
+
+        if (hs0 == 0 || hs1 == 0 || stride == 0 || stride != mode_pitch) {
+            printk("  [SKIP] flip test: %s\n",
+                   (hs1 == 0) ? "single buffer arena" : "padded scanout pitch");
+        } else {
+            uint32_t va0 = sgds_alloc_va(hs0);
+            uint32_t va1 = sgds_alloc_va(hs1);
+            uint32_t frame_bytes = stride * (uint32_t)vbe_current.height;
+            uint64_t seq[2];
+
+            seq[0] = 0;
+            seq[1] = 0;
+
+            /* 翻转第二块前先把当前屏幕内容复制过去：第二块内容是
+             * 上一轮遗留的，直接翻会让屏幕闪出旧像素。 */
+            {
+                const uint8_t *s = (const uint8_t *)(uintptr_t)va0;
+                uint8_t *d = (uint8_t *)(uintptr_t)va1;
+
+                for (uint32_t k = 0; k < frame_bytes; k++) d[k] = s[k];
+            }
+
+            for (int i = 0; i < 2; i++) {
+                sgds_handle_t h = (i == 0) ? hs0 : hs1;
+
+                sgds_test_zero(&bind, (uint32_t)sizeof(bind));
+                bind.size = (uint32_t)sizeof(bind);
+                bind.scanout_id = 0;
+                bind.allocation = h;
+                bind.src_x = 0;
+                bind.src_y = 0;
+                bind.src_w = vbe_current.width;
+                bind.src_h = vbe_current.height;
+                bind.mode_w = vbe_current.width;
+                bind.mode_h = vbe_current.height;
+                bind.format = 0;
+                rc = sgds_scanout_bind(&bind);
+                if (rc != 0) {
+                    sgds_test_fail("scanout_bind", rc);
+                    goto cleanup;
+                }
+
+                sgds_test_zero(&flip, (uint32_t)sizeof(flip));
+                flip.size = (uint32_t)sizeof(flip);
+                flip.scanout_id = 0;
+                flip.allocation = h;
+                flip.wait_queue = SGDS_QUEUE_NONE;
+                flip.pad = 0;
+                rc = sgds_flip(&flip);
+                if (rc != 0) {
+                    sgds_test_fail("flip", rc);
+                    goto cleanup;
+                }
+                if (flip.flip_seq_out == 0ull) {
+                    printk("  [FAIL] flip_seq is 0\n");
+                    fail++;
+                    goto cleanup;
+                }
+                seq[i] = flip.flip_seq_out;
+            }
+
+            if (seq[1] <= seq[0]) {
+                printk("  [FAIL] flip_seq not increasing (%u -> %u)\n",
+                       (unsigned)(uint32_t)seq[0], (unsigned)(uint32_t)seq[1]);
+                fail++;
+                goto cleanup;
+            }
+            printk("  [PASS] double flip   seq %u -> %u, %ux%u\n",
+                   (unsigned)(uint32_t)seq[0], (unsigned)(uint32_t)seq[1],
+                   (unsigned)vbe_current.width, (unsigned)vbe_current.height);
+            pass++;
+
+            /* 测试结束把绘制目标切回第一块（扫描源），恢复到测试前的
+             * 单缓冲状态：桌面还没接管双缓冲，留着后台块会让后续
+             * 局部刷新多一次整帧同步。 */
+            vbe_set_backbuffer((uint32_t *)(uintptr_t)va0, stride);
+        }
+    }
+
+cleanup:
+    if (h_q) (void)sgds_queue_destroy(h_q);
+    if (h_ctx) (void)sgds_context_destroy(h_ctx);
+    for (int i = 0; i < 2; i++) {
+        if (h_tex[i]) (void)sgds_free(h_tex[i]);
+    }
+    if (h_cmd) (void)sgds_free(h_cmd);
+    if (h_dev) (void)sgds_device_close(h_dev);
+
+    {
+        struct sgds_status st;
+
+        sgds_status(&st);
+        printk("SGDS self test: %u passed, %u failed, %u us\n",
+               (unsigned)pass, (unsigned)fail,
+               (unsigned)(net_now_us() - t0));
+        printk("  counters: submits %u, flips %u, presents %u, allocs %u\n",
+               (unsigned)(uint32_t)st.submits, (unsigned)(uint32_t)st.flips,
+               (unsigned)(uint32_t)sgds_present_count(), (unsigned)st.allocs);
+        if (st.err[0]) printk("  note    : %s\n", st.err);
+    }
+    return fail ? 1 : 0;
+}
+
+/* ---- vmguest：VMware 客户机集成诊断 ----
+ *   vmguest                状态（backdoor 版本、vmmouse、时间同步、RPCI）
+ *   vmguest probe          重新探测 backdoor
+ *   vmguest time           立刻用宿主时间校准 RTC
+ *   vmguest mouse on|off   开关 vmmouse 绝对指针
+ *   vmguest rpc [命令]     打开 RPCI 通道并原样执行一条宿主命令
+ *
+ * 这些能力共用 backdoor 端口，所以状态输出把原始寄存器一并给出：
+ * 时间同步是否被采纳、vmmouse 是否在绝对模式，都能从这一行判断。 */
+static void cmd_vmguest(const char *args) {
+    char work[512];
+    char *p;
+    char *tok;
+
+    cmd_strncpy(work, args ? args : "", sizeof(work));
+    p = work;
+    while (*p == ' ' || *p == '\t') p++;
+    tok = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    if (*p) *p++ = '\0';
+    while (*p == ' ' || *p == '\t') p++;
+
+    if (cmd_strcmp(tok, "probe") == 0) {
+        if (vmguest_probe()) {
+            printk("vmguest: VMware backdoor detected, version %u.%u hw %u\n",
+                   (unsigned)((vmguest_version() >> 16) & 0xFFFFu),
+                   (unsigned)(vmguest_version() & 0xFFFFu),
+                   (unsigned)vmguest_hw_version());
+        } else {
+            printk("vmguest: not running under VMware (%s)\n",
+                   vmguest_last_error());
+        }
+        return;
+    }
+
+    if (cmd_strcmp(tok, "time") == 0) {
+        uint32_t ebx = 0;
+        uint32_t ecx = 0;
+        uint32_t edx = 0;
+        int64_t sec = 0;
+
+        if (vmguest_time_sync()) {
+            vmguest_time_raw(&ebx, &ecx, &edx, &sec);
+            printk("vmguest: RTC set from host (unix %u)\n",
+                   (unsigned)(uint32_t)sec);
+            printk("  raw ebx=%x ecx=%x edx=%x\n",
+                   (unsigned)ebx, (unsigned)ecx, (unsigned)edx);
+        } else {
+            vmguest_time_raw(&ebx, &ecx, &edx, &sec);
+            printk("vmguest: time sync failed: %s\n", vmguest_last_error());
+            printk("  raw ebx=%x ecx=%x edx=%x\n",
+                   (unsigned)ebx, (unsigned)ecx, (unsigned)edx);
+        }
+        return;
+    }
+
+    if (cmd_strcmp(tok, "mouse") == 0) {
+        if (cmd_strcmp(p, "on") == 0) {
+            if (vmguest_mouse_enable()) {
+                printk("vmguest: vmmouse absolute pointer enabled\n");
+            } else {
+                printk("vmguest: vmmouse enable failed: %s\n",
+                       vmguest_last_error());
+            }
+        } else if (cmd_strcmp(p, "off") == 0) {
+            if (!vmguest_mouse_active()) {
+                printk("vmguest: vmmouse is not active\n");
+            } else {
+                vmguest_mouse_disable();
+                printk("vmguest: vmmouse disabled, PS/2 relative mode restored\n");
+            }
+        } else {
+            printk("vmguest: usage: vmguest mouse on|off\n");
+        }
+        return;
+    }
+
+    if (cmd_strcmp(tok, "rpc") == 0) {
+        char reply[1024];
+        int len = 0;
+        int rc;
+
+        if (!*p) {
+            printk("RPCI channel\n");
+            printk("  state     : %s\n",
+                   vmrpci_is_open() ? "open" : "closed");
+            printk("  sent/recv : %u / %u\n",
+                   (unsigned)vmrpci_tx(), (unsigned)vmrpci_rx());
+            printk("  hb packets: %u\n", (unsigned)vmrpci_hb_packets());
+            printk("  tclo beats: %u\n", (unsigned)vmrpci_event_beats());
+            if (vmrpci_last_error()[0]) {
+                printk("  note      : %s\n", vmrpci_last_error());
+            }
+            printk("usage: vmguest rpc <host command>\n");
+            return;
+        }
+
+        printk("rpc> %s\n", p);
+        rc = vmrpci_send(p, reply, (int)sizeof(reply), &len);
+        if (rc < 0) {
+            printk("rpc< transport failed: %s\n", vmrpci_last_error());
+        } else {
+            printk("rpc< %s (%d bytes) %s\n",
+                   rc ? "ok" : "rejected", len, reply);
+        }
+        return;
+    }
+
+    if (*tok && cmd_strcmp(tok, "status") != 0) {
+        printk("vmguest: usage: vmguest [status|probe|time|mouse on|off|rpc 命令]\n");
+        return;
+    }
+
+    printk("VMware guest integration\n");
+    printk("  backdoor  : %s\n",
+           vmguest_present() ? "present" : "absent (not running under VMware)");
+    if (vmguest_present()) {
+        uint32_t ebx = 0;
+        uint32_t ecx = 0;
+        uint32_t edx = 0;
+        int64_t sec = 0;
+
+        printk("  version   : %u.%u (hw %u)\n",
+               (unsigned)((vmguest_version() >> 16) & 0xFFFFu),
+               (unsigned)(vmguest_version() & 0xFFFFu),
+               (unsigned)vmguest_hw_version());
+        printk("  vmmouse   : %s, %u packets\n",
+               vmguest_mouse_active() ? "absolute" : "off",
+               (unsigned)vmguest_mouse_packets());
+        printk("  timesync  : %u syncs\n", (unsigned)vmguest_time_syncs());
+        printk("  rpci      : %s, %u sent / %u recv / %u hb / %u beats\n",
+               vmrpci_is_open() ? "open" : "closed",
+               (unsigned)vmrpci_tx(), (unsigned)vmrpci_rx(),
+               (unsigned)vmrpci_hb_packets(),
+               (unsigned)vmrpci_event_beats());
+        vmguest_time_raw(&ebx, &ecx, &edx, &sec);
+        printk("  host time : unix %u (raw ebx=%x ecx=%x edx=%x)\n",
+               (unsigned)(uint32_t)sec, (unsigned)ebx, (unsigned)ecx,
+               (unsigned)edx);
+    }
+    if (vmguest_last_error()[0]) {
+        printk("  note      : %s\n", vmguest_last_error());
+    }
+}
+
+/* ---- clip：系统剪贴板 + VMware 宿主同步 ----
+ *   clip                状态（长度、来源、DnD 通道与协商结果）
+ *   clip get            显示内容摘要（控制字符显示为 '.'，最多 256 字节）
+ *   clip set <文本>     写入剪贴板（本地来源，随后自动同步给宿主）
+ *   clip pull           主动向宿主请求一次当前剪贴板
+ *   clip clear          清空
+ *
+ * 只显示"可见摘要"而不是原样打印：剪贴板里可能有多行文本或二进制，
+ * 直接打到终端会把提示符和输入行撕碎。 */
+static void cmd_clip(const char *args) {
+    static char buf[CLIP_TEXT_MAX];
+    char work[64];
+    char *p;
+    char *tok;
+
+    cmd_strncpy(work, args ? args : "", sizeof(work));
+    p = work;
+    while (*p == ' ' || *p == '\t') p++;
+    tok = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    if (*p) *p++ = '\0';
+    while (*p == ' ' || *p == '\t') p++;
+
+    if (cmd_strcmp(tok, "get") == 0) {
+        int len = 0;
+
+        clipboard_get_text(buf, (int)sizeof(buf), &len);
+        if (len == 0) {
+            printk("clip: clipboard is empty\n");
+            return;
+        }
+        {
+            char brief[257];
+            int n = len < 256 ? len : 256;
+
+            for (int i = 0; i < n; i++) {
+                char c = buf[i];
+
+                brief[i] = (c >= 32 && c < 127) ? c : '.';
+            }
+            brief[n] = '\0';
+            printk("clip: %d bytes, source %s\n", len,
+                   clipboard_source() == CLIP_SRC_HOST ? "host" : "local");
+            printk("  \"%s%s\"\n", brief, len > 256 ? "..." : "");
+        }
+        return;
+    }
+
+    if (cmd_strcmp(tok, "set") == 0) {
+        int n = 0;
+
+        /* p 指向参数起始；原样写入（含空格），不按词切分。 */
+        while (p[n]) n++;
+        if (n == 0) {
+            printk("clip: usage: clip set <text>\n");
+            return;
+        }
+        clipboard_set_text(p, n, CLIP_SRC_LOCAL);
+        printk("clip: stored %d bytes locally\n", n);
+        if (vmdnd_active()) {
+            vmdnd_push_local_clipboard();
+            printk("clip: queued for host sync\n");
+        } else {
+            printk("clip: host sync unavailable (%s)\n",
+                   vmdnd_last_error());
+        }
+        return;
+    }
+
+    if (cmd_strcmp(tok, "pull") == 0) {
+        if (!vmdnd_active()) {
+            printk("clip: DnD channel not active (%s)\n", vmdnd_last_error());
+            return;
+        }
+        if (vmdnd_request_host_clipboard() < 0) {
+            printk("clip: request failed: %s\n", vmdnd_last_error());
+        } else {
+            printk("clip: asked host for clipboard\n");
+        }
+        return;
+    }
+
+    if (cmd_strcmp(tok, "clear") == 0) {
+        clipboard_set_text("", 0, CLIP_SRC_LOCAL);
+        printk("clip: cleared\n");
+        return;
+    }
+
+    if (*tok && cmd_strcmp(tok, "status") != 0) {
+        printk("clip: usage: clip [status|get|set <text>|pull|clear]\n");
+        return;
+    }
+
+    printk("System clipboard\n");
+    printk("  text      : %d bytes, source %s, generation %u\n",
+           clipboard_text_len(),
+           clipboard_source() == CLIP_SRC_HOST ? "host" : "local",
+           (unsigned)clipboard_generation());
+    printk("  dnd       : %s\n",
+           vmdnd_active() ? "active (copypaste V4)" : "inactive");
+    if (vmdnd_active()) {
+        printk("  caps      : host 0x%x, agreed 0x%x, session %u\n",
+               (unsigned)vmdnd_host_caps(), (unsigned)vmdnd_caps(),
+               (unsigned)vmdnd_session());
+        printk("  counters  : rx %u tx %u clip %u\n",
+               (unsigned)vmdnd_rx_msgs(), (unsigned)vmdnd_tx_msgs(),
+               (unsigned)vmdnd_clip_updates());
+    } else if (vmdnd_last_error()[0]) {
+        printk("  note      : %s\n", vmdnd_last_error());
+    }
+}
+
+/* ---- vmci：VMCI 设备诊断（vsock 的物理地基）----
+ *   vmci           设备状态、context id、能力位、收发计数
+ *   vmci test      重发一次 get-context-id，验证控制面仍然可用
+ *
+ * 这条命令存在的意义：vsock 建立不起来时，要能一眼分清"设备没找到"、
+ * "能力检查被拒"、"context id 拿不到"三种情况——它们的修法完全不同。 */
+static void cmd_vmci(const char *args) {
+    char work[32];
+    char *p;
+    char *tok;
+
+    cmd_strncpy(work, args ? args : "", sizeof(work));
+    p = work;
+    while (*p == ' ' || *p == '\t') p++;
+    tok = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    if (*p) *p++ = '\0';
+
+    if (cmd_strcmp(tok, "test") == 0) {
+        int rc;
+
+        if (!vmci_present()) {
+            printk("vmci: device not present (%s)\n", vmci_last_error());
+            return;
+        }
+        rc = vmci_send_dg(0u, 1u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 0);
+        if (rc < 0) {
+            printk("vmci: get-context-id failed: %s\n", vmci_last_error());
+        } else if ((uint32_t)rc == 0xFFFFFFFFu) {
+            printk("vmci: host returned invalid context id\n");
+        } else {
+            printk("vmci: host reports context id 0x%x\n", (unsigned)rc);
+        }
+        return;
+    }
+
+    if (*tok && cmd_strcmp(tok, "status") != 0) {
+        printk("vmci: usage: vmci [status|test]\n");
+        return;
+    }
+
+    printk("VMCI device\n");
+    printk("  device    : %s\n",
+           vmci_present() ? "15AD:0740 present" : "absent");
+    printk("  bar       : %s\n", vmci_bar_kind() ? "IO port" : "MMIO");
+    printk("  context   : 0x%x\n", (unsigned)vmci_context_id());
+    printk("  caps      : 0x%x\n", (unsigned)vmci_caps());
+    printk("  counters  : tx %u rx %u dropped %u\n",
+           (unsigned)vmci_tx_count(), (unsigned)vmci_rx_count(),
+           (unsigned)vmci_drop_count());
+    if (vmci_last_error()[0]) {
+        printk("  note      : %s\n", vmci_last_error());
+    }
+}
+
 static void cmd_sgds(const char *args) {
     char work[64];
     char *p;
@@ -3889,6 +4675,15 @@ static void cmd_sgds(const char *args) {
         return;
     }
 
+    if (cmd_strcmp(tok, "test") == 0) {
+        if (sgds_selftest() != 0) {
+            printk("sgds: self test FAILED\n");
+        } else {
+            printk("sgds: self test PASSED\n");
+        }
+        return;
+    }
+
     if (cmd_strcmp(tok, "stats") == 0) {
         struct sgds_status st;
 
@@ -3908,6 +4703,9 @@ static void cmd_sgds(const char *args) {
         printk("  recovery   : timeouts %u, resets %u, last_error %d\n",
                (unsigned)st.timeouts, (unsigned)st.resets,
                (int)(int32_t)st.last_error);
+        printk("  present    : auto %u, events %u\n",
+               (unsigned)(uint32_t)sgds_present_count(),
+               (unsigned)(uint32_t)sgds_event_count());
         if (st.err[0]) printk("  note       : %s\n", st.err);
         return;
     }
@@ -3924,7 +4722,7 @@ static void cmd_sgds(const char *args) {
     }
 
     if (*tok && cmd_strcmp(tok, "status") != 0) {
-        printk("sgds: usage: sgds [status|stats|bench|reset|off]\n");
+        printk("sgds: usage: sgds [status|stats|test|bench|reset|off]\n");
         return;
     }
 
@@ -3950,7 +4748,7 @@ static void cmd_sgds(const char *args) {
                (unsigned)q.local_bytes, (unsigned)q.system_bytes,
                (unsigned)q.exhausted_bytes);
         printk("  submit     : %s\n",
-               sgds_ready() ? "available" : "not implemented (skeleton)");
+               sgds_ready() ? "available" : "unavailable (no framebuffer)");
         if (q.err[0]) printk("  note       : %s\n", q.err);
     }
 }
@@ -5527,6 +6325,9 @@ static int exec_cmd(const char *cmd, char *args) {
     else if (cmd_strcmp(cmd, "a11y") == 0)  cmd_a11y(args);
     else if (cmd_strcmp(cmd, "gpu") == 0)   cmd_gpu(args);
     else if (cmd_strcmp(cmd, "sgds") == 0)  cmd_sgds(args);
+    else if (cmd_strcmp(cmd, "vmguest") == 0) cmd_vmguest(args);
+    else if (cmd_strcmp(cmd, "clip") == 0)  cmd_clip(args);
+    else if (cmd_strcmp(cmd, "vmci") == 0)  cmd_vmci(args);
     else if (cmd_strcmp(cmd, "linktest") == 0) {
         printk("[LINK] dynamic linking self-test\n");
         if (slys_link_selftest()) {
@@ -5655,6 +6456,239 @@ int shell_exec_line(char *line) {
     return 0;
 }
 
+/* ============================================================
+ * 恢复环境（Recovery Environment）
+ * ------------------------------------------------------------
+ * 触发条件：引导器在裸扇区 LBA17 里数到连续三次"登录之前失败"。
+ *
+ * 三条硬约束决定了这里的写法：
+ *   1. 不依赖 SlyzFS。这是"最后一道门"，不能和它要救的对象同生共死。
+ *      挂载只做一次只读尝试，失败就如实说明，绝不格式化、绝不写
+ *      用户数据分区。
+ *   2. 保留求援能力。curl 直接走内核协议栈（netcmd_curl），
+ *      不依赖任何 ring3 服务，网卡在、ARP 通就能把日志发出去。
+ *   3. 关闭非必要服务。不启动 GUI（因此不会加载 audio.slys），
+ *      也不启动 fsd/netd：恢复环境里"一定能跑"比"功能齐全"重要，
+ *      每个可选服务都是额外的失败面。
+ *
+ * 提示符 recovery> 与正常 shell 分开：这里只认白名单命令，
+ * 避免用户在文件系统半死状态下误执行会写盘的命令。
+ * ============================================================ */
+
+/* 系统卷是否可用：只有为真才允许执行需要文件系统的修复命令。 */
+static int g_recovery_fs_ok = 0;
+
+static void recovery_cmd_bootinfo(void) {
+    struct BootStateInfo st;
+    boot_state_info(&st);
+
+    printk("boot state block : raw sector LBA%u (never goes through a filesystem)\n",
+           (unsigned int)BOOT_STATE_LBA);
+    printk("  header         : %s (magic+%s)\n",
+           st.valid ? "valid" : "fresh/damaged",
+           st.crc_stored == st.crc_calc ? "crc ok" : "crc mismatch");
+    printk("  boot sequence  : %u\n", (unsigned int)st.boot_seq);
+    printk("  failures       : %u/3\n", (unsigned int)st.fail_count);
+    printk("  in progress    : %s\n", st.boot_in_progress ? "yes (last boot did not finish)" : "no");
+    printk("  hint shown     : %s\n", st.hint_shown ? "yes (force reboot would cancel)" : "no");
+    printk("  recovery req.  : %s\n", st.recovery_requested ? "yes (this boot)" : "no");
+    printk("  stage now      : %s\n", boot_stage_name(st.last_stage));
+    printk("  last failure   : %s\n", boot_stage_name(st.last_fail_stage));
+    printk("  crc stored/calc: 0x%08x / 0x%08x\n",
+           (unsigned int)st.crc_stored, (unsigned int)st.crc_calc);
+    printk("  block device   : %s\n", blk_backend());
+}
+
+/* resetsig：把免除清单（T3，LBA14..17）从内嵌副本重刷回引导区。
+ * 清单产物还没有进入内核镜像（T3 未落地），所以这里只做两件事：
+ * 读出引导区现状并如实汇报，然后明确说明"没有可刷的内嵌副本"。
+ * 不做假动作，也不写坏引导区。 */
+static void recovery_cmd_resetsig(void) {
+    static uint8_t sector[512];
+
+    printk("resetsig: exemption list region is LBA14..17 (2048 bytes, signed)\n");
+
+    if (!blk_present()) {
+        printk("resetsig: unavailable (no block device)\n");
+        return;
+    }
+    if (!blk_read(14u, sector)) {
+        printk("resetsig: cannot read LBA14\n");
+        return;
+    }
+
+    if (sector[0] == 'S' && sector[1] == 'L' && sector[2] == 'X' && sector[3] == '1') {
+        printk("resetsig: on-disk list found (magic SLX1)\n");
+    } else {
+        printk("resetsig: no exemption list on disk yet (magic mismatch)\n");
+    }
+
+    printk("resetsig: no embedded copy in this image (T3 not built yet)\n");
+    printk("resetsig: nothing was rewritten; the boot region is untouched\n");
+}
+
+/* logdump：把串口落盘日志打出来。恢复环境里最常用的求援素材，
+ * 需要系统卷可读；卷没挂上就明确报不可用。 */
+static void recovery_cmd_logdump(const char *args) {
+    if (!g_recovery_fs_ok) {
+        printk("logdump: unavailable (system volume not mounted)\n");
+        return;
+    }
+
+    const char *path = (args && *args) ? args : "system\\logs\\serial.log";
+    void *fh = vfs_open(path, "r");
+    if (!fh) {
+        printk("logdump: cannot open '%s'\n", path);
+        return;
+    }
+
+    printk("logdump: ---- %s ----\n", path);
+    char chunk[513];
+    uint32_t total = 0;
+    for (;;) {
+        int n = vfs_read(fh, chunk, 512);
+        if (n <= 0) break;
+        chunk[n] = '\0';
+        printk("%s", chunk);
+        total += (uint32_t)n;
+        if (total >= 256u * 1024u) {
+            printk("\nlogdump: truncated at 256 KB\n");
+            break;
+        }
+    }
+    vfs_close(fh);
+    printk("\nlogdump: ---- %u bytes ----\n", (unsigned int)total);
+}
+
+static void recovery_help(void) {
+    printk("recovery commands\n");
+    printk("  curl <url>        fetch a URL over HTTP/HTTPS (kernel stack)\n");
+    printk("  ip / ifconfig     show the network configuration\n");
+    printk("  ping <host>       ICMP reachability check\n");
+    printk("  nslookup <host>   resolve a name through DNS\n");
+    printk("  bootinfo          read the LBA17 boot state block\n");
+    printk("  resetsig          inspect the exemption-list sector region\n");
+    printk("  reboot            clear failure counters, then boot normally\n");
+    printk("  poweroff          power the machine off (ACPI S5)\n");
+    printk("  help              this list\n");
+    if (g_recovery_fs_ok) {
+        printk("repair commands (system volume mounted)\n");
+        printk("  sfc status | sfc repair --full [url]\n");
+        printk("  logdump [path]    dump a log file (default system\\logs\\serial.log)\n");
+    } else {
+        printk("repair commands are unavailable until the system volume mounts\n");
+        printk("(fsck / sfc / logdump / rollback all report 'unavailable')\n");
+    }
+}
+
+/* 恢复环境主循环。正常情况下不返回：退出只有 reboot / poweroff 两条路。 */
+static void recovery_main(void) {
+    tty_clear();
+    tty_set_screen_output(1);
+
+    printk("\n");
+    printk("  SaylterOS Recovery Environment\n");
+    printk("  ------------------------------------------------\n");
+    printk("  The system failed to reach the login screen three\n");
+    printk("  times in a row. No user data has been modified.\n");
+    printk("\n");
+
+    /* 失败现场：全部来自裸扇区状态块，不依赖任何文件。 */
+    {
+        struct BootStateInfo st;
+        boot_state_info(&st);
+        printk("  failures     : %u/3\n", (unsigned int)st.fail_count);
+        printk("  last failure : %s\n", boot_stage_name(st.last_fail_stage));
+        printk("  stage reached: %s\n", boot_stage_name(st.last_stage));
+        printk("  boot seq     : %u\n", (unsigned int)st.boot_seq);
+    }
+    printk("\n");
+
+    /* 网络：curl 依赖它，先起内核协议栈。失败只影响联网命令。 */
+    if (net_init() == 0 && net_ready()) {
+        printk("  network      : ready (kernel stack, no ring3 service)\n");
+    } else {
+        printk("  network      : unavailable (curl will report the reason)\n");
+    }
+
+    /* 文件系统：只读尝试。失败绝不格式化——恢复环境不负责重建，
+     * 只负责把还能救的东西救出来。 */
+    slyzfs_set_quiet(1);
+    g_recovery_fs_ok = slyzfs_try_mount();
+    slyzfs_set_quiet(0);
+    if (g_recovery_fs_ok) {
+        vfs_init();
+        printk("  system volume: mounted (repair tools enabled)\n");
+    } else {
+        printk("  system volume: NOT available (repair tools disabled)\n");
+        printk("                boot counting and curl do not need it;\n");
+        printk("                this is exactly the case recovery exists for.\n");
+    }
+
+    printk("\n");
+    recovery_help();
+    printk("\n");
+
+    /* 恢复环境已经跑起来了：盖章，但保留 fail_count。
+     * 直接断电重启仍然回到这里，只有 reboot 命令才清零。 */
+    boot_state_set_stage(BOOT_STAGE_RECOVERY);
+    boot_mark_recovery_ok();
+
+    char line[256];
+    for (;;) {
+        printk("recovery> ");
+        uint16_t px = tty_get_cursor_x();
+        readline(line, (int)sizeof(line), px);
+
+        char *cmd = line;
+        while (*cmd == ' ' || *cmd == '\t') cmd++;
+        if (*cmd == '\0') continue;
+
+        char *args = cmd;
+        while (*args && *args != ' ' && *args != '\t') args++;
+        if (*args) {
+            *args++ = '\0';
+            while (*args == ' ' || *args == '\t') args++;
+        }
+
+        if (cmd_strcmp(cmd, "curl") == 0) {
+            netcmd_curl(args);
+        } else if (cmd_strcmp(cmd, "ip") == 0 || cmd_strcmp(cmd, "ifconfig") == 0) {
+            netcmd_ip(args);
+        } else if (cmd_strcmp(cmd, "ping") == 0) {
+            netcmd_ping(args);
+        } else if (cmd_strcmp(cmd, "nslookup") == 0) {
+            netcmd_nslookup(args);
+        } else if (cmd_strcmp(cmd, "bootinfo") == 0) {
+            recovery_cmd_bootinfo();
+        } else if (cmd_strcmp(cmd, "resetsig") == 0) {
+            recovery_cmd_resetsig();
+        } else if (cmd_strcmp(cmd, "logdump") == 0) {
+            recovery_cmd_logdump(args);
+        } else if (cmd_strcmp(cmd, "sfc") == 0) {
+            if (!g_recovery_fs_ok) {
+                printk("sfc: unavailable (system volume not mounted)\n");
+            } else {
+                sfc_command(args);
+            }
+        } else if (cmd_strcmp(cmd, "fsck") == 0) {
+            printk("fsck: not implemented in this build (SlyzFS has no offline checker yet)\n");
+        } else if (cmd_strcmp(cmd, "rollback") == 0) {
+            printk("rollback: not implemented in this build (no snapshot store yet)\n");
+        } else if (cmd_strcmp(cmd, "reboot") == 0) {
+            printk("recovery: clearing failure counters, then booting normally\n");
+            boot_state_clear_failures();
+            reboot();
+        } else if (cmd_strcmp(cmd, "poweroff") == 0) {
+            cmd_poweroff(args);
+        } else if (cmd_strcmp(cmd, "help") == 0 || cmd_strcmp(cmd, "?") == 0) {
+            recovery_help();
+        } else {
+            printk("recovery: '%s' is not available here (type 'help')\n", cmd);
+        }
+    }
+}
+
 void shell_main(void) {
     /* 内核堆与任务系统必须最先就绪：之后的文件系统、账户库、
      * 脚本执行都可能申请内存或依赖任务上下文。 */
@@ -5674,6 +6708,16 @@ void shell_main(void) {
     int install_mode = install_marker_media_present(&install_media);
     if (install_mode) {
         kserial_puts("[INSTALL] media marker detected\r\n");
+    }
+
+    /* ---- 恢复环境分流 ----
+     * 排在安装介质检测之后：插着安装盘说明用户想装系统，安装优先。
+     * 排在 SlyzFS 挂载之前：恢复环境存在的意义就是"文件系统挂了"，
+     * 不能先去做一次可能失败的挂载再决定要不要救。 */
+    if (!install_mode && boot_recovery_mode()) {
+        kserial_puts("[BOOT] entering recovery environment\r\n");
+        recovery_main();
+        /* recovery_main 只在 reboot / poweroff 路径退出，正常不返回 */
     }
 
     /* 启动页静默挂载 SlyzFS：
@@ -5705,6 +6749,7 @@ void shell_main(void) {
         }
     }
     slyzfs_set_quiet(0);
+    boot_state_set_stage(BOOT_STAGE_FS);
     boot_screen_stage("Loading system files", 78);
 
     /* ---- 虚拟文件系统层 ----
@@ -5850,6 +6895,8 @@ void shell_main(void) {
         }
     }
 
+    boot_state_set_stage(BOOT_STAGE_SERVICES);
+
     /* ---- 启动模式分流 ----
      * etc\system.cfg 的 boot.mode=gui 时，TTY banner 与 TTY 登录全部跳过，
      * 直接进入图形启动画面 -> 图形登录 -> 桌面。
@@ -5862,6 +6909,12 @@ void shell_main(void) {
     faultlab_init();
     slyzfs_set_quiet(0);
     boot_screen_stage("Starting system", 100);
+
+    /* 交互会话即将开始：把驱动层的 [USB]/[KBD]/[MOUSE] 探测日志全部
+     * 收声。这些日志来自按间隔重试的懒探测，会在用户编辑命令行时插进
+     * 屏幕，把提示符和已输入的字符一起冲掉，看起来就像"输入没生效"。
+     * 需要看探测细节时用 systeminfo / usbdiag 主动查询。 */
+    usb_set_quiet(1);
 
     if (system_cfg_boot_gui() && vbe_is_enabled()) {
         /* GUI 模式：屏幕上保留内核启动画面，gui_main 内部无缝切到
@@ -5896,6 +6949,15 @@ void shell_main(void) {
     }
     printk("\n");
 
+    /* 通知子系统在 TTY 会话里也要活着：终端脚本调 notify.* 时它不是
+     * "只进内存、关机就没"，而是真的落到 etc\notify\notify.db。
+     * 放在这里而不是只在 GUI 里初始化，是因为 TTY 与 GUI 是同一台机器
+     * 的两个会话，通知数据不该因为"这次没进桌面"就丢掉。
+     *
+     * GUI 启动时会再调一次 notification_init：那时会把刚落盘的数据
+     * 读回来（历史一律标记为已上屏，不会把 TTY 期间的通知重新弹一遍）。 */
+    notification_init();
+
     /* ---- 登录 ----
      * 账户库不存在时 auth_init 会创建 root 账户（无密码）；
      * 文件系统不可用时登录必然失败，此时降级为无会话的 root shell，
@@ -5904,6 +6966,10 @@ void shell_main(void) {
     slyzfs_set_quiet(1);
     auth_init();
     install_apply_first_boot();
+    /* 走到这里说明 SlyzFS / VFS / 账户库 / 系统服务都已就绪，只差
+     * 登录界面：这是"启动成功"的盖章点。必须排在 auth_login 之前，
+     * 否则用户停在登录界面时断电会被误判成"登录前失败"。 */
+    boot_mark_ok();
     slyzfs_set_quiet(0);
     if (!auth_login()) {
         printk("[!] login unavailable - continuing as root without a session\n");
@@ -5931,6 +6997,10 @@ void shell_main(void) {
 
     char line[256];
     while (1) {
+        /* 通知子系统的节拍：过期清理与落盘节流。TTY 会话里没有
+         * 每帧的 GUI 主循环，所以挂在"每次回到提示符"这个节拍上。
+         * 不调它的话，通知只活在内存里，关机就没。 */
+        notification_tick();
         /* 每轮重新同步一次安全区：clear 命令或编辑器退出都会把 scroll_limit
          * 复位成全屏，若不在提示符绘制前重算，prompt 会被画到第 25 行并被 clamp，
          * 提交后没有保留区可搬运，历史行就会错位。 */

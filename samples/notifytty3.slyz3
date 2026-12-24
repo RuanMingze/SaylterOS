@@ -1,0 +1,87 @@
+# ============================================================
+# notifytty3.slyz3 - 通知子系统 TTY 验收脚本
+# ------------------------------------------------------------
+# 终端宿主（src/kernel/slyz3_tty.c）同样完整实现了 notify.*：
+# 队列、折叠、按钮上限、历史查询、落盘都在内核里，与图形宿主
+# 共用同一份 notification.c。这里验证的是"内核通知核心 + API
+# 语义"，不涉及右下角渲染（那部分要在图形会话里看）。
+#
+# 覆盖：
+#   1. 分步构建 + send 返回通知 id
+#   2. 同标题折叠：第二次 send 返回同一条的 id
+#   3. 第 4 个按钮必须返回 -1
+#   4. count / list 读回自己刚发的通知
+#   5. 空内容必须被拒绝（返回负值）
+# ============================================================
+
+fn send_one(title, body, buttons) {
+    let n = notify.begin()
+    if n < 0 {
+        return -1
+    }
+    notify.title(n, title)
+    notify.body(n, body)
+    notify.delivery(n, 1)
+    if buttons > 0 {
+        notify.button(n, "打开")
+    }
+    if buttons > 1 {
+        notify.button(n, "稍后")
+    }
+    if buttons > 2 {
+        notify.button(n, "忽略")
+    }
+    return notify.send(n)
+}
+
+fn main() {
+    println("=== notify tty test ===")
+
+    let a = send_one("构建完成", "SaylterOS 0.3 已编译通过", 2)
+    println("send a = " + str(a))
+
+    # 同应用同标题：应该折叠进上一条，返回同一个 id
+    let b = send_one("构建完成", "同一标题会折叠进上一组", 1)
+    println("send b = " + str(b))
+
+    let c = send_one("新邮件", "2 封未读邮件", 3)
+    println("send c = " + str(c))
+
+    # 第 4 个按钮：必须失败
+    let d = notify.begin()
+    notify.title(d, "按钮上限")
+    notify.button(d, "一")
+    notify.button(d, "二")
+    notify.button(d, "三")
+    println("button4 = " + str(notify.button(d, "四")))
+    println("send d = " + str(notify.send(d)))
+
+    # 空内容：必须被拒绝
+    let e = notify.begin()
+    println("send empty = " + str(notify.send(e)))
+
+    println("count = " + str(notify.count()))
+
+    let row = notify.list(0)
+    if row == nil {
+        println("list0 = nil")
+    } else {
+        println("list0 id=" + str(row.at(0)) + " app=" + row.at(1) +
+                " title=" + row.at(2))
+    }
+
+    let row2 = notify.list(1)
+    if row2 == nil {
+        println("list1 = nil")
+    } else {
+        println("list1 id=" + str(row2.at(0)) + " title=" + row2.at(2))
+    }
+
+    println("pending = " + str(notify.pending()))
+    println("launch = [" + notify.launch() + "]")
+    println("=== done ===")
+}
+
+on start {
+    main()
+}

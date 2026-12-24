@@ -34,6 +34,10 @@ int gui_ext_content_bounds(int *x, int *y, int *w, int *h);
  * 供 SLYZ 的 os.open() 与桌面/文件管理器共用。 */
 int gui_open_file_path(const char *path);
 
+/* 带启动参数的打开。通知的 launch 档用它把 (通知 id, 按钮索引)
+ * 一并交给应用；arg 为 0 时与 gui_open_file_path 完全等价。 */
+int gui_open_file_path_arg(const char *path, const char *arg);
+
 /* GUI 独占键盘（IRQ1 屏蔽）期间，预装模块必须用这两个接口读键：
  * owned 返回当前是否由 GUI 独占，poll 直接轮询 8042 取一个字符。 */
 int  gui_keyboard_owned(void);

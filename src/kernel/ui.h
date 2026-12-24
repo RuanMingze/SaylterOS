@@ -14,6 +14,27 @@
 
 #include <stdint.h>
 
+/* ============================================================
+ * 排版度量（写界面前先看这一段）
+ * ------------------------------------------------------------
+ * 字形基准 16×32：ASCII 占一格（16px 宽），CJK 占两格（32px 宽）。
+ *
+ * 以前每个界面各写各的字高/行高（22 / 30 / 34 / 44 都出现过），
+ * 于是出现"标题和正文只差 22px"这种小于字形本身的值，必然重叠。
+ * 现在把三个数收敛成唯一来源：
+ *
+ *   UI_CELL_W / UI_CELL_H   一个字格
+ *   ui_text_h()             字形实际高度（一行字最多占多高）
+ *   ui_line_h()             单行推荐占位 = 字形 + 行距，算卡片高度用它
+ *
+ * 行距取 10：中文字形下缘常带一点空白，行距 10 时两行汉字的视觉
+ * 间隙约 4~6px，既不粘住也不松散。局部需要更紧时可以显式传更小的
+ * 值，但不要小于 ui_text_h()，否则就是这次要修的那个 bug。
+ * ============================================================ */
+#define UI_CELL_W    16
+#define UI_CELL_H    32
+#define UI_LINE_GAP  10
+
 typedef struct {
     int x;
     int y;
@@ -86,6 +107,25 @@ void ui_text(int x, int y, const char *s, uint32_t fg, uint32_t bg);
 void ui_text_transparent(int x, int y, const char *s, uint32_t fg);
 void ui_text_big(int x, int y, const char *s, uint32_t fg);
 int  ui_text_width(const char *s);
+
+/* ---- 度量与对齐 ----
+ * 这三个函数存在的理由：调用方不该再靠"大概是 32px 高、40px 宽"
+ * 去猜排版。凡是"算高度""右对齐""居中"的场合一律走这里，
+ * 猜错的代价就是文字糊成一团或者顶出面板。 */
+int  ui_text_h(void);          /* 字形高度（当前实现 = UI_CELL_H） */
+int  ui_line_h(void);          /* 单行占位 = ui_text_h() + UI_LINE_GAP */
+
+/* 右对齐：right_x 是文字的右边界（不含）。内部按 ui_text_width 算起点，
+ * 所以 "18:42" 这种 5 个字符不会再顶出面板。 */
+void ui_text_right(int right_x, int y, const char *s, uint32_t fg);
+
+/* 水平居中：cx 是中心线。 */
+void ui_text_center(int cx, int y, const char *s, uint32_t fg);
+
+/* 胶囊按钮（药丸）的推荐宽度：文本宽 + 左右内边距。
+ * 用它的意义是"按钮跟着文字变宽"，而不是每个调用点写死 140 / 80，
+ * 结果四个汉字就溢出。 */
+int  ui_pill_w(const char *label);
 
 /* ---- 自动换行 ----
  * 统一的文本排版入口，避免每个界面各自算字符宽度导致溢出。

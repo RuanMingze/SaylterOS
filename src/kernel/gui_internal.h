@@ -582,4 +582,58 @@ void gui_app_content_render(int id, const ui_theme *t, ui_rect c);
 void gui_app_content_click(int id, ui_rect c, int x, int y);
 void gui_window_request_close(int id);
 
+/* ============================================================
+ * 通知浮层与通知中心（gui_notify.c）
+ * ------------------------------------------------------------
+ * 界线：notification.c 管记录与交付，gui_notify.c 只管"怎么画、
+ * 怎么被点到"。GUI 主循环负责把两边接起来（tick / sync / render），
+ * 通知层不自己抢帧，也不直接改脏矩形以外的任何全局状态。
+ * ============================================================ */
+
+/* 每帧推进一步：组的新陈代谢、倒计时、悬停暂停。 */
+void gui_notify_tick(void);
+
+/* 把 notification 里"未读且还没上屏"的通知并进右下角的组。
+ * 有新组产生时自己标脏，调用方不需要判断返回值。 */
+void gui_notify_sync(void);
+
+/* 画通知浮层与通知中心。由 gui_desktop_render 在对话框之后调用，
+ * 所以它永远压在所有窗口与模态框之上。 */
+void gui_notify_render(void);
+
+/* 鼠标。click 返回 1 表示这次点击被通知层消费，桌面不要再往下分发。
+ * hover 只更新悬停状态并标脏，从不消费。 */
+int  gui_notify_click(int x, int y);
+void gui_notify_hover(int x, int y);
+int  gui_notify_wheel(int delta);
+
+/* 键盘：目前只处理 Esc（关闭通知中心），返回 1 = 已消费。 */
+int  gui_notify_key(char key);
+
+/* 通知中心开关与状态。 */
+int  gui_notify_center_open(void);
+void gui_notify_open_center(void);
+void gui_notify_close_center(void);
+ui_rect gui_notify_center_rect(void);
+
+/* 收起所有展开的组（点桌面空白处）。返回 1 = 确实收起了东西。 */
+int  gui_notify_collapse_all(void);
+
+/* 任务栏铃铛：位置与绘制分离，任务栏只负责在正确的地方调一次。 */
+ui_rect gui_notify_bell_rect(void);
+void    gui_notify_bell_draw(ui_rect r, int unread);
+
+/* 截图排除：置位后 render 不画任何通知；repaint_background 会把
+ * 通知覆盖的区域按桌面重绘并上屏，供 dlg_capture 在拷贝像素之前调用。 */
+void gui_notify_set_suppressed(int on);
+int  gui_notify_suppressed(void);
+void gui_notify_repaint_background(void);
+
+/* 通知区域失效：通知增删改之后由内核侧入口调用，标脏旧包围盒。 */
+void gui_notify_invalidate(void);
+
+/* 诊断。 */
+int  gui_notify_group_count(void);
+void gui_notify_stats(char *out, int cap);
+
 #endif /* GUI_INTERNAL_H */

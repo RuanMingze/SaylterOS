@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "lib": ["es2022"],
+    "module": "esnext",
+    "moduleResolution": "bundler",
+
+    // Env / 运行时类型由 `pnpm cf-typegen`（wrangler types）生成到 worker-configuration.d.ts，
+    // 不手写——手写的 Env 会和 wrangler.jsonc 的实际绑定漂移。
+    // 注意这里不再声明 "types": ["@cloudflare/workers-types"]：wrangler 已经用
+    // 自己生成的 runtime types 取代了那个包，两者同时存在会重复声明全局符号。
+
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts", "worker-configuration.d.ts"]
+}

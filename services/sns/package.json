@@ -1,0 +1,22 @@
+{
+  "name": "saylter-sns",
+  "version": "0.1.0",
+  "private": true,
+  "description": "SaylterOS 通知推送服务（SNS）— Cloudflare Workers + D1，对应 todo.md 的 T2",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit",
+    "cf-typegen": "wrangler types",
+    "test": "vitest run",
+    "db:migrate:local": "wrangler d1 migrations apply saylter-sns --local",
+    "db:migrate:remote": "wrangler d1 migrations apply saylter-sns --remote",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.176.0"
+  }
+}

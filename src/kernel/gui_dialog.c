@@ -18,8 +18,8 @@
 #include "vbe.h"
 #include "mem.h"
 
-/* SlyzFS 目录项镜像：必须与 slyzfs_bridge.cpp 的 SlyzDirEntry
- * 逐字节一致（其它模块各有一份同样的定义）。 */
+/* SlyzFS 目录项镜像：必须与 src/include/slysfs.h 的 struct SlysDirEntry
+ * 逐字节一致（280 字节，SlyzFS v2 模块 ABI；其它模块各有一份同样的定义）。 */
 #pragma pack(push, 1)
 struct GuiDlgDirEntry {
     uint8_t  type;
@@ -192,14 +192,34 @@ static void dlg_free_shot(void) {
 static int dlg_capture(void) {
     dlg_free_shot();
 
+    /* 通知不属于桌面内容：截图里不能出现 toast 与通知中心。
+     *
+     * 做法是"让通知层这一帧不存在"而不是"事后把通知像素涂掉"：
+     * 涂掉只能填一块纯色，会把通知下面的窗口边框、壁纸、图标一起
+     * 糊成方块。这里先置排除标志，把通知覆盖的区域按真实桌面重绘
+     * 并上屏，再拷像素，最后清标志让通知下一帧回来。
+     *
+     * 调用时机由 gui_dialog_open_screenshot 保证：此时截图对话框
+     * 还没打开，屏幕上就是桌面本身，重绘不会把对话框拍进去。 */
+    gui_notify_set_suppressed(1);
+    gui_notify_repaint_background();
+
     uint32_t phys = vbe_backbuffer_phys();
     uint32_t stride = vbe_backbuffer_stride();
     int w = gW;
     int h = gH;
-    if (!phys || stride == 0 || w <= 0 || h <= 0) return 0;
+    if (!phys || stride == 0 || w <= 0 || h <= 0) {
+        gui_notify_set_suppressed(0);
+        gui_notify_invalidate();
+        return 0;
+    }
 
     uint32_t *px = (uint32_t *)img_alloc((uint32_t)w * (uint32_t)h * 4u);
-    if (!px) return 0;
+    if (!px) {
+        gui_notify_set_suppressed(0);
+        gui_notify_invalidate();
+        return 0;
+    }
 
     const uint8_t *base = (const uint8_t *)(uintptr_t)phys;
     for (int y = 0; y < h; y++) {
@@ -209,6 +229,11 @@ static int dlg_capture(void) {
             dst[x] = src[x] | 0xFF000000u;
         }
     }
+
+    /* 像素已经拷进内存，恢复通知层并标脏：下一帧通知会重新画回
+     * 屏幕上，用户不会看到"截一次图通知就永久消失"。 */
+    gui_notify_set_suppressed(0);
+    gui_notify_invalidate();
 
     g_shot_px = px;
     g_shot_w = w;

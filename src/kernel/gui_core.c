@@ -5,6 +5,7 @@
 #include "imgcodec.h"
 #include "a11y.h"
 #include "mica.h"
+#include "vmguest.h"
 
 int gW = 0;
 int gH = 0;
@@ -561,6 +562,13 @@ void gui_mouse_update(void) {
         g_my = gH / 2;
         mouse_pos_init = 1;
     }
+
+    /* VMware vmmouse：把宿主机给的绝对坐标包转换成统一鼠标事件。
+     * 放在 PS/2 轮询之前，保证一帧内先处理精度更高的绝对数据。
+     * 同时驱动客户机周期任务（内部节流）：GUI 主循环不走 sched_poll，
+     * 时间同步必须在这里补一次。 */
+    vmguest_tick();
+    vmguest_mouse_poll();
 
     while (ps2_mouse_poll_ex(&dx, &dy, &buttons, &wheel)) {
         if (dx != 0 || dy != 0) {

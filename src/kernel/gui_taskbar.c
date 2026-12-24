@@ -2,6 +2,7 @@
 
 #include "gui_internal.h"
 #include "a11y.h"
+#include "notification.h"
 
 /* 串口诊断：任务栏/桌面启动应用的路径也要能看见，
  * 否则"点了图标但窗口没出现"只能靠猜。 */
@@ -821,6 +822,15 @@ static void gui_taskbar_render_h(void) {
         }
     }
 
+    /* 通知铃铛：网络图标左边。未读时带红色角标，
+     * 点击由 gui_notify_click 在最上层统一消费。 */
+    {
+        ui_rect br = gui_notify_bell_rect();
+        hunt_add(br);
+        if (g_point_in(&br, g_mx, g_my)) ui_round_fill(br, 6, C_HOVER);
+        gui_notify_bell_draw(br, notification_unread_count());
+    }
+
     ui_rect nr = tb_net_rect();
     int nr_hover = g_point_in(&nr, g_mx, g_my);
     hunt_add(nr);
@@ -968,6 +978,14 @@ void gui_taskbar_render(void) {
         int iy = r.y + (r.h - 20) / 2;
         uint32_t ic = minimized ? C_DIM : (active ? C_TEXT : C_DIM);
         tb_draw_app_icon(i, ix, iy, 20, ic);
+    }
+
+    /* 通知铃铛：竖排任务栏在网络按钮上方 */
+    {
+        ui_rect br = gui_notify_bell_rect();
+        hunt_add(br);
+        if (g_point_in(&br, g_mx, g_my)) ui_round_fill(br, 10, C_HOVER);
+        gui_notify_bell_draw(br, notification_unread_count());
     }
 
     /* 网络状态：绿点 = 链路就绪且已配置，红点 = 不可用 */

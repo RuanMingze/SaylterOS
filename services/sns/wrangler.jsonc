@@ -1,0 +1,49 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "saylter-sns",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-20",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // 可观测性：结构化 JSON 日志 + 全量采样。SNS 是低频服务，
+  // 全采样不会带来成本压力，反而能在客户端出问题时直接看日志定位。
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+
+  // D1：设备表与消息队列。
+  // database_id 由 `wrangler d1 create saylter-sns` 生成（2026-12-21，region WNAM）。
+  // binding 保持 SNS_DB：src/store.ts 与 worker-configuration.d.ts 都按这个名字取库，
+  // 改名会让 Env 类型与代码同时漂移。
+  "d1_databases": [
+    {
+      "binding": "SNS_DB",
+      "database_name": "saylter-sns",
+      "database_id": "b5428dcc-689b-4131-94a1-99beb862d3d1",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // 非敏感配置放在这里；密钥一律走 `wrangler secret put` / `.dev.vars`。
+  "vars": {
+    "SNS_ENV": "production",
+    // 单设备未读上限：超过就不再接收，返回 429，避免一个客户端不 ack 把库撑爆。
+    "SNS_MAX_PENDING_PER_DEVICE": "100",
+    // 消息默认存活时间（秒），7 天；客户端可在请求里缩短或延长（有上下限）。
+    "SNS_DEFAULT_TTL_SECONDS": "604800",
+    "SNS_MAX_TTL_SECONDS": "2592000"
+  },
+
+  // 自定义域名：ruanftrix.cn 由 Cloudflare 托管，custom_domain 会让平台
+  // 自动建 DNS 记录并签证书，不需要手工加 CNAME。
+  // 换子域只改这里一行，再 deploy 一次即可。
+  "routes": [
+    { "pattern": "sns.ruanftrix.cn", "custom_domain": true }
+  ],
+
+  // 每天 03:17 清一次过期消息。选非整点是为了避开平台侧的整点任务拥挤。
+  "triggers": {
+    "crons": ["17 3 * * *"]
+  }
+}

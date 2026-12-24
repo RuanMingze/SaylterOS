@@ -1,0 +1,85 @@
+# ============================================================
+# notify3.slyz3 - 通知系统验收样本
+# ------------------------------------------------------------
+# 覆盖：
+#   1. 分步构建（begin/title/body/button/delivery/send）
+#   2. 同应用同标题折叠成一组
+#   3. 三个按钮上限 + 第 4 个按钮必须明确失败
+#   4. notify.hook 绑定回调，点按钮时由事件直达处理函数
+#      （不是脚本轮询：内核把 SAYLTER_GUI_EV_NOTIFY 推进事件队列，
+#        解释器主循环自动调 on_notify）
+# ============================================================
+
+fn on_notify(id, button) {
+    println("[notify] id=" + str(id) + " button=" + str(button))
+}
+
+fn send_one(title, body, buttons) {
+    let n = notify.begin()
+    if n < 0 {
+        return -1
+    }
+    notify.title(n, title)
+    notify.body(n, body)
+
+    # queue：应用不在场时点击记进队列，下次启动用 notify.pending() 取走。
+    notify.delivery(n, 1)
+
+    if buttons > 0 {
+        notify.button(n, "打开")
+    }
+    if buttons > 1 {
+        notify.button(n, "稍后")
+    }
+    if buttons > 2 {
+        notify.button(n, "忽略")
+    }
+    return notify.send(n)
+}
+
+fn main() {
+    # 先绑定回调：不绑定的话内核不知道把点击投给谁，
+    # send 时 hook_func 会是 0xFFFFFFFF，点击只按 delivery 交付。
+    notify.hook(on_notify)
+
+    win.open("通知测试", 560, 280)
+
+    let a = send_one("构建完成", "SaylterOS 0.3 已编译通过", 2)
+    println("send a = " + str(a))
+
+    let b = send_one("构建完成", "同一标题会折叠进上一组", 1)
+    println("send b = " + str(b))
+
+    let c = send_one("新邮件", "2 封未读邮件", 3)
+    println("send c = " + str(c))
+
+    # 第 4 个按钮必须失败（返回 -1），且整条通知不应弹出来。
+    let d = notify.begin()
+    notify.title(d, "按钮上限")
+    notify.button(d, "一")
+    notify.button(d, "二")
+    notify.button(d, "三")
+    println("button4 = " + str(notify.button(d, "四")))
+    println("send d = " + str(notify.send(d)))
+
+    println("count = " + str(notify.count()))
+    println("launch = [" + notify.launch() + "]")
+}
+
+fn draw() {
+    gfx.clear(0xF2F2F2)
+    gfx.text(22, 20, "通知测试", 0x1A1A1A)
+    gfx.text(22, 58, "右下角应该看到两组：构建完成 / 新邮件", 0x505050)
+    gfx.text(22, 88, "构建完成那组右上角应有计数角标 2", 0x505050)
+    gfx.text(22, 118, "点按钮后看串口 [notify] 回调行", 0x505050)
+    gfx.text(22, 148, "按 N 或点任务栏铃铛打开通知中心", 0x505050)
+    gfx.flush()
+}
+
+on tick {
+    draw()
+}
+
+on start {
+    main()
+}

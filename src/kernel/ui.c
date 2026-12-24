@@ -294,6 +294,48 @@ int ui_text_width(const char *s)
     return (int)vbe_utf8_width_px(s);
 }
 
+/* ============================================================
+ * 度量与对齐
+ * ------------------------------------------------------------
+ * 这三类接口把"字多高、右边界在哪、按钮该多宽"从调用点的猜测
+ * 变成渲染器的回答。以前通知中心把行高写成 22（字形高 32），
+ * 标题和正文必然重叠；把时间右边界写成 "卡片右边 - 40"，
+ * "18:42" 需要 80px，必然顶出面板。数字错一次就是一次视觉事故，
+ * 而这类数字根本不该由每个界面各写一遍。
+ * ============================================================ */
+
+int ui_text_h(void)
+{
+    return UI_CELL_H;
+}
+
+int ui_line_h(void)
+{
+    return UI_CELL_H + UI_LINE_GAP;
+}
+
+void ui_text_right(int right_x, int y, const char *s, uint32_t fg)
+{
+    if (!s || !s[0]) return;
+    ui_text_transparent(right_x - ui_text_width(s), y, s, fg);
+}
+
+void ui_text_center(int cx, int y, const char *s, uint32_t fg)
+{
+    if (!s || !s[0]) return;
+    ui_text_transparent(cx - ui_text_width(s) / 2, y, s, fg);
+}
+
+int ui_pill_w(const char *label)
+{
+    /* 文本宽 + 左右各 14 的内边距；下限 56 保证"确定"这种两字按钮
+     * 不会瘦成一条缝。上限留给调用方裁剪，这里不夹——
+     * 面板放不下是布局的问题，不是按钮宽度的问题。 */
+    int w = ui_text_width(label) + 28;
+    if (w < 56) w = 56;
+    return w;
+}
+
 void ui_text(int x, int y, const char *s, uint32_t fg, uint32_t bg)
 {
     vbe_draw_text_px((uint16_t)x, (uint16_t)y, s, fg, bg);

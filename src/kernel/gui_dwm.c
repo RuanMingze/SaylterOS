@@ -3,6 +3,8 @@
 #include "gui_internal.h"
 #include "net.h"
 #include "gpu.h"
+#include "sgds.h"
+#include "vbe.h"
 
 /* ---- 呈现性能计数（串口诊断用，见 gui.c 主循环） ---- */
 uint32_t g_perf_render_us = 0;
@@ -684,6 +686,10 @@ void gui_desktop_render(void) {
 
     /* 模态对话框与底部提示永远在最上层 */
     gui_dialog_render();
+    /* 通知浮层压在窗口与任务栏之上、内核提示条之下：
+     * 通知是"应用发来的东西"，内核自己的提示（保存成功之类）
+     * 比它更接近系统层，所以通知先画、提示后画。 */
+    gui_notify_render();
     gui_toast_render();
     /* 内核电源菜单（Alt+F4）：整屏重绘路径也要画 */
     gui_kpower_menu_render();
@@ -1027,7 +1033,8 @@ void dirty_swap_all(int old_cx, int old_cy) {
     vbe_swap_rect((uint16_t)g_mx, (uint16_t)g_my,
                   GUI_CURSOR_W, GUI_CURSOR_H);
 
-    gpu_batch_end();
+    /* 异步提交：这一帧的宿主往返与下一帧的渲染/输入处理重叠。 */
+    gpu_batch_end_async();
 }
 
 /* 对每个脏矩形重绘一次场景树，绘制被裁剪在矩形内 */
@@ -1354,9 +1361,150 @@ static int gui_present_submit_service(int old_x, int old_y) {
     return gui_present_service_submit(rects, n);
 }
 
+/* ============================================================
+ * SGDS 双缓冲翻页（桌面呈现）
+ * ------------------------------------------------------------
+ * 整帧渲染完成后走这里：把本帧绘制的那块扫描面 FLIP 出去，再把
+ * 绘制目标切到另一块。
+ *
+ * 关键是"切指针"而不是"搬像素"：两块扫描面在 virtio 后端各自绑了
+ * 一个 device resource（见 virtio_gpu.c 的第二 resource），所以翻页
+ * 只需要 SET_SCANOUT。这样既省掉每帧 5.6MB 的整帧搬运，也让上传
+ * 变成异步提交——宿主往返与下一帧的 CPU 工作重叠，体感上就是
+ * "跟手"。
+ *
+ * 局部帧（光标、时钟）不切缓冲：绘制目标始终是当前扫描源，脏矩形
+ * 直接上传到它自己的 resource 上，屏幕上立刻可见。
+ * ============================================================ */
+
+static int g_flip_state = -1;   /* -1 未探测，0 不可用，1 可用 */
+static int g_flip_cur = 1;      /* 本帧绘制目标：0 = 槽 0，1 = 槽 1 */
+static int g_flip_slots = 1;    /* 可交替的扫描源数量 */
+
+static void gui_flip_zero(void *p, uint32_t n) {
+    uint8_t *b = (uint8_t *)p;
+
+    for (uint32_t i = 0; i < n; i++) b[i] = 0;
+}
+
+/* 探测双缓冲是否可用。返回 1 表示本帧整帧呈现应走 FLIP 路径。
+ *
+ * 只探测，不切绘制目标：切缓冲的时机必须由"这一帧是不是整帧帧"决定
+ * （见 gui_flip_prepare_full_frame）。探测成功的第一帧强制整帧重绘，
+ * 否则刚开始画的那块里还是未初始化内容。 */
+static int gui_flip_ensure(void) {
+    sgds_handle_t h0;
+    uint32_t stride;
+
+    if (g_flip_state >= 0) return g_flip_state;
+    g_flip_state = 0;
+
+    if (!vbe_is_enabled()) return 0;
+    if (vbe_current.bpp != 32u) return 0;
+
+    h0 = sgds_scanout_alloc(0);
+    stride = sgds_scanout_stride();
+    if (h0 == 0 || stride == 0) return 0;
+
+    /* 带行填充的扫描面在 ABI 1.0 里没有 stride 字段可表达，BIND 会
+     * 明确拒绝；这里提前放弃，免得每帧都失败一次再回退。 */
+    if (stride != (uint32_t)vbe_current.width * 4u) return 0;
+
+    g_flip_slots = gpu_scanout_slots();
+    if (g_flip_slots < 1) return 0;
+
+    g_flip_cur = 0;
+    g_flip_state = 1;
+    dirty_all();
+
+    printk("[GUI] SGDS flip active: %ux%u, stride %u, slots %d, "
+           "buffers 0x%x/0x%x\n",
+           (unsigned)vbe_current.width, (unsigned)vbe_current.height,
+           (unsigned)stride, g_flip_slots,
+           (unsigned)sgds_alloc_va(h0),
+           (unsigned)((g_flip_slots >= 2)
+                          ? sgds_alloc_va(sgds_scanout_alloc(1)) : 0));
+    return 1;
+}
+
+/* 整帧帧开始前调用：把绘制目标切到另一块扫描面。
+ *
+ * 交替只在整帧帧发生——整帧重绘会覆盖新块的全部像素，所以切过去
+ * 不会露出旧内容；局部帧必须留在"当前正在显示的那块"上，否则脏矩形
+ * 只能覆盖一部分，其余区域会把两帧前的画面显示出来（残影）。
+ * 这样两块的内容始终与屏幕一致，不需要任何整帧拷贝。 */
+static void gui_flip_prepare_full_frame(void) {
+    uint32_t va;
+
+    if (!gui_flip_ensure()) return;
+    if (g_flip_slots < 2) return;
+
+    g_flip_cur ^= 1;
+    va = sgds_alloc_va(sgds_scanout_alloc((uint32_t)g_flip_cur));
+    if (va == 0) return;
+    vbe_set_backbuffer_slot((uint32_t *)(uintptr_t)va,
+                            sgds_scanout_stride(), g_flip_cur);
+    /* 新块先等于上一帧：之后整帧重绘只改真正变化的地方，呈现时按行
+     * diff 上传的行带才最小。不拷贝的话新块里是两帧前的内容，diff
+     * 会把整屏都判成"变了"，等于退回整屏上传。 */
+    vbe_copy_front_to_back();
+    vbe_clear_clip();
+}
+
+/* 整帧呈现走 FLIP。返回 1 表示已呈现，0 表示 SGDS 不可用（调用方回退）。 */
+static int gui_flip_present(void) {
+    struct sgds_scanout_bind bind;
+    struct sgds_flip flip;
+    sgds_handle_t cur;
+
+    if (!gui_flip_ensure()) return 0;
+
+    cur = sgds_scanout_alloc((uint32_t)g_flip_cur);
+    if (cur == 0 || sgds_scanout_stride() == 0) return 0;
+
+    /* 每帧重新绑定：FLIP 要求"翻的就是已绑定的那块"，绑定校验
+     * 同时会确认模式没变。 */
+    gui_flip_zero(&bind, (uint32_t)sizeof(bind));
+    bind.size = (uint32_t)sizeof(bind);
+    bind.scanout_id = 0;
+    bind.allocation = cur;
+    bind.src_x = 0;
+    bind.src_y = 0;
+    bind.src_w = vbe_current.width;
+    bind.src_h = vbe_current.height;
+    bind.mode_w = vbe_current.width;
+    bind.mode_h = vbe_current.height;
+    bind.format = 0;
+    bind.flags = 0;
+    if (sgds_scanout_bind(&bind) != 0) return 0;
+
+    gui_flip_zero(&flip, (uint32_t)sizeof(flip));
+    flip.size = (uint32_t)sizeof(flip);
+    flip.scanout_id = 0;
+    flip.allocation = cur;
+    flip.wait_queue = SGDS_QUEUE_NONE;
+    flip.wait_fence = 0;
+    flip.pad = 0;
+    if (sgds_flip(&flip) != 0) return 0;
+
+    /* 翻转完成后这一块就是屏幕内容，绘制目标保持不动：跟着到的
+     * 局部帧继续在它上面改脏区，两块内容不会分叉。 */
+    return 1;
+}
+
 void gui_present_dirty(void) {
     int old_x = g_cursor_x;
     int old_y = g_cursor_y;
+
+    /* 双缓冲探测必须在渲染之前：它会把 CPU 绘制目标切到后台块。
+     * 放在渲染之后就会出现"画在 A、翻出去的是 B"，首帧必花。 */
+    (void)gui_flip_ensure();
+
+    /* 整帧帧才切缓冲：整帧重绘会覆盖新块全部像素，不会露出旧内容；
+     * 局部帧留在当前显示块上，两块内容始终与屏幕一致。 */
+    if (dirty_is_full()) {
+        gui_flip_prepare_full_frame();
+    }
 
     uint32_t t0 = net_now_us();
     gui_cursor_erase();
@@ -1376,7 +1524,8 @@ void gui_present_dirty(void) {
     g_perf_dirty_rects = (uint32_t)dirty_rect_count();
 
     if (dirty_is_full()) {
-        ui_swap();
+        /* 整帧呈现优先走 SGDS 双缓冲翻页；不可用时回退到直接 blit。 */
+        if (!gui_flip_present()) ui_swap();
         uint32_t t2 = net_now_us();
         g_perf_blit_us = t2 - t1;
         g_perf_dirty_px = (uint32_t)gW * (uint32_t)gH;

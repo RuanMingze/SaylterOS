@@ -1,0 +1,8 @@
+# pnpm 11 默认不执行依赖的 postinstall 脚本（供应链防护）。
+# workerd 与 esbuild 需要跑自己的安装脚本才能落地可执行文件：
+#   - workerd 是 Workers 本地运行时，wrangler dev / vitest 都要它
+#   - esbuild 是 wrangler 打包内核
+# 只放行这两个，其余依赖保持默认的"不执行脚本"。
+onlyBuiltDependencies:
+  - esbuild
+  - workerd
