@@ -141,6 +141,12 @@ struct SlysFaultRecord {
 };
 #pragma pack(pop)
 
+/* 分区表主副本所在 LBA，也就是文件系统区域的起点。
+ * 约束：必须大于内核镜像的装载上界（build.ps1 会把它与
+ * src/boot/installer.asm 的 FS_HEAD_LBA 对比并检查是否压到内核载荷；
+ * 历史上从 LBA 2048 起步，内核涨过 1MB 后超级块覆盖内核尾部，
+ * 启动直接 #GP）。改这个值必须三处同步：这里、installer.asm、
+ * 以及任何写死 8192 的格式化路径。 */
 #define SLYSPT_LBA_PRIMARY 8192u
 #define SLYSPT_LBA_BACKUP  8193u
 #define SLYZERR_LBA        8194u
