@@ -56,14 +56,18 @@ static int      g_log_started;
 static int      g_log_retry;
 
 /* ============================================================
- * 启动盘裸写日志（dbg 阶段）
+ * 启动盘裸写日志（仅 -Debug / -Crazy 构建）
  * ------------------------------------------------------------
- * 真机没有串口、VBE 也可能黑屏，因此把控制台/串口字节直接写进
- * 启动盘的固定预留区，不经过任何文件系统。只写 BIOS 暴露的启动盘
- * （blk_init 已按 USB 优先选择），固定 LBA 区间不会碰到内核/模块/FS。
+ * 真机没有串口、VBE 也可能黑屏，因此把串口字节直接写进启动盘的
+ * 固定预留区，不经过任何文件系统。只写"确认是本系统引导盘"的
+ * 那块盘（blk_boot_sig_ok），绝不回退到无关 SATA/ATA 盘。
+ *
+ * 这一段整体位于 SAYLTER_DEBUG 条件内：普通构建一个字节都不写
+ * 引导盘。诊断能力必须显式索取（重新构建一个诊断镜像），不能
+ * 默认强加给普通用户——U 盘不是我们的日志收集器。
  * ============================================================ */
 
-#define DBG_RAW_LBA     7296u      /* 预留区起始 LBA（pm 槽区之后、FS 之前） */
+#define DBG_RAW_LBA     7296u      /* 预留区起始 LBA（pm 快照之后、FS 之前） */
 #define DBG_RAW_SECTORS 128u       /* 64 KB */
 #define DBG_RAW_SYNC    8u         /* 每 8 个扇区刷一次设备缓存 */
 
@@ -121,9 +125,26 @@ void debug_rawlog_begin(void) {
     /* 只探测 USB：绝不能回退到内置 SATA/ATA 盘。
      * U 盘启动时若 USB 探测失败，回退会把裸日志写进系统盘，
      * 这是不可接受的数据破坏，因此宁可不记录。 */
-    if (!blk_try_usb()) return;
-    if (!blk_present()) return;
-    if (blk_total_sectors() < DBG_RAW_LBA + DBG_RAW_SECTORS) return;
+    if (!blk_try_usb()) {
+        printk("[rawlog] disabled: no USB mass-storage backend\n");
+        return;
+    }
+    if (!blk_present()) {
+        printk("[rawlog] disabled: no block device\n");
+        return;
+    }
+    /* 再加上"这块盘上真的有本系统"的确认：blk_try_usb 只保证
+     * "某个 USB 大容量设备可用"，插着的可能是别人的 U 盘。
+     * 签名不匹配时写日志等于往无关介质上撒垃圾。 */
+    if (!blk_boot_sig_ok()) {
+        printk("[rawlog] disabled: disk is not the SaylterOS boot disk\n");
+        return;
+    }
+    if (blk_total_sectors() < DBG_RAW_LBA + DBG_RAW_SECTORS) {
+        printk("[rawlog] disabled: disk too small (%u sectors)\n",
+               (unsigned)blk_total_sectors());
+        return;
+    }
 
     g_raw_cursor = DBG_RAW_LBA;
     g_raw_used = 0;
@@ -146,12 +167,18 @@ void debug_rawlog_begin(void) {
     g_raw_busy = 1;
     int ok = blk_write(g_raw_cursor, g_raw_sector);
     g_raw_busy = 0;
-    if (!ok) return;
+    if (!ok) {
+        printk("[rawlog] disabled: header write to LBA %u failed\n",
+               (unsigned)DBG_RAW_LBA);
+        return;
+    }
     g_raw_cursor++;
     g_raw_used = 0;
 
     g_raw_ready = 1;
     g_raw_on = 1;
+    printk("[rawlog] armed at LBA %u..%u\n",
+           (unsigned)DBG_RAW_LBA, (unsigned)(DBG_RAW_LBA + DBG_RAW_SECTORS - 1u));
 }
 
 /* clear=1：把本次用到的槽位清零（next 进入正常启动前调用）。 */

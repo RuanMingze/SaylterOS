@@ -30,11 +30,39 @@
 #include "tty.h"
 
 /* ============================================================
+ * 驱动日志开关
+ * ------------------------------------------------------------
+ * 引导阶段这些 [USB]/[KBD]/[MOUSE] 日志必须留在屏幕上：没有串口的
+ * 机器上，它们是判断"卡在控制器复位、还是设备枚举、还是 SCSI 探测"
+ * 的唯一线索。
+ *
+ * 但进入 TTY 会话之后就不一样了：USB 鼠标/键盘是懒探测并按间隔
+ * 重试的，日志会在用户正在编辑命令行时插进屏幕，把提示符和已经
+ * 输入的字符一起冲掉 —— 输入看着像"没生效"，实际是被日志覆盖了。
+ * 所以 shell 接管终端后调用 usb_set_quiet(1)，之后驱动日志只丢弃；
+ * 主动查询类输出（usb_msc_diag / systeminfo）不走这个宏，始终可见。
+ * ============================================================ */
+static int g_usb_quiet;
+
+void usb_set_quiet(int quiet) {
+    g_usb_quiet = quiet ? 1 : 0;
+}
+
+int usb_quiet(void) {
+    return g_usb_quiet;
+}
+
+#define USB_PRINTK(...) \
+    do { if (!g_usb_quiet) printk(__VA_ARGS__); } while (0)
+
+/* ============================================================
  * 常量
  * ============================================================ */
 
 #define USB_TIMEOUT_INIT   2500000000ull   /* ~1s @2.5GHz */
 #define USB_TIMEOUT_XFER    800000000ull   /* ~0.3s */
+
+#define MSC_SIG_LBA        6144u
 
 #define TRB_COUNT          256u
 #define TRB_BYTES          (TRB_COUNT * 16u)
@@ -183,6 +211,10 @@ static uint32_t g_usb3_mask;
 static uint32_t g_pre_conn;          /* HCRST 前 CCS=1 的端口位图 */
 static uint32_t g_pre_portsc[32];    /* HCRST 前每个端口的 PortSC */
 static uint8_t  g_bios_slot_port[65];/* BIOS DCBAA 里 slot -> 根端口映射 */
+
+static const char *g_last_fail = "none";
+
+#define USB_FAIL(msg) do { g_last_fail = (msg); } while (0)
 
 /* ---- 控制器共享状态 ---- */
 static int      g_ctrl_ready;     /* xHCI 已初始化（MSC 或键盘） */
@@ -494,16 +526,16 @@ static int event_wait(uint32_t want_type, uint32_t want_ep,
         if (u_rdtsc() - start > timeout) {
             struct XhciTrb *e =
                 &((struct XhciTrb *)(void *)g_evt_mem)[g_evt_deq];
-            printk("[USB] evt timeout type=%u ep=%u deq=%u cyc=%u raw=%x %x %x %x\n",
+            USB_PRINTK("[USB] evt timeout type=%u ep=%u deq=%u cyc=%u raw=%x %x %x %x\n",
                    want_type, want_ep, g_evt_deq,
                    (unsigned int)g_evt_cycle,
                    e->dw0, e->dw1, e->dw2, e->dw3);
             for (uint32_t i = 0; i < 12u; i++) {
                 struct XhciTrb *q =
                     &((struct XhciTrb *)(void *)g_evt_mem)[i];
-                printk("  E%u=%x,%x", i, q->dw2, q->dw3);
+                USB_PRINTK("  E%u=%x,%x", i, q->dw2, q->dw3);
             }
-            printk("\n");
+            USB_PRINTK("\n");
             return 0;
         }
     }
@@ -557,7 +589,7 @@ static void disable_existing_slots(void) {
         }
         got++;
     }
-    printk("[USB] disable slots: drained %u event(s)\n", got);
+    USB_PRINTK("[USB] disable slots: drained %u event(s)\n", got);
 }
 
 static int wait_bits_clear(uint64_t addr, uint32_t mask, uint64_t timeout) {
@@ -644,7 +676,7 @@ static int bulk_transfer(uint32_t dci, void *buf, uint32_t len, int in) {
     if (!event_wait(TRB_EVT_TRANSFER, dci, &dw2, &dw3, USB_TIMEOUT_XFER)) {
         cache_flush_range(g_dev_ctx, sizeof(g_dev_ctx));
         uint32_t *dc = (uint32_t *)(void *)g_dev_ctx;
-        printk("[USB] bulk timeout dci=%u len=%u in=%u sts=0x%x epdeq=%x:%x\n",
+        USB_PRINTK("[USB] bulk timeout dci=%u len=%u in=%u sts=0x%x epdeq=%x:%x\n",
                dci, len, in, (unsigned int)rd32(g_op + OP_USBSTS),
                dc[dci * 8u + 3u], dc[dci * 8u + 2u]);
         return 0;
@@ -652,7 +684,7 @@ static int bulk_transfer(uint32_t dci, void *buf, uint32_t len, int in) {
     cache_flush_range(buf, len);
     uint32_t cc = (dw2 >> 24) & 0xFFu;
     if (cc != 1u && cc != 13u) {
-        printk("[USB] bulk cc=%u dci=%u len=%u in=%u\n", cc, dci, len, in);
+        USB_PRINTK("[USB] bulk cc=%u dci=%u len=%u in=%u\n", cc, dci, len, in);
     }
     return (cc == 1u || cc == 13u);
 }
@@ -676,36 +708,36 @@ static int bot_command(const uint8_t *cb, uint32_t cb_len,
     }
 
     if (!bulk_transfer(g_dci_out, g_cbw, 31u, 0)) {
-        printk("[USB] bot: CBW stage failed\n");
+        USB_PRINTK("[USB] bot: CBW stage failed\n");
         return 0;
     }
 
     if (data_len != 0) {
         if (!bulk_transfer(data_in ? g_dci_in : g_dci_out,
                            data, data_len, data_in)) {
-            printk("[USB] bot: data stage failed (in=%u len=%u)\n",
+            USB_PRINTK("[USB] bot: data stage failed (in=%u len=%u)\n",
                    (unsigned int)data_in, data_len);
             return 0;
         }
     }
 
     if (!bulk_transfer(g_dci_in, g_csw, 13u, 1)) {
-        printk("[USB] bot: CSW stage failed\n");
+        USB_PRINTK("[USB] bot: CSW stage failed\n");
         return 0;
     }
 
     if (u_rd32(g_csw + 0) != 0x53425355u) {   /* "USBS" */
-        printk("[USB] bad CSW sig=0x%x tag=%u\n",
+        USB_PRINTK("[USB] bad CSW sig=0x%x tag=%u\n",
                u_rd32(g_csw + 0), u_rd32(g_csw + 4));
         return 0;
     }
     if (u_rd32(g_csw + 4) != g_tag) {
-        printk("[USB] CSW tag mismatch %u != %u\n",
+        USB_PRINTK("[USB] CSW tag mismatch %u != %u\n",
                u_rd32(g_csw + 4), g_tag);
         return 0;
     }
     if (g_csw[12] != 0u) {
-        printk("[USB] CSW status=%u\n", (unsigned int)g_csw[12]);
+        USB_PRINTK("[USB] CSW status=%u\n", (unsigned int)g_csw[12]);
         return 0;
     }
     return 1;
@@ -735,8 +767,11 @@ static int xhci_legacy_handoff(uint64_t base) {
     uint32_t hcc1 = rd32(base + XHCI_HCCPARAMS1);
     uint32_t xecp = (hcc1 >> 16) & 0xFFFFu;
 
+    USB_PRINTK("[USB] xHCI hcc1=0x%x xecp=%u\n",
+           (unsigned int)hcc1, (unsigned int)xecp);
+
     if (xecp == 0u) {
-        printk("[USB] xHCI legacy: no xECP (hcc1=0x%x)\n", hcc1);
+        USB_PRINTK("[USB] xHCI legacy: no xECP, firmware declares no handoff\n");
         return 0;
     }
 
@@ -746,36 +781,36 @@ static int xhci_legacy_handoff(uint64_t base) {
         uint32_t id = cap & 0xFFu;
         uint32_t next = (cap >> 8) & 0xFFu;
 
+        USB_PRINTK("[USB] xECP off=0x%x id=%u next=%u cap=0x%x\n",
+               (unsigned int)off, (unsigned int)id, (unsigned int)next,
+               (unsigned int)cap);
+
         if (id == 1u) {
             uint32_t v = cap;
             int bios_owned = (int)((v >> 16) & 1u);
             int os_owned = (int)((v >> 24) & 1u);
-            int result = 1;
 
-            printk("[USB] xHCI legacy cap@0x%x bios=%d os=%d\n",
+            USB_PRINTK("[USB] xHCI legacy cap@0x%x bios=%d os=%d\n",
                    (unsigned int)off, bios_owned, os_owned);
+
+            if (os_owned) {
+                return 1;
+            }
 
             if (bios_owned) {
                 wr32(base + off, v | (1u << 24));
+
                 uint64_t start = u_rdtsc();
                 while ((rd32(base + off) & (1u << 16)) != 0u) {
                     if (u_rdtsc() - start > USB_TIMEOUT_INIT) {
-                        printk("[USB] xHCI BIOS handoff timeout, forcing\n");
-                        result = 2;
-                        break;
+                        USB_PRINTK("[USB] xHCI BIOS handoff timeout\n");
+                        return 2;
                     }
                 }
-                if ((rd32(base + off) & (1u << 16)) == 0u) {
-                    printk("[USB] xHCI BIOS handoff complete\n");
-                }
+                USB_PRINTK("[USB] xHCI BIOS handoff complete\n");
             }
 
-            uint32_t ctl = rd32(base + off + 4u);
-            if ((ctl & 0x0000FFFFu) != 0u) {
-                wr32(base + off + 4u, ctl & ~0x0000FFFFu);
-                printk("[USB] xHCI SMI disabled (legctlsts=0x%x)\n", ctl);
-            }
-            return result;
+            return 1;
         }
 
         if (next == 0u) {
@@ -784,8 +819,8 @@ static int xhci_legacy_handoff(uint64_t base) {
         off = (uint64_t)next * 4ull;
     }
 
-    printk("[USB] xHCI legacy: capability not found\n");
-    return 0;
+    USB_PRINTK("[USB] xHCI legacy: USBLEGSUP absent, no handoff needed\n");
+    return 1;
 }
 
 /* ============================================================
@@ -806,7 +841,7 @@ static void xhci_parse_protocols(void) {
     g_usb3_mask = 0;
 
     if (xecp == 0u) {
-        printk("[USB] proto: no xECP\n");
+        USB_PRINTK("[USB] proto: no xECP (hcc1=0x%x)\n", (unsigned int)hcc1);
         return;
     }
 
@@ -823,7 +858,7 @@ static void xhci_parse_protocols(void) {
             uint32_t count = (d3 >> 8) & 0xFFu;
 
             if (count > 0u) {
-                printk("[USB] proto rev=%u ports %u..%u\n",
+                USB_PRINTK("[USB] proto rev=%u ports %u..%u\n",
                        (unsigned int)rev, (unsigned int)first,
                        (unsigned int)(first + count - 1u));
             }
@@ -878,7 +913,7 @@ static int find_xhci(void) {
 
                 if (bar >= 0x100000000ull) {
                     if (!map_high_mmio_uc(bar)) {
-                        printk("[USB] xHCI BAR0 hi=0x%x lo=0x%x cannot map\n",
+                        USB_PRINTK("[USB] xHCI BAR0 hi=0x%x lo=0x%x cannot map\n",
                                (unsigned int)(bar >> 32), (unsigned int)bar);
                         continue;
                     }
@@ -886,7 +921,7 @@ static int find_xhci(void) {
                     mark_mmio_uc((uint32_t)bar, 64u * 1024u);
                 }
                 g_mmio = bar;
-                printk("[USB] xHCI bus=%u slot=%u fn=%u BAR0 hi=0x%x lo=0x%x\n",
+                USB_PRINTK("[USB] xHCI bus=%u slot=%u fn=%u BAR0 hi=0x%x lo=0x%x\n",
                        (unsigned int)bus, (unsigned int)slot,
                        (unsigned int)fn,
                        (unsigned int)(bar >> 32), (unsigned int)bar);
@@ -906,6 +941,12 @@ static int find_xhci(void) {
 }
 
 static int controller_init(void) {
+    if (g_diag_legacy == 2) {
+        USB_PRINTK("[USB] firmware keeps ownership, refuse to touch xHCI\n");
+        USB_FAIL("firmware still owns xHCI");
+        return 0;
+    }
+
     uint32_t cap = rd32(g_mmio + XHCI_CAPLENGTH);
     g_caplen = cap & 0xFFu;
     g_op = g_mmio + g_caplen;
@@ -917,14 +958,14 @@ static int controller_init(void) {
     g_max_slots = hcs1 & 0xFFu;
     g_max_ports = (hcs1 >> 24) & 0xFFu;
     if (g_max_slots == 0) {
-        printk("[USB] no slots (hcs1=0x%x)\n", hcs1);
+        USB_PRINTK("[USB] no slots (hcs1=0x%x)\n", hcs1);
         return 0;
     }
     if (g_max_slots > 64u) {
         g_max_slots = 64u;
     }
 
-    printk("[USB] cap=0x%x slots=%u ports=%u\n",
+    USB_PRINTK("[USB] cap=0x%x slots=%u ports=%u\n",
            cap, g_max_slots, g_max_ports);
     if (g_max_ports == 0) {
         return 0;
@@ -946,7 +987,7 @@ static int controller_init(void) {
             g_pre_conn |= (1u << p);
         }
     }
-    printk("[USB] pre-reset conn=0x%x\n", g_pre_conn);
+    USB_PRINTK("[USB] pre-reset conn=0x%x\n", g_pre_conn);
 
     /* 在覆盖 DCBAA 之前，读 BIOS 留下的设备上下文，建立
      * slot -> 根端口 的精确映射。BIOS 的 DCBAA 指向它自己的
@@ -985,7 +1026,7 @@ static int controller_init(void) {
             }
             for (uint32_t s = 1; s <= g_max_slots && s < 65u; s++) {
                 if (g_bios_slot_port[s]) {
-                    printk("[USB] bios slot%u -> port%u\n",
+                    USB_PRINTK("[USB] bios slot%u -> port%u\n",
                            s, (unsigned int)g_bios_slot_port[s]);
                 }
             }
@@ -1000,7 +1041,7 @@ static int controller_init(void) {
     if ((rd32(g_op + OP_USBSTS) & 1u) == 0) {
         wr32(g_op + OP_USBCMD, rd32(g_op + OP_USBCMD) & ~1u);
         if (!wait_bits_set(g_op + OP_USBSTS, 1u, USB_TIMEOUT_INIT)) {
-            printk("[USB] halt timeout sts=0x%x, forcing reset\n",
+            USB_PRINTK("[USB] halt timeout sts=0x%x, forcing reset\n",
                    rd32(g_op + OP_USBSTS));
         }
     }
@@ -1012,7 +1053,7 @@ static int controller_init(void) {
      * 即 BIOS 已经把 U 盘端口置为 Enabled，HCRST 反而把它打回 Polling，
      * 之后对任何端口发起 PR 都无法再进入 Enabled（p2/p5/p7 同样）。
      * 因此保留 BIOS 的端口状态，只重建控制器内部环。 */
-    printk("[USB] skip HCRST, adopt BIOS port state\n");
+    USB_PRINTK("[USB] skip HCRST, adopt BIOS port state\n");
     if ((rd32(g_op + OP_USBSTS) & (1u << 11)) != 0u) {
         /* CNR：控制器尚未 ready 时不能写 DCBAA/CRCR，等一小会。 */
         (void)wait_bits_clear(g_op + OP_USBSTS, 1u << 11, USB_TIMEOUT_INIT);
@@ -1046,29 +1087,24 @@ static int controller_init(void) {
     /* 启动 */
     wr32(g_op + OP_USBCMD, rd32(g_op + OP_USBCMD) | 0x1u | 0x4u);
     if (!wait_bits_clear(g_op + OP_USBSTS, 1u, USB_TIMEOUT_INIT)) {
-        printk("[USB] run timeout sts=0x%x\n", rd32(g_op + OP_USBSTS));
+        USB_PRINTK("[USB] run timeout sts=0x%x\n", rd32(g_op + OP_USBSTS));
         return 0;
     }
 
     /* 不在这里拆 slot：真机上 Disable Slot 可能把端口一起打掉。
      * 枚举时先尝试沿用 BIOS 的 slot（非破坏性），失败再统一拆。 */
 
-    /* 给所有根端口上电；USB3 端口另外写 RxDetect 让 PHY 重新检测设备。
-     * BIOS 移交时可能把 USB3 端口留在 Disabled/U3，端口状态机不会
-     * 主动探测 SuperSpeed 设备，CCS 就一直为 0。 */
+    /* 只给尚未上电的端口补一次 PP，已经上电的端口一个字节都不写。
+     * Run/Stop 重新置位后端口状态机会自己走 RxDetect/Polling，
+     * 此时对 PortSC 的多余写入会打断采样，反而让端口停在中间态。 */
     g_diag_conn = 0;
     for (uint32_t p = 1; p <= g_max_ports; p++) {
         uint64_t addr = g_op + OP_PORTS + (p - 1u) * 0x10u;
         uint32_t v = rd32(addr);
 
-        v &= ~0x00FE0000u;   /* 清 RW1C，避免误清状态 */
-        v |= (1u << 9);      /* PP */
-
-        /* 不在这里写 PLS/RxDetect：这台机器全是 USB2 黑口，
-         * 对 USB2 端口写 RxDetect 属于未定义行为，可能反而让端口
-         * 停在检测不到设备的状态。USB3 端口由硬件在 Run 后自动
-         * 进入 RxDetect。 */
-        wr32(addr, v);
+        if ((v & (1u << 9)) == 0u) {
+            wr32(addr, (v & ~0x00FF0000u) | (1u << 9));
+        }
     }
 
     /* 控制器 Run 后端口状态机需要一点时间更新 CCS。 */
@@ -1089,7 +1125,7 @@ static int controller_init(void) {
         }
     }
 
-    printk("[USB] ring=0x%x dcbaap=0x%x erdp=0x%x\n",
+    USB_PRINTK("[USB] ring=0x%x dcbaap=0x%x erdp=0x%x\n",
            (unsigned int)rd32(g_op + OP_CRCR),
            (unsigned int)rd32(g_op + OP_DCBAAP),
            (unsigned int)rd32(g_rt + RT_ERDP));
@@ -1101,57 +1137,72 @@ static int port_reset(uint32_t port) {
     uint64_t addr = g_op + OP_PORTS + (port - 1u) * 0x10u;
     uint32_t v = rd32(addr);
     uint32_t before = v;
+    uint32_t chg = 0x00FF0000u;
 
     if ((v & 1u) == 0u) {
         return 0;
     }
 
-    /* xHCI PortSC 位定义（必须和规范一致）：
-     *   bit0 CCS, bit1 PED, bit3 OCA, bit4 PR,
-     *   bit5..8 PLS, bit9 PP, bit10..13 Speed,
-     *   bit16 LWS, bit17..23 RW1C( CSC/PEC/WRC/OCC/RC/PLC/CEC )。
-     *
-     * 旧代码把 PR 写成了 bit3（OCA，只读位），所以复位从未真正
-     * 发起：真机上 PortSC 前后完全一致，设备永远无法进入 Enabled。
-     * QEMU 之所以能过，是因为 SeaBIOS 已经提前把端口复位并使能，
-     * 我们的写操作是否生效被掩盖了。 */
-    v &= ~0x00FE0000u;      /* 清 RW1C 状态位 */
-    v &= ~(0xFu << 5);      /* PLS 写 0（U0）；未置 LWS 时被硬件忽略 */
-    v |= (1u << 9);         /* PP：确保端口上电 */
-    v |= (1u << 4);         /* PR：发起端口复位 */
+    USB_PRINTK("[USB] port%u reset enter portsc=0x%x pls=%u ped=%u ccs=%u "
+           "speed=%u usb3=%u\n",
+           port, v, (unsigned int)((v >> 5) & 0xFu),
+           (unsigned int)((v >> 1) & 1u), (unsigned int)(v & 1u),
+           (unsigned int)((v >> 10) & 0xFu),
+           (unsigned int)((g_usb3_mask >> port) & 1u));
+
+    if (v & chg) {
+        wr32(addr, (v & chg) | (1u << 9));
+    }
+
+    v = rd32(addr);
+    v = (v & ~chg) | (1u << 9) | (1u << 4);
     wr32(addr, v);
+
+    uint32_t after = rd32(addr);
+    USB_PRINTK("[USB] port%u PR written portsc=0x%x pls=%u ped=%u "
+           "prc=%u plc=%u\n",
+           port, after, (unsigned int)((after >> 5) & 0xFu),
+           (unsigned int)((after >> 1) & 1u),
+           (unsigned int)((after >> 20) & 1u),
+           (unsigned int)((after >> 21) & 1u));
 
     uint64_t start = u_rdtsc();
     for (;;) {
         v = rd32(addr);
-        if (v & (1u << 21)) {    /* RC：复位完成 */
-            wr32(addr, (v & ~0x00FE0000u) | (1u << 21));  /* W1C 清除 */
+        if (v & (1u << 20)) {
+            wr32(addr, (1u << 20) | (1u << 9));
             break;
         }
-        if (((v & (1u << 4)) == 0u) && (v & 2u)) {   /* PR 自清且 PED */
+        if (((v & (1u << 4)) == 0u) && (v & 2u)) {
             break;
         }
         if (u_rdtsc() - start > USB_TIMEOUT_INIT) {
-            printk("[USB] port%u reset timeout before=0x%x now=0x%x "
-                   "pls=%u pp=%u\n",
+            USB_PRINTK("[USB] port%u reset timeout before=0x%x now=0x%x "
+                   "pls=%u ped=%u prc=%u plc=%u\n",
                    port, before, v, (unsigned int)((v >> 5) & 0xFu),
-                   (unsigned int)((v >> 9) & 1u));
+                   (unsigned int)((v >> 1) & 1u),
+                   (unsigned int)((v >> 20) & 1u),
+                   (unsigned int)((v >> 21) & 1u));
             return 0;
         }
     }
 
-    /* 复位完成后等端口进入 Enabled（PED） */
     start = u_rdtsc();
     for (;;) {
         v = rd32(addr);
-        if ((v & 1u) && (v & 2u)) {   /* CCS + PED */
-            printk("[USB] port%u reset ok portsc=0x%x speed=%u\n",
-                   port, v, (unsigned int)((v >> 10) & 0xFu));
+        if ((v & 1u) && (v & 2u)) {
+            USB_PRINTK("[USB] port%u reset ok portsc=0x%x speed=%u pls=%u\n",
+                   port, v, (unsigned int)((v >> 10) & 0xFu),
+                   (unsigned int)((v >> 5) & 0xFu));
             return 1;
         }
         if (u_rdtsc() - start > USB_TIMEOUT_INIT) {
-            printk("[USB] port%u not enabled portsc=0x%x pls=%u\n",
-                   port, v, (unsigned int)((v >> 5) & 0xFu));
+            USB_PRINTK("[USB] port%u not enabled portsc=0x%x pls=%u "
+                   "ped=%u prc=%u plc=%u\n",
+                   port, v, (unsigned int)((v >> 5) & 0xFu),
+                   (unsigned int)((v >> 1) & 1u),
+                   (unsigned int)((v >> 20) & 1u),
+                   (unsigned int)((v >> 21) & 1u));
             return 0;
         }
     }
@@ -1172,14 +1223,14 @@ static int enable_slot(uint32_t *slot_out) {
     if (!event_wait(TRB_EVT_CMD, 0xFFFFFFFFu, &dw2, &dw3, USB_TIMEOUT_INIT)) {
         struct XhciTrb *e =
             &((struct XhciTrb *)(void *)g_evt_mem)[g_evt_deq];
-        printk("[USB] enable slot timeout evt=%x %x %x %x deq=%u cyc=%u sts=%x\n",
+        USB_PRINTK("[USB] enable slot timeout evt=%x %x %x %x deq=%u cyc=%u sts=%x\n",
                e->dw0, e->dw1, e->dw2, e->dw3,
                g_evt_deq, g_evt_cycle,
                (unsigned int)rd32(g_op + OP_USBSTS));
         return 0;
     }
     if (((dw2 >> 24) & 0xFFu) != 1u) {
-        printk("[USB] enable slot cc=%u\n", (unsigned int)((dw2 >> 24) & 0xFFu));
+        USB_PRINTK("[USB] enable slot cc=%u\n", (unsigned int)((dw2 >> 24) & 0xFFu));
         return 0;
     }
     uint32_t slot = (dw3 >> 24) & 0xFFu;
@@ -1224,12 +1275,12 @@ static int address_device(uint32_t slot, uint32_t port, uint32_t speed) {
 
     uint32_t dw2 = 0, dw3 = 0;
     if (!event_wait(TRB_EVT_CMD, 0xFFFFFFFFu, &dw2, &dw3, USB_TIMEOUT_INIT)) {
-        printk("[USB] address dev: no event\n");
+        USB_PRINTK("[USB] address dev: no event\n");
         return 0;
     }
     uint32_t cc = (dw2 >> 24) & 0xFFu;
     if (cc != 1u) {
-        printk("[USB] address dev cc=%u slot=%u dw3=0x%x\n",
+        USB_PRINTK("[USB] address dev cc=%u slot=%u dw3=0x%x\n",
                cc, slot, dw3);
         return 0;
     }
@@ -1281,14 +1332,14 @@ static int configure_endpoints(uint32_t slot, uint32_t port, uint32_t speed) {
     }
     uint32_t cc = (dw2 >> 24) & 0xFFu;
     if (cc != 1u) {
-        printk("[USB] configure ep cc=%u\n", cc);
+        USB_PRINTK("[USB] configure ep cc=%u\n", cc);
         return 0;
     }
 
     /* 读回设备上下文，确认端点状态（0=Disabled, 1=Running） */
     cache_flush_range(g_dev_ctx, sizeof(g_dev_ctx));
     uint32_t *dc = (uint32_t *)(void *)g_dev_ctx;
-    printk("[USB] slot=%u configured, ep IN=%u OUT=%u state=%u/%u\n",
+    USB_PRINTK("[USB] slot=%u configured, ep IN=%u OUT=%u state=%u/%u\n",
            g_slot, g_dci_in, g_dci_out,
            dc[g_dci_in * 8u] & 7u, dc[g_dci_out * 8u] & 7u);
     return 1;
@@ -1353,7 +1404,7 @@ static int parse_config(uint32_t *mps_in, uint32_t *mps_out,
         return 0;
     }
 
-    printk("[USB] ep addr in=0x%x out=0x%x\n", in_addr, out_addr);
+    USB_PRINTK("[USB] ep addr in=0x%x out=0x%x\n", in_addr, out_addr);
 
     *dci_in = ((in_addr & 0x0Fu) << 1) | 1u;
     *dci_out = (out_addr & 0x0Fu) << 1;
@@ -1376,7 +1427,7 @@ static int scsi_probe(void) {
 
     uint8_t *inq = g_xfer_buf;
     if (!bot_command(cb, 6, inq, 36, 1)) {
-        printk("[USB] INQUIRY failed\n");
+        USB_PRINTK("[USB] INQUIRY failed\n");
         return 0;
     }
 
@@ -1452,7 +1503,8 @@ static int enumerate_port(uint32_t port) {
     if ((portsc & 2u) == 0u) {
         /* 端口未被 BIOS 使能，才需要自己复位。 */
         if (!port_reset(port)) {
-            printk("[USB] port %u reset failed\n", port);
+            USB_PRINTK("[USB] port %u reset failed\n", port);
+            USB_FAIL("port reset failed");
             return 0;
         }
         portsc = rd32(g_op + OP_PORTS + (port - 1u) * 0x10u);
@@ -1460,10 +1512,10 @@ static int enumerate_port(uint32_t port) {
     } else {
         /* 端口已被 BIOS 使能（PED=1）：直接接管，不再复位。
          * 真机上对已使能的 USB2 端口做 PR 反而会把它打回 Polling。 */
-        printk("[USB] port%u adopt enabled portsc=0x%x speed=%u\n",
+        USB_PRINTK("[USB] port%u adopt enabled portsc=0x%x speed=%u\n",
                port, portsc, speed);
     }
-    printk("[USB] device on port %u speed=%u\n", port, speed);
+    USB_PRINTK("[USB] device on port %u speed=%u\n", port, speed);
 
     uint32_t slot = 0;
     int addressed = 0;
@@ -1477,9 +1529,9 @@ static int enumerate_port(uint32_t port) {
         if (address_device(s, port, speed)) {
             slot = s;
             addressed = 1;
-            printk("[USB] addressed port%u via bios slot %u\n", port, s);
+            USB_PRINTK("[USB] addressed port%u via bios slot %u\n", port, s);
         } else {
-            printk("[USB] bios slot%u (port%u) address failed\n", s, port);
+            USB_PRINTK("[USB] bios slot%u (port%u) address failed\n", s, port);
         }
     }
 
@@ -1487,11 +1539,13 @@ static int enumerate_port(uint32_t port) {
     if (!addressed) {
         disable_existing_slots();
         if (!enable_slot(&slot)) {
-            printk("[USB] enable slot failed\n");
+            USB_PRINTK("[USB] enable slot failed\n");
+            USB_FAIL("enable slot failed");
             return 0;
         }
         if (!address_device(slot, port, speed)) {
-            printk("[USB] address device failed\n");
+            USB_PRINTK("[USB] address device failed\n");
+            USB_FAIL("address device failed");
             return 0;
         }
     }
@@ -1500,14 +1554,15 @@ static int enumerate_port(uint32_t port) {
     /* GET_DESCRIPTOR(DEVICE) */
     if (!control_transfer(0x80, 6, (DESC_DEVICE << 8), 0,
                           g_desc, 18, 1)) {
-        printk("[USB] get device descriptor failed\n");
+        USB_PRINTK("[USB] get device descriptor failed\n");
+        USB_FAIL("get device descriptor failed");
         return 0;
     }
     if (g_desc[7] < 8u) {
-        printk("[USB] bad bMaxPacketSize0=%u\n", (unsigned int)g_desc[7]);
+        USB_PRINTK("[USB] bad bMaxPacketSize0=%u\n", (unsigned int)g_desc[7]);
         return 0;
     }
-    printk("[USB] device %x:%x\n",
+    USB_PRINTK("[USB] device %x:%x\n",
            (unsigned int)(g_desc[8] | ((uint32_t)g_desc[9] << 8)),
            (unsigned int)(g_desc[10] | ((uint32_t)g_desc[11] << 8)));
 
@@ -1516,13 +1571,15 @@ static int enumerate_port(uint32_t port) {
      * 也会让后面的 USB 键盘初始化多绕一圈。 */
     uint32_t mps_in = 0, mps_out = 0, dci_in = 0, dci_out = 0;
     if (!parse_config(&mps_in, &mps_out, &dci_in, &dci_out)) {
-        printk("[USB] port%u not BOT/SCSI, skipped\n", port);
+        USB_PRINTK("[USB] port%u not BOT/SCSI, skipped\n", port);
+        USB_FAIL("interface is not BOT/SCSI");
         return 0;
     }
 
     /* SET_CONFIGURATION(1) */
     if (!control_transfer(0x00, 9, 1, 0, 0, 0, 0)) {
-        printk("[USB] set configuration failed\n");
+        USB_PRINTK("[USB] set configuration failed\n");
+        USB_FAIL("set configuration failed");
         return 0;
     }
 
@@ -1533,22 +1590,49 @@ static int enumerate_port(uint32_t port) {
     g_mps_out = mps_out;
     g_dci_in = dci_in;
     g_dci_out = dci_out;
-    printk("[USB] bulk IN dci=%u mps=%u / OUT dci=%u mps=%u\n",
+    USB_PRINTK("[USB] bulk IN dci=%u mps=%u / OUT dci=%u mps=%u\n",
            dci_in, mps_in, dci_out, mps_out);
 
     if (!configure_endpoints(slot, port, speed)) {
-        printk("[USB] configure endpoints failed\n");
+        USB_PRINTK("[USB] configure endpoints failed\n");
+        USB_FAIL("configure endpoints failed");
         return 0;
     }
 
     if (!scsi_probe()) {
-        printk("[USB] SCSI probe failed\n");
+        USB_PRINTK("[USB] SCSI probe failed\n");
+        USB_FAIL("SCSI probe failed");
         return 0;
     }
 
-    /* 非破坏性写自测：读 LBA0，原样写回，再读比对。
-     * 此时 g_state 还是 2（未对外可用），所以直接用 bot_command，
-     * 不走 usb_msc_read/write 的状态检查。 */
+    {
+        uint8_t cb[10];
+
+        u_memset(cb, 0, sizeof(cb));
+        cb[0] = 0x28;
+        cb[2] = (uint8_t)(MSC_SIG_LBA >> 24);
+        cb[3] = (uint8_t)(MSC_SIG_LBA >> 16);
+        cb[4] = (uint8_t)(MSC_SIG_LBA >> 8);
+        cb[5] = (uint8_t)MSC_SIG_LBA;
+        cb[8] = 1;
+        if (!bot_command(cb, 10, g_verify_buf, 512, 1)) {
+            USB_PRINTK("[USB] port%u module signature read failed\n", port);
+            USB_FAIL("module signature read failed");
+            return 0;
+        }
+
+        if (!(g_verify_buf[0] == 'S' && g_verify_buf[1] == 'L' &&
+              g_verify_buf[2] == 'Y' && g_verify_buf[3] == 'S' &&
+              g_verify_buf[4] == 'D' && g_verify_buf[5] == 'R' &&
+              g_verify_buf[6] == 'V' && g_verify_buf[7] == 0)) {
+            USB_PRINTK("[USB] port%u carries no SaylterOS module, "
+                   "write test skipped\n", port);
+            USB_FAIL("disk carries no SaylterOS module");
+            return 0;
+        }
+        USB_PRINTK("[USB] port%u module signature ok\n", port);
+    }
+
     {
         uint8_t cb[10];
 
@@ -1556,7 +1640,7 @@ static int enumerate_port(uint32_t port) {
         cb[0] = 0x28;
         cb[8] = 1;
         if (!bot_command(cb, 10, g_xfer_buf, 512, 1)) {
-            printk("[USB] write self-test: read0 failed\n");
+            USB_PRINTK("[USB] write self-test: read0 failed\n");
             return 0;
         }
 
@@ -1564,7 +1648,7 @@ static int enumerate_port(uint32_t port) {
         cb[0] = 0x2A;
         cb[8] = 1;
         if (!bot_command(cb, 10, g_xfer_buf, 512, 0)) {
-            printk("[USB] write self-test: write failed\n");
+            USB_PRINTK("[USB] write self-test: write failed\n");
             return 0;
         }
 
@@ -1572,17 +1656,17 @@ static int enumerate_port(uint32_t port) {
         cb[0] = 0x28;
         cb[8] = 1;
         if (!bot_command(cb, 10, g_verify_buf, 512, 1)) {
-            printk("[USB] write self-test: read1 failed\n");
+            USB_PRINTK("[USB] write self-test: read1 failed\n");
             return 0;
         }
 
         for (uint32_t i = 0; i < 512u; i++) {
             if (g_xfer_buf[i] != g_verify_buf[i]) {
-                printk("[USB] write self-test mismatch at %u\n", i);
+                USB_PRINTK("[USB] write self-test mismatch at %u\n", i);
                 return 0;
             }
         }
-        printk("[USB] write self-test passed\n");
+        USB_PRINTK("[USB] write self-test passed\n");
     }
 
     g_msc_port = port;
@@ -1604,16 +1688,17 @@ static int usb_enumerate(void) {
             continue;
         }
 
-        printk("[USB] root port%u connected portsc=0x%x speed=%u\n",
+        USB_PRINTK("[USB] root port%u connected portsc=0x%x speed=%u\n",
                p, v, (unsigned int)((v >> 10) & 0xFu));
 
         if (enumerate_port(p)) {
             return 1;
         }
-        printk("[USB] port%u skipped\n", p);
+        USB_PRINTK("[USB] port%u skipped\n", p);
     }
 
-    printk("[USB] no mass-storage device on any root port\n");
+    USB_PRINTK("[USB] no mass-storage device on any root port\n");
+    USB_FAIL("no mass-storage device on any root port");
     return 0;
 }
 
@@ -1814,7 +1899,7 @@ static int kbd_try_port(uint32_t port) {
     uint32_t dci = 0, mps = 8, interval = 8;
 
     if (!port_reset(port)) {
-        printk("[KBD] port %u reset failed\n", port);
+        USB_PRINTK("[KBD] port %u reset failed\n", port);
         return 0;
     }
 
@@ -1822,21 +1907,21 @@ static int kbd_try_port(uint32_t port) {
     speed = (portsc >> 10) & 0xFu;
 
     if (!enable_slot(&slot)) {
-        printk("[KBD] port %u enable slot failed\n", port);
+        USB_PRINTK("[KBD] port %u enable slot failed\n", port);
         return 0;
     }
     g_kbd_slot = slot;
 
     if (!kbd_address_device(slot, port, speed)) {
-        printk("[KBD] port %u address device failed slot=%u\n", port, slot);
+        USB_PRINTK("[KBD] port %u address device failed slot=%u\n", port, slot);
         return 0;
     }
 
     if (!kbd_control(0x80, 6, (DESC_DEVICE << 8), 0, g_desc, 18, 1)) {
-        printk("[KBD] port %u device descriptor failed\n", port);
+        USB_PRINTK("[KBD] port %u device descriptor failed\n", port);
         return 0;
     }
-    printk("[KBD] usb device %x:%x port=%u speed=%u\n",
+    USB_PRINTK("[KBD] usb device %x:%x port=%u speed=%u\n",
            (unsigned int)(g_desc[8] | ((uint32_t)g_desc[9] << 8)),
            (unsigned int)(g_desc[10] | ((uint32_t)g_desc[11] << 8)),
            port, speed);
@@ -1844,7 +1929,7 @@ static int kbd_try_port(uint32_t port) {
     if (!kbd_control(0x00, 9, 1, 0, 0, 0, 0)) return 0;
 
     if (!kbd_parse_config(&iface, &dci, &mps, &interval)) {
-        printk("[KBD] port %u is not a boot keyboard\n", port);
+        USB_PRINTK("[KBD] port %u is not a boot keyboard\n", port);
         return 0;
     }
 
@@ -1862,7 +1947,7 @@ static int kbd_try_port(uint32_t port) {
     kbd_arm();
 
     g_kbd_port = port;
-    printk("[KBD] boot keyboard ready: port=%u dci=%u mps=%u\n",
+    USB_PRINTK("[KBD] boot keyboard ready: port=%u dci=%u mps=%u\n",
            port, dci, mps);
     return 1;
 }
@@ -2155,7 +2240,7 @@ static int mouse_try_port(uint32_t port) {
     uint32_t dci = 0, mps = 8, interval = 8;
 
     if (!port_reset(port)) {
-        printk("[MOUSE] port %u reset failed\n", port);
+        USB_PRINTK("[MOUSE] port %u reset failed\n", port);
         return 0;
     }
 
@@ -2163,32 +2248,32 @@ static int mouse_try_port(uint32_t port) {
     speed = (portsc >> 10) & 0xFu;
 
     if (!enable_slot(&slot)) {
-        printk("[MOUSE] port %u enable slot failed\n", port);
+        USB_PRINTK("[MOUSE] port %u enable slot failed\n", port);
         return 0;
     }
     g_mouse_slot = slot;
 
     if (!mouse_address_device(slot, port, speed)) {
-        printk("[MOUSE] port %u address device failed slot=%u\n", port, slot);
+        USB_PRINTK("[MOUSE] port %u address device failed slot=%u\n", port, slot);
         return 0;
     }
 
     if (!mouse_control(0x80, 6, (DESC_DEVICE << 8), 0, g_desc, 18, 1)) {
-        printk("[MOUSE] port %u device descriptor failed\n", port);
+        USB_PRINTK("[MOUSE] port %u device descriptor failed\n", port);
         return 0;
     }
-    printk("[MOUSE] usb device %x:%x port=%u speed=%u\n",
+    USB_PRINTK("[MOUSE] usb device %x:%x port=%u speed=%u\n",
            (unsigned int)(g_desc[8] | ((uint32_t)g_desc[9] << 8)),
            (unsigned int)(g_desc[10] | ((uint32_t)g_desc[11] << 8)),
            port, speed);
 
     if (!mouse_control(0x00, 9, 1, 0, 0, 0, 0)) {
-        printk("[MOUSE] port %u set configuration failed\n", port);
+        USB_PRINTK("[MOUSE] port %u set configuration failed\n", port);
         return 0;
     }
 
     if (!mouse_parse_config(&iface, &dci, &mps, &interval)) {
-        printk("[MOUSE] port %u is not a boot mouse\n", port);
+        USB_PRINTK("[MOUSE] port %u is not a boot mouse\n", port);
         return 0;
     }
 
@@ -2196,7 +2281,7 @@ static int mouse_try_port(uint32_t port) {
     g_mouse_mps = mps;
 
     if (!mouse_configure(slot, port, speed, dci, mps, interval)) {
-        printk("[MOUSE] port %u configure endpoint failed\n", port);
+        USB_PRINTK("[MOUSE] port %u configure endpoint failed\n", port);
         return 0;
     }
 
@@ -2209,7 +2294,7 @@ static int mouse_try_port(uint32_t port) {
     mouse_arm();
 
     g_mouse_port = port;
-    printk("[MOUSE] boot mouse ready: port=%u dci=%u mps=%u\n",
+    USB_PRINTK("[MOUSE] boot mouse ready: port=%u dci=%u mps=%u\n",
            port, dci, mps);
     return 1;
 }
@@ -2350,13 +2435,14 @@ int usb_msc_init(void) {
     if (!g_ctrl_ready) {
         if (!find_xhci()) {
             g_diag_phase = 4;
-            printk("[USB] no xHCI controller\n");
+            USB_PRINTK("[USB] no xHCI controller\n");
+            USB_FAIL("no xHCI controller");
             g_state = 2;
             return 0;
         }
         if (!controller_init()) {
             g_diag_phase = 2;
-            printk("[USB] xHCI init failed\n");
+            USB_PRINTK("[USB] xHCI init failed\n");
             g_state = 2;
             return 0;
         }
@@ -2364,14 +2450,15 @@ int usb_msc_init(void) {
     }
     if (!usb_enumerate()) {
         g_diag_phase = 3;
-        printk("[USB] no usable mass-storage device\n");
+        USB_PRINTK("[USB] no usable mass-storage device\n");
         g_state = 2;
         return 0;
     }
 
     g_state = 1;
     g_diag_phase = 1;
-    printk("[USB] %s, %u sectors (%u MB)\n",
+    g_last_fail = "none";
+    USB_PRINTK("[USB] %s, %u sectors (%u MB)\n",
            g_name, g_total_sectors,
            (unsigned int)(g_total_sectors / 2048u));
     return 1;
@@ -2532,8 +2619,10 @@ void usb_msc_diag(int verbose) {
            (unsigned int)g_diag_fn, (unsigned int)g_diag_bar,
            (unsigned int)g_max_ports, (unsigned int)g_max_slots,
            g_diag_legacy == 1 ? "owned" :
-           (g_diag_legacy == 2 ? "BIOS-timeout" : "none"),
+           (g_diag_legacy == 2 ? "BIOS-holds" : "no-xecp"),
            g_usb3_mask);
+
+    printk("    fail     : %s\n", g_last_fail);
 
     /* HCRST 之前的端口快照：BIOS 从 U 盘启动，U 盘端口在这里
      * 一定是 CCS=1。对比它和下面的实时 portsc，就能判断端口
@@ -2566,13 +2655,16 @@ void usb_msc_diag(int verbose) {
                                ? rd32(g_op + OP_PORTS + (p - 1u) * 0x10u)
                                : 0u;
             printk("    port%-2u   : portsc=0x%x pls=%u ccs=%u ped=%u "
-                   "pp=%u speed=%u\n",
+                   "pp=%u speed=%u prc=%u plc=%u usb3=%u\n",
                    (unsigned int)p, cur,
                    (unsigned int)((cur >> 5) & 0xFu),
                    (unsigned int)(cur & 1u),
                    (unsigned int)((cur >> 1) & 1u),
                    (unsigned int)((cur >> 9) & 1u),
-                   (unsigned int)((cur >> 10) & 0xFu));
+                   (unsigned int)((cur >> 10) & 0xFu),
+                   (unsigned int)((cur >> 20) & 1u),
+                   (unsigned int)((cur >> 21) & 1u),
+                   (unsigned int)((g_usb3_mask >> p) & 1u));
         }
     } else if (g_ctrl_ready) {
         /* dbg 控制台：把全部端口的 PortSC 紧凑打印出来。

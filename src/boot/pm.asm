@@ -51,15 +51,74 @@ STACK_TOP      equ 0x3FF000    ; 内核初始栈顶（< 内核堆基址 0x400000
 %define SAYLTER_DEBUG_BOOT
 %endif
 %endif
-RAW_LOG_LBA    equ 7280
-RAW_LOG_SLOTS  equ 16
 
-; 蜂鸣器音型：不同阶段用不同次数/音高，黑屏时也能听出卡在哪一步。
-BEEP_DIV_LOW   equ 0x1000      ; ~291 Hz
-BEEP_DIV_MID   equ 1193        ; ~1 kHz
-BEEP_DIV_HIGH  equ 596         ; ~2 kHz
-BEEP_LEN       equ 0x280
-BEEP_LEN_LONG  equ 0x700
+RAW_LOG_LBA    equ 7280
+
+; 引导阶段码：pm 每到达一个阶段就往这个内存槽写一个字节。
+; 它不占镜像空间，也不依赖任何格式化代码，因此可以无条件执行。
+; 与 raw_dump_once 落到 LBA7280 的那一个扇区配合，构成"无串口真机"
+; 的证据链：盘上是原始寄存器快照，内核起来之后再补一份可读日志。
+BOOT_STAGE_SLOT equ 0x7D9C
+
+; ============================================================
+; 启动状态块（裸扇区 LBA17）
+; ------------------------------------------------------------
+; 为什么要在这里做：恢复环境的触发条件是"连续三次在登录之前启动
+; 失败"，而最典型的失败恰恰是文件系统驱动起不来。计数如果写在
+; etc\ 下的文件里，文件系统一挂就既读不到也写不进，计数永远停在 0。
+; 所以计数必须由引导器用 BIOS 裸扇区 I/O 完成，完全不经过任何
+; 文件系统。内核侧（src\kernel\boot_state.c）遵守同一张偏移表。
+;
+; 位置：LBA17。布局在这里做过一次调整，原因是硬上限：
+;   LBA1..4   : stage2
+;   LBA5..16  : 本文件（12 扇区 = 6144 字节）
+;   LBA17     : 本状态块
+;   LBA18     : 版本固化块
+;   LBA19 起  : 内核
+; 原先本文件只分到 LBA5..12（4096 字节），而 EDID 解析 + VBE 模式
+; 优选 + 原始快照一加就顶到 4565 字节，直接把 -Crazy 诊断构建卡死
+; 在断言上。把状态块从 LBA13 后移到 LBA17，换来 2KB 余量，代价只是
+; 免除清单（T3，尚未实现）暂时没有独立扇区——它落地时按同一张表
+; 重新排布即可，与运行期代码无关。
+;
+; 缓冲放在 0x5000：这是常规内存里没被任何镜像段占用的空闲区，
+; 而且不占本文件的镜像预算。
+; 内存侧另有更紧的一条限制：本文件长度必须 < 0x9C00 - 0x8600 =
+; 5632 字节，否则会压到运行时使用的 VBE 查询缓冲区。build.ps1
+; 对两条限制都做了断言。
+; ============================================================
+BOOT_STATE_LBA equ 17
+BOOT_BLK       equ 0x5000     ; 512B 状态块缓冲（不占镜像）
+BOOT_DAP       equ 0x4F00     ; 16B 磁盘地址包（不占镜像）
+; DAP 的保留字节被借来存 int 13h 功能号：BIOS 忽略该字节，
+; 而每次重试都必须重新装载 AH，存在别处就得再占镜像空间。
+BOOT_DAP_FN    equ BOOT_DAP + 1
+
+; 引导器 → 内核的快速通道：bit31 = 本槽被引导器写过，
+; bit0 = 本次进入恢复环境。内核在块设备就绪之前就能拿到结论，
+; 所以即使读盘失败也不会漏进恢复环境。UEFI 引导路径不跑本文件，
+; 槽里是固件残留，bit31 就用来把这种残留挡在外面。
+RECOVERY_SLOT  equ 0x7D98
+
+; 状态块偏移（与 src\include 无关，必须与 boot_state.h 逐字节一致）
+BSB_IN_PROGRESS equ 12
+BSB_FAIL_COUNT  equ 13
+BSB_HINT_SHOWN  equ 14
+BSB_LAST_STAGE  equ 15
+BSB_BOOT_SEQ    equ 16
+BSB_LAST_FAIL   equ 20
+BSB_RECOVERY    equ 21
+
+
+; 阶段码取值（写进 BOOT_STAGE_SLOT）。内核启动后原样读出并落盘，
+; 因此这里的数字是"面板上的刻度"，改动必须与内核 debug 输出同步。
+STAGE_REAL_ENTRY   equ 1
+STAGE_VBE_4F_DONE  equ 2
+STAGE_VBE_SET      equ 3
+STAGE_KERNEL_BEGIN equ 4
+STAGE_KERNEL_READY equ 5
+STAGE_PMODE        equ 6
+STAGE_LONG_ENTRY   equ 7
 
 IDT_BASE       equ 0x60000
 idt_entries    equ IDT_BASE     ; 256 x 16B，运行时由 build_idt64 填充
@@ -69,6 +128,14 @@ PD_BASE        equ 0x72000
 VBE_RESULT     equ 0x7DF0
 VBE_CTL_BUF    equ 0x9C00   ; 0x9C00 - 0x9DFF (512B)
 VBE_MODE_BUF   equ 0x9E00   ; 0x9E00 - 0x9EFF (256B)
+; EDID 块 0（128B）。放在 0x9F00 而不是镜像内的静态缓冲，是因为
+; pm.bin 的物理上限是 4096B，任何 times 128 db 0 都是纯浪费。
+; 前提：pm.bin 长度必须 < 0x1900（0x9F00 - 0x8600），build.ps1 的
+; 4096B 断言天然满足这条。
+EDID_BUF       equ 0x9F00
+; 原始快照落盘缓冲（512B）。0x3000..0x31FF 是常规内存里没人用的空档，
+; 既不占镜像，也不与 0x5000 的启动状态块、0x7DF0 的 VBE 结果冲突。
+RAW_DUMP_BUF   equ 0x3000
 
 ; SCI 回调地址（内核在 ACPICA 初始化完成后写入，0 = 未安装）。
 ; 放在 VBE_RESULT 之前的 8 字节空隙，避免与引导参数结构冲突。
@@ -138,6 +205,10 @@ pm_start:
     ; 引导器类型标志：0 = BIOS/legacy，1 = UEFI（UEFI 下不启用 AP）
     mov dword [0x7DBC], 0
 
+    ; 恢复环境快速通道先清空：真正的结论由 boot_state_probe 写入。
+    ; 不清的话，同一台机器上一次启动留在低内存里的值会被内核当成本次结果。
+    mov dword [RECOVERY_SLOT], 0
+
     ; 键盘环形缓冲头尾清零（ISR 在进入长模式后才会写）
     mov word [0xA000], 0
     mov word [0xA002], 0
@@ -145,26 +216,22 @@ pm_start:
     ; A20 必须打开：内核镜像搬到 1MB 以上，ATA PIO 直接写高地址
     call enable_a20_16
 
-    ; --- 阶段 0：已进入 pm.bin（实模式） ---
-    ; 先落盘再鸣叫：即使随后 VBE 切模式黑屏，盘上也能看到进度。
-    ; 只有调试镜像（-DSAYLTER_DEBUG_BOOT=1）才写盘/鸣叫。
-%ifdef SAYLTER_DEBUG_BOOT
-    mov dx, 0
-    call raw_slot_start
-    mov si, msg_raw_enter
-    call raw_append
-    mov dx, 0
-    call raw_commit
-    mov si, 1
-    mov ax, BEEP_DIV_MID
-    mov cx, BEEP_LEN
-    call beep_times
-%endif
+    ; --- 阶段 1：已进入 pm.bin（实模式） ---
+    ; 只写一个字节的内存槽：不格式化、不读盘、不依赖任何缓冲，
+    ; 因此这一步在任何机器上都不会成为新的失败点。
+    mov byte [BOOT_STAGE_SLOT], STAGE_REAL_ENTRY
 
     ; --- 串口初始化 ---
     ; BIOS 的 VBE / INT 13h 调用可能改写 UART 的 LCR/DLAB，
     ; 每次 BIOS 调用前后都要重新初始化 COM1。
     call serial_init16
+
+    ; --- 启动失败计数 / 恢复环境判定（裸扇区 LBA17） ---
+    ; 必须排在读内核之前：即使随后读内核失败、内核镜像损坏，
+    ; 或者内核在进入长模式之前就崩了，这次的失败也已经记在盘上。
+    ; 这一步只用 BIOS int 13h，不经过任何文件系统，所以
+    ; slyzfs2.slys 起不来时计数照常工作（恢复环境的核心前提）。
+    call boot_state_probe
 
     ; --- 用 BIOS INT 13h 把内核从 LBA19 搬到 0x100000 ---
     ; 这样 U 盘 / SATA / NVMe（只要 BIOS/CSM 把它暴露成 INT 13h 盘）
@@ -214,18 +281,13 @@ pm_start:
     call serial_puts16
 .vbe_done:
 
-    ; 阶段 5：即将切保护模式（之后 BIOS 不可用，只能靠蜂鸣器）
+    ; 阶段 6：即将切保护模式。此后 BIOS 不可用，所以这是最后一次
+    ; 能把"原始证据"写进启动盘的机会。
+    ; 只有调试构建（-Debug / -Crazy）才真的写：普通构建连引导器都
+    ; 不碰用户介质，只在内存槽里留一个阶段码。
+    mov byte [BOOT_STAGE_SLOT], STAGE_PMODE
 %ifdef SAYLTER_DEBUG_BOOT
-    mov dx, 5
-    call raw_slot_start
-    mov si, msg_raw_pmode
-    call raw_append
-    mov dx, 5
-    call raw_commit
-    mov si, 2
-    mov ax, BEEP_DIV_HIGH
-    mov cx, BEEP_LEN
-    call beep_times
+    call raw_dump_once
 %endif
 
     ; --- 进入 32 位保护模式 ---
@@ -387,6 +449,194 @@ serial_puts16:
     ret
 
 ; ============================================================
+; 启动状态块判定（裸扇区 LBA17）
+; ------------------------------------------------------------
+; 判定顺序与 src\kernel\boot_state.h 顶部注释一一对应：
+;   1. magic/CRC 不对 → 当作全新状态。扇区是垃圾时绝不把用户
+;      锁进恢复环境，这是"安全侧"选择。
+;   2. 上次 boot_in_progress==1（没走到盖章就断了）：
+;        a. hint_shown==1 → 用户是在"即将进入恢复环境"的提示阶段
+;           强关的，意思是不进恢复环境 → 计数作废；
+;        b. 否则 fail_count++，并把上次停在的阶段搬进 last_fail_stage。
+;   3. fail_count>=3 → 本次进恢复环境，并置 hint_shown=1，
+;      让"提示阶段再强关一次就作废"这条逃生门只对这一次有效。
+;   4. 写回 boot_in_progress=1 / boot_seq++ / last_stage=EARLY。
+;
+; 本函数刻意不做任何屏幕/串口输出：pm.bin 在盘上占 LBA5..16（12 扇区），
+; LBA17 就是状态块本身，多占一个字节就会自己踩自己。
+; "第几次失败、下一步会进恢复环境"这类可读提示由内核在 VBE 启动
+; 画面上显示（它读同一块扇区 + 0x7D98 的快速通道标志），串口证据
+; 也由内核补齐。这里只保证一件事：判定与落盘一定发生，且发生在
+; 读内核之前——内核镜像坏了也照样计数。
+;
+; 破坏：ax, bp, si, flags。DS/ES 必须为 0（调用点已保证）。
+; ============================================================
+boot_state_probe:
+    cld
+    mov ah, 0x42                    ; int 13h extended read
+    call boot_io_block
+    jc .unreadable
+    call boot_check
+    jnc .judge
+    call boot_fresh
+    jmp .judge
+
+.unreadable:
+    ; 读不出来就不写：在坏盘上盲写只会扩大损坏面。
+    ; 代价是这次启动不计数，但"还能启动"比"计数准确"重要得多。
+    call boot_fresh
+    ret
+
+.judge:
+    cmp byte [BOOT_BLK + BSB_IN_PROGRESS], 0
+    je .store
+
+    ; 上次没走到盖章：先记下停在哪一阶段，供 bootinfo 诊断
+    mov al, [BOOT_BLK + BSB_LAST_STAGE]
+    mov [BOOT_BLK + BSB_LAST_FAIL], al
+
+    cmp byte [BOOT_BLK + BSB_HINT_SHOWN], 0
+    je .count_fail
+
+    ; 提示阶段被强关 → 累计计数作废，回正常启动流程继续试原系统
+    mov byte [BOOT_BLK + BSB_FAIL_COUNT], 0
+    mov byte [BOOT_BLK + BSB_HINT_SHOWN], 0
+    jmp .store
+
+.count_fail:
+    inc byte [BOOT_BLK + BSB_FAIL_COUNT]
+
+.store:
+    ; recovery_requested 每次都重算，绝不沿用旧值：否则上一次
+    ; 盖章失败留下的 1 会让下一次启动莫名其妙进恢复环境。
+    mov al, [BOOT_BLK + BSB_FAIL_COUNT]
+    cmp al, 3
+    setae al                        ; 不改变标志位
+    mov [BOOT_BLK + BSB_RECOVERY], al
+    jb .stamp
+    mov byte [BOOT_BLK + BSB_HINT_SHOWN], 1
+
+.stamp:
+    mov byte [BOOT_BLK + BSB_IN_PROGRESS], 1
+    mov byte [BOOT_BLK + BSB_LAST_STAGE], 1      ; BOOT_STAGE_EARLY
+    inc dword [BOOT_BLK + BSB_BOOT_SEQ]
+
+    call boot_crc32
+    mov dword [BOOT_BLK + 8], eax
+
+    mov ah, 0x43                    ; int 13h extended write
+    call boot_io_block
+
+    ; 快速通道：bit31 = 本槽有效，bit0 = 本次进入恢复环境。
+    ; 无论写盘成功与否都写这个槽：内核据此决定是否进恢复环境，
+    ; 是"本次启动"的结论；状态块是"下次启动"的输入，两者独立。
+    movzx eax, byte [BOOT_BLK + BSB_RECOVERY]
+    or eax, 0x80000000
+    mov [RECOVERY_SLOT], eax
+    ret
+
+; ============================================================
+; 读写 LBA17 与 BOOT_BLK
+; 入参：AH = 0x42（读）/ 0x43（写）
+; 出参：CF = 0 成功 / CF = 1 失败（5 次重试后仍失败）
+; ============================================================
+boot_io_block:
+    push ax
+    push bp
+    cld
+    ; 16 字节 DAP 内容全是常量（目标恒为 LBA17 / 0x5000），
+    ; 用一条 rep movsw 从模板抄过去，比逐字段 mov 省下约 20 字节。
+    mov si, boot_dap_tpl
+    mov di, BOOT_DAP
+    mov cx, 8
+    rep movsw
+    mov [BOOT_DAP_FN], ah                   ; 功能号借住在 DAP 保留字节
+    mov bp, 5
+.retry:
+    mov ah, [BOOT_DAP_FN]
+    mov dl, [0x0500]                        ; MBR 保存的 BIOS 启动盘号
+    mov si, BOOT_DAP
+    int 0x13
+    jnc .ok
+    dec bp
+    jnz .retry
+    stc
+    jmp .done
+.ok:
+    clc
+.done:
+    pop bp
+    pop ax
+    ret
+
+; ============================================================
+; 校验 BOOT_BLK 的 magic + CRC32
+; 出参：CF = 0 有效 / CF = 1 无效
+; ============================================================
+boot_check:
+    cmp dword [BOOT_BLK], 0x53424C53        ; 'S','L','B','S'
+    jne .bad
+    cmp byte [BOOT_BLK + 4], '1'
+    jne .bad
+    call boot_crc32
+    cmp eax, dword [BOOT_BLK + 8]
+    jne .bad
+    clc
+    ret
+.bad:
+    stc
+    ret
+
+; ============================================================
+; 计算 BOOT_BLK 偏移 12..511 的 CRC32
+; （IEEE 802.3 反射多项式 0xEDB88320，初值与结果取反与内核一致）
+; 入参：无（固定算 BOOT_BLK 偏移 12..511）
+; 出参：EAX = CRC32
+; 只保存 EBX / ECX：其余寄存器在调用点都当作易失，省下两次 32 位
+; 压栈操作数前缀（本文件只剩 4096 字节预算，一个字节都要算）。
+; ============================================================
+boot_crc32:
+    push ebx
+    push ecx
+    mov eax, 0xFFFFFFFF
+    mov si, BOOT_BLK + 12
+    mov cx, 500                             ; 512 - 12
+.byte_loop:
+    movzx edx, byte [si]
+    xor eax, edx
+    mov bl, 8
+.bit_loop:
+    mov edx, eax
+    and edx, 1
+    shr eax, 1
+    test edx, edx
+    jz .no_xor
+    xor eax, 0xEDB88320
+.no_xor:
+    dec bl
+    jnz .bit_loop
+    inc si
+    loop .byte_loop
+    not eax
+    pop ecx
+    pop ebx
+    ret
+
+; ============================================================
+; 在 BOOT_BLK 里构造一份全新状态（magic 正确、计数全零）
+; 破坏：ax, cx, di（调用点不依赖这三个寄存器）
+; ============================================================
+boot_fresh:
+    cld
+    mov di, BOOT_BLK
+    mov cx, 512
+    xor ax, ax
+    rep stosb
+    mov dword [BOOT_BLK], 0x53424C53
+    mov byte [BOOT_BLK + 4], '1'
+    ret
+
+; ============================================================
 ; BIOS INT 13h 把内核从 LBA19 搬到 0x100000
 ; ------------------------------------------------------------
 ; 每次读 64 扇区（32KB）到 0x1000:0000，然后进入 unreal mode
@@ -403,16 +653,7 @@ load_kernel_bios:
     mov es, ax
 
     ; 阶段 4：开始用 BIOS 读内核
-%ifdef SAYLTER_DEBUG_BOOT
-    mov dx, 4
-    call raw_slot_start
-    mov si, msg_raw_load
-    call raw_append
-    mov ax, KERNEL_SECTORS
-    call raw_hex16
-    mov dx, 4
-    call raw_commit
-%endif
+    mov byte [BOOT_STAGE_SLOT], STAGE_KERNEL_BEGIN
 
     pusha
 
@@ -479,19 +720,8 @@ load_kernel_bios:
     jmp .next_chunk
 
 .done:
-    ; 阶段 4：内核读取成功
-%ifdef SAYLTER_DEBUG_BOOT
-    mov dx, 4
-    call raw_slot_start
-    mov si, msg_raw_load_ok
-    call raw_append
-    mov dx, 4
-    call raw_commit
-    mov si, 2
-    mov ax, BEEP_DIV_MID
-    mov cx, BEEP_LEN
-    call beep_times
-%endif
+    ; 阶段 5：内核读取成功
+    mov byte [BOOT_STAGE_SLOT], STAGE_KERNEL_READY
     popa
     clc
     ret
@@ -502,23 +732,6 @@ load_kernel_bios:
     call serial_hex8_16
     mov si, msg_crlf
     call serial_puts16
-
-    ; 阶段 4：内核读取失败（err = BIOS AH）
-%ifdef SAYLTER_DEBUG_BOOT
-    mov dx, 4
-    call raw_slot_start
-    mov si, msg_raw_load_fail
-    call raw_append
-    mov al, [bios_err]
-    movzx ax, al
-    call raw_hex16
-    mov dx, 4
-    call raw_commit
-    mov si, 1
-    mov ax, BEEP_DIV_LOW
-    mov cx, BEEP_LEN_LONG
-    call beep_times
-%endif
 
     popa
     stc
@@ -736,6 +949,14 @@ serial_puts32:
 default abs
 
 long_mode_entry:
+    ; 长模式入口第一件事关中断。
+    ; 这里不能依赖"前序阶段已经 cli"：16 位阶段调用过 BIOS INT 13h，
+    ; BIOS 内部会开中断，而 PIT 此时仍是 BIOS 的分频与旧的 PIC 映射，
+    ; 一旦在 lidt 之后、pic_remap64 完成之前到达，就会以向量 0x08
+    ; （未重映射的 IRQ0）闯进 IDT —— 那里是 double fault 门，表现为
+    ; "64-bit IDT loaded" 之后随机 #DF。实测与内核体积相关（加载耗时
+    ; 改变 PIT 相位），必须从根上把这条窗口关掉。
+    cli
     mov ax, 0x20
     mov ds, ax
     mov es, ax
@@ -743,19 +964,40 @@ long_mode_entry:
     mov rsp, STACK_TOP
     cld
 
-    ; 两短高音：已进入 64 位长模式（BIOS 已不可用，只能靠声音）
-%ifdef SAYLTER_DEBUG_BOOT
-    mov ax, 0x255
-    mov ecx, 0x200
-    call beep64
-    mov rdx, 0x80000
-.bgap:
-    dec rdx
-    jnz .bgap
-    mov ax, 0x255
-    mov ecx, 0x200
-    call beep64
-%endif
+    ; 阶段 7：已进入 64 位长模式。此刻 BIOS 已经不可用，写不了盘，
+    ; 所以改用"看得见"的方式留证据：在 LFB 左上角画一块 96x96 白块。
+    ; 黑屏现场因此有三种可区分的形态——
+    ;   全黑       : VBE 失败，或者根本没进长模式；
+    ;   一直白块   : 进了长模式，但内核在早期（块设备就绪前）崩了；
+    ;   白块一闪   : 内核跑起来了，之后自己清屏重绘。
+    mov byte [BOOT_STAGE_SLOT], STAGE_LONG_ENTRY
+    cmp word [VBE_RESULT], 0xA1B2
+    jne .mark_done
+    ; 必须是 4 字节加载再零扩展：VBE_RESULT+2 处只有 4 字节帧缓冲地址，
+    ; 紧跟其后的是 width/height。用 mov rsi,[...] 会把宽度一起读进来，
+    ; 指针瞬间飞到 0x3C0xxxxxx，写第一个像素就 #PF —— 而此刻 IDT 还没
+    ; 装上，直接三重故障，现场表现就是"page tables ready"之后一片黑。
+    mov esi, [VBE_RESULT + 2]
+    cmp esi, 0x100000
+    jb .mark_done
+    cmp esi, 0xF0000000
+    jae .mark_done
+    movzx ecx, word [VBE_RESULT + 11]
+    test ecx, ecx
+    jz .mark_done
+    mov r9d, 96
+.mark_row:
+    mov rax, rsi
+    mov edx, 96
+.mark_px:
+    mov dword [rax], 0x00FFFFFF
+    add rax, 4
+    dec edx
+    jnz .mark_px
+    add rsi, rcx
+    dec r9d
+    jnz .mark_row
+.mark_done:
 
     mov rsi, msg_long
     call serial_puts64
@@ -815,46 +1057,6 @@ serial_puts64:
     pop rsi
     pop rax
     ret
-
-; ============================================================
-; 64 位蜂鸣器：AX = 分频值，RCX = 持续时间
-; 长模式下 PIT 与 0x61 端口仍然可用，用于指示已进入内核。
-; ============================================================
-%ifdef SAYLTER_DEBUG_BOOT
-beep64:
-    ; 与 16 位蜂鸣一致：默认关闭
-%ifndef SAYLTER_BEEP_ENABLE
-    ret
-%endif
-    push rax
-    push rbx
-    push rcx
-    push rdx
-    mov bx, ax
-    mov al, 0xB6
-    out 0x43, al
-    mov ax, bx
-    out 0x42, al
-    mov al, ah
-    out 0x42, al
-    in al, 0x61
-    or al, 0x03
-    out 0x61, al
-.wait:
-    mov rdx, 0x10000
-.inner:
-    dec rdx
-    jnz .inner
-    loop .wait
-    in al, 0x61
-    and al, 0xFC
-    out 0x61, al
-    pop rdx
-    pop rcx
-    pop rbx
-    pop rax
-    ret
-%endif
 
 ; ============================================================
 ; 构建 256 项 64 位 IDT（16B/项，位于 0x60000）
@@ -1458,6 +1660,15 @@ isr_sci:
 [BITS 16]
 
 vbe_init:
+    ; 结果结构必须先清零。0x7DF0 是 BIOS 低内存，上一次启动或固件残留
+    ; 里完全可能碰巧出现 0xA1B2；内核只认 magic，一旦认到就会拿着一堆
+    ; 垃圾参数去映射帧缓冲，症状正是"能进内核却全黑"。
+    mov word [VBE_RESULT], 0
+    mov dword [VBE_RESULT + 16], 0
+    mov dword [VBE_RESULT + 20], 0
+    mov byte [VBE_RESULT + 24], 0
+    mov byte [vbe_edid_only], 0
+
     ; VBE 2.0+：控制块前 4 字节必须写 "VBE2"，否则部分 BIOS
     ; （VMware / Phoenix）只返回 VBE 1.x 模式列表，看不到 LFB 模式。
     mov dword [VBE_CTL_BUF], 0x32454256
@@ -1470,6 +1681,7 @@ vbe_init:
     int 0x10
     cmp ax, 0x004F
     je .vbe_4f_ok
+    mov [VBE_RESULT + 16], ax             ; 阶段状态：4F00 返回码
     push ax
     mov si, msg_vbe_4f_fail
     call serial_puts16
@@ -1477,43 +1689,36 @@ vbe_init:
     call serial_hex_ax16
     mov si, msg_crlf
     call serial_puts16
-
-    ; 阶段 1：VBE 4F00 失败（AX 为 BIOS 返回码）
-%ifdef SAYLTER_DEBUG_BOOT
-    push ax
-    mov dx, 1
-    call raw_slot_start
-    mov si, msg_raw_4f_fail
-    call raw_append
-    pop ax
-    call raw_hex16
-    mov dx, 1
-    call raw_commit
-    mov si, 1
-    mov ax, BEEP_DIV_LOW
-    mov cx, BEEP_LEN_LONG
-    call beep_times
-%endif
-
     jmp .vbe_fail
 .vbe_4f_ok:
+    mov byte [BOOT_STAGE_SLOT], STAGE_VBE_4F_DONE
     mov si, msg_vbe_4f_ok
     call serial_puts16
 
-    ; 阶段 1：VBE 4F00 成功
-%ifdef SAYLTER_DEBUG_BOOT
-    mov dx, 1
-    call raw_slot_start
-    mov si, msg_raw_4f_ok
-    call raw_append
-    mov dx, 1
-    call raw_commit
-    mov si, 2
-    mov ax, BEEP_DIV_MID
-    mov cx, BEEP_LEN
-    call beep_times
-%endif
+    ; ---------- EDID：先问显示器"你原生多少" ----------
+    ; 拉伸的根因不是"分辨率不够高"，而是"送过去的信号不是面板原生像素"。
+    ; BIOS 的模式列表里通常同时有 1920x1080 与 1600x900，我们以前写死优先
+    ; 前者之外的 1600x900，显示器只能自己放大，画面就糊了。
+    ; 这里通过 VBE 4F15 读 EDID 块 0，拿首选时序的分辨率作为唯一目标。
+    call vbe_read_edid
+    jc .prefer_start
+    mov byte [VBE_RESULT + 24], 1
+    mov ax, [vbe_native_w]
+    mov [VBE_RESULT + 20], ax
+    mov ax, [vbe_native_h]
+    mov [VBE_RESULT + 22], ax
 
+    ; EDID 有效：只试原生分辨率。选不出来就直接跳到"面积最大"，
+    ; 绝不回退到写死的优先表——那等于把拉伸重新装回去。
+    mov byte [vbe_edid_only], 1
+    mov ax, [vbe_native_w]
+    mov [vbe_want_w], ax
+    mov ax, [vbe_native_h]
+    mov [vbe_want_h], ax
+    xor bx, bx
+    jmp .mode_loop
+
+.prefer_start:
     mov si, vbe_prefer
 .prefer_loop:
     mov ax, [si]                  ; 期望宽度（0 = 优先级表结束）
@@ -1557,31 +1762,14 @@ vbe_init:
     jne .next_mode
 
     ; ---------- 命中：设置模式（置 LFB bit），再查一次模式信息 ----------
-    ; 先把"即将设置的模式号"落盘：4F02 内部若卡死，也能知道选了哪个模式
-%ifdef SAYLTER_DEBUG_BOOT
-    push dx
-    mov dx, 2
-    call raw_slot_start
-    mov si, msg_raw_setting_mode
-    call raw_append
-    pop ax
-    call raw_hex16
-    mov bx, ax                    ; 暂存模式号（raw_commit 会保护 BX）
-    mov dx, 2
-    call raw_commit
-    mov si, 1
-    mov ax, BEEP_DIV_MID
-    mov cx, BEEP_LEN
-    call beep_times
-    mov dx, bx                    ; 恢复模式号，后续 4F02 必须用它
-%endif
-
     push dx                       ; 保住原始模式号（不带 0x4000）
+    mov [VBE_RESULT + 18], dx     ; 候选模式号：4F02 若卡死/失败也留在盘上
     mov bx, dx
     or bx, 0x4000
     mov ax, 0x4F02
     int 0x10
     pop dx
+    mov [VBE_RESULT + 16], ax     ; 4F02 返回码
     cmp ax, 0x004F
     jne .next_pref
 
@@ -1589,27 +1777,11 @@ vbe_init:
     mov cx, dx
     mov di, VBE_MODE_BUF
     int 0x10
+    mov [VBE_RESULT + 16], ax     ; 4F01 复查返回码
     cmp ax, 0x004F
     jne .next_pref
 
     ; ---------- 存结果到 0x7DF0（C 层直接读） ----------
-    ; 阶段 2：模式设置成功（DX = 模式号）
-%ifdef SAYLTER_DEBUG_BOOT
-    push dx
-    mov dx, 2
-    call raw_slot_start
-    mov si, msg_raw_mode_set
-    call raw_append
-    pop ax
-    call raw_hex16
-    mov dx, 2
-    call raw_commit
-    mov si, 3
-    mov ax, BEEP_DIV_HIGH
-    mov cx, BEEP_LEN
-    call beep_times
-%endif
-
     mov word [VBE_RESULT], 0xA1B2          ; magic = OK
     mov eax, [VBE_MODE_BUF + 0x28]         ; FrameBufferBase (phys) @ 0x28
     mov [VBE_RESULT + 2], eax
@@ -1621,36 +1793,7 @@ vbe_init:
     mov [VBE_RESULT + 10], al
     mov ax, [VBE_MODE_BUF + 0x10]          ; BytesPerScanLine @ 0x10
     mov [VBE_RESULT + 11], ax
-
-    ; 阶段 3：VBE 结果已写入 0x7DF0，落盘供真机黑屏后排查
-%ifdef SAYLTER_DEBUG_BOOT
-    pusha
-    mov dx, 3
-    call raw_slot_start
-    mov si, msg_raw_result
-    call raw_append
-    mov eax, [VBE_RESULT + 2]
-    call raw_hex32
-    mov si, msg_raw_size
-    call raw_append
-    movzx ax, word [VBE_RESULT + 6]
-    call raw_hex16
-    mov si, msg_raw_x
-    call raw_append
-    movzx ax, word [VBE_RESULT + 8]
-    call raw_hex16
-    mov si, msg_raw_bpp
-    call raw_append
-    movzx ax, byte [VBE_RESULT + 10]
-    call raw_hex16
-    mov dx, 3
-    call raw_commit
-    mov si, 1
-    mov ax, BEEP_DIV_HIGH
-    mov cx, BEEP_LEN_LONG
-    call beep_times
-    popa
-%endif
+    mov byte [BOOT_STAGE_SLOT], STAGE_VBE_SET
     ret
 
 .next_mode:
@@ -1658,6 +1801,10 @@ vbe_init:
     jmp .mode_loop
 
 .next_pref:
+    ; EDID 路径只有"原生分辨率"一个目标，没命中就直接让位给
+    ; "面积最大"兜底，不再去翻写死的优先表。
+    cmp byte [vbe_edid_only], 0
+    jne .fallback_start
     add si, 4
     jmp .prefer_loop
 
@@ -1715,32 +1862,14 @@ vbe_init:
     call serial_puts16
     jmp .vbe_fail
 .fb_set:
-
-    ; 先把"即将设置的兜底模式号"落盘，4F02 卡死时也能定位
-%ifdef SAYLTER_DEBUG_BOOT
     push dx
-    mov dx, 2
-    call raw_slot_start
-    mov si, msg_raw_setting_fb
-    call raw_append
-    pop ax
-    call raw_hex16
-    mov bx, ax                    ; 暂存模式号
-    mov dx, 2
-    call raw_commit
-    mov si, 1
-    mov ax, BEEP_DIV_MID
-    mov cx, BEEP_LEN
-    call beep_times
-    mov dx, bx                    ; 恢复模式号，后续 4F02 必须用它
-%endif
-
-    push dx
+    mov [VBE_RESULT + 18], dx     ; 兜底选中的模式号
     mov bx, dx
     or bx, 0x4000
     mov ax, 0x4F02
     int 0x10
     pop dx
+    mov [VBE_RESULT + 16], ax
     cmp ax, 0x004F
     jne .vbe_fail
 
@@ -1748,25 +1877,9 @@ vbe_init:
     mov cx, dx
     mov di, VBE_MODE_BUF
     int 0x10
+    mov [VBE_RESULT + 16], ax
     cmp ax, 0x004F
     jne .vbe_fail
-
-    ; 阶段 2：兜底模式设置成功（DX = 模式号）
-%ifdef SAYLTER_DEBUG_BOOT
-    push dx
-    mov dx, 2
-    call raw_slot_start
-    mov si, msg_raw_mode_fb
-    call raw_append
-    pop ax
-    call raw_hex16
-    mov dx, 2
-    call raw_commit
-    mov si, 3
-    mov ax, BEEP_DIV_HIGH
-    mov cx, BEEP_LEN
-    call beep_times
-%endif
 
     mov word [VBE_RESULT], 0xA1B2
     mov eax, [VBE_MODE_BUF + 0x28]
@@ -1779,58 +1892,16 @@ vbe_init:
     mov [VBE_RESULT + 10], al
     mov ax, [VBE_MODE_BUF + 0x10]
     mov [VBE_RESULT + 11], ax
-
-    ; 阶段 3：结果落盘
-%ifdef SAYLTER_DEBUG_BOOT
-    pusha
-    mov dx, 3
-    call raw_slot_start
-    mov si, msg_raw_result
-    call raw_append
-    mov eax, [VBE_RESULT + 2]
-    call raw_hex32
-    mov si, msg_raw_size
-    call raw_append
-    movzx ax, word [VBE_RESULT + 6]
-    call raw_hex16
-    mov si, msg_raw_x
-    call raw_append
-    movzx ax, word [VBE_RESULT + 8]
-    call raw_hex16
-    mov si, msg_raw_bpp
-    call raw_append
-    movzx ax, byte [VBE_RESULT + 10]
-    call raw_hex16
-    mov dx, 3
-    call raw_commit
-    mov si, 1
-    mov ax, BEEP_DIV_HIGH
-    mov cx, BEEP_LEN_LONG
-    call beep_times
-    popa
-%endif
+    mov byte [BOOT_STAGE_SLOT], STAGE_VBE_SET
     ret
 
 .vbe_fail:
     mov word [VBE_RESULT], 0x0000          ; magic = fail
+    mov byte [VBE_RESULT + 24], 0          ; EDID 结论一并作废
 
     ; 部分 BIOS 在 4F02 返回失败后仍会停留在图形模式。显式恢复
     ; 80x25 文本模式，保证内核的文本终端真的看得见，而不是黑屏。
     call bios_text_mode
-
-    ; 阶段 3：VBE 完全失败（回退文本模式）
-%ifdef SAYLTER_DEBUG_BOOT
-    mov dx, 3
-    call raw_slot_start
-    mov si, msg_raw_vbe_fail
-    call raw_append
-    mov dx, 3
-    call raw_commit
-    mov si, 1
-    mov ax, BEEP_DIV_LOW
-    mov cx, BEEP_LEN_LONG
-    call beep_times
-%endif
     ret
 
 ; 期望模式表：宽, 高（按优先级，0,0 结束）
@@ -1983,6 +2054,16 @@ msg_crlf_screen:        db ')', 13, 10, 0
 msg_drv:        db '[PM] boot drive=0x', 0
 msg_bios_err:   db '[PM] int13h AH=', 0
 msg_crlf:       db 13, 10, 0
+
+; 状态块 DAP 模板：16 字节常量，boot_io_block 用 rep movsw 抄到 0x4F00。
+; 偏移 1 是保留字节，运行时被改写成 int 13h 功能号（BIOS 忽略该字节）。
+ALIGN 2
+boot_dap_tpl:
+    db 0x10, 0x00
+    dw 1
+    dw BOOT_BLK
+    dw 0
+    dq BOOT_STATE_LBA
 msg_paging:   db '[PM] page tables ready', 13, 10, 0
 msg_long:     db '[PM] 64-bit long mode', 13, 10, 0
 msg_idt:      db '[PM] 64-bit IDT loaded', 13, 10, 0
@@ -2013,167 +2094,54 @@ msg_pf_err:   db ' error=', 0
 msg_pf_rip:   db ' rip=', 0
 
 ; ============================================================
-; 裸日志消息
-; ============================================================
-%ifdef SAYLTER_DEBUG_BOOT
-msg_raw_enter:     db '[PM] enter (real mode)', 0
-msg_raw_vbe_start: db '[PM] VBE init start (call 4F00)', 0
-msg_raw_setting_mode: db '[PM] VBE setting mode 0x', 0
-msg_raw_setting_fb:   db '[PM] VBE setting fallback 0x', 0
-msg_raw_4f_ok:     db '[PM] VBE 4F00 ok', 0
-msg_raw_4f_fail:   db '[PM] VBE 4F00 FAIL ax=', 0
-msg_raw_mode_set:  db '[PM] VBE mode set 0x', 0
-msg_raw_mode_fb:   db '[PM] VBE fallback mode 0x', 0
-msg_raw_result:    db '[PM] VBE RESULT fb=0x', 0
-msg_raw_size:      db ' size=', 0
-msg_raw_x:         db 'x', 0
-msg_raw_bpp:       db ' bpp=0x', 0
-msg_raw_vbe_fail:  db '[PM] VBE FAILED, text fallback', 0
-msg_raw_load:      db '[PM] kernel load start sectors=0x', 0
-msg_raw_load_ok:   db '[PM] kernel load OK', 0
-msg_raw_load_fail: db '[PM] kernel load FAIL err=0x', 0
-msg_raw_pmode:     db '[PM] entering protected mode', 0
-raw_prefix:        db 'SLYPM ', 0
-raw_sep:           db ': ', 0
-
-; ============================================================
-; 启动盘裸日志（BIOS INT 13h AH=43h，固定槽位）
+; 启动盘原始快照（BIOS INT 13h AH=43h）—— 仅调试/疯狂构建
 ; ------------------------------------------------------------
 ; 只写 [0x500] 保存的 BIOS 启动盘号，绝不枚举/写入其它磁盘。
-; 每个槽 = 1 个扇区，内容先清空再写，写失败静默跳过。
+; 每次启动写一次，内容是低内存里那 64 字节的原始快照：
+;   +0x00 : 0x7D90..0x7DEF（阶段码 / 恢复槽 / 缺页现场 / 回调槽）
+;   +0x60 : 0x7DF0..0x7E0F（VBE 结果 + EDID 结论）
+; 刻意不做格式化。之前那套十六进制 + 字符串日志把调试镜像顶到
+; 5970B，而 pm 在盘上只有 LBA5..16（6144B）、在内存里只有 5632B，
+; 结果 -Crazy 构建根本通不过，真机黑屏反而一条证据都留不下。
+;
+; 为什么必须限定在 SAYLTER_DEBUG_BOOT：普通构建绝不写用户介质。
+; 诊断镜像是"要排查时才烧一张"，不是每次开机都往 U 盘上刻一笔。
 ; ============================================================
-raw_clear:
+%ifdef SAYLTER_DEBUG_BOOT
+
+raw_dump_once:
     pusha
     push ds
     push es
     xor ax, ax
     mov ds, ax
     mov es, ax
-    mov di, raw_buf
+
+    ; 目标缓冲 0x3000..0x31FF：常规内存空档，不占镜像预算。
+    ; 先清零，保证尾部是确定的 0，而不是上一轮残留。
+    mov di, RAW_DUMP_BUF
     xor ax, ax
     mov cx, 256
     rep stosw
-    mov word [raw_pos], 0
-    pop es
-    pop ds
-    popa
-    ret
 
-; SI = 0 结尾字符串
-raw_append:
-    pusha
-    push ds
-    xor ax, ax
-    mov ds, ax
-    mov bx, [raw_pos]
-.loop:
-    lodsb
-    test al, al
-    jz .done
-    cmp bx, 510
-    jae .done
-    mov [raw_buf + bx], al
-    inc bx
-    jmp .loop
-.done:
-    mov [raw_pos], bx
-    pop ds
-    popa
-    ret
+    ; 两个块原样抄过去：
+    ;   +0x00 : 0x7D90..0x7DEF（阶段码 / 恢复槽 / 缺页现场 / 回调槽）
+    ;   +0x60 : 0x7DF0..0x7E0F（VBE 结果 + EDID 结论）
+    ; 起点取 0x7D90 而不是 0x7DD0，是为了把 0x7D9C 的阶段码一起带上：
+    ; "最后走到哪一步"比"具体卡在哪个函数"更常用。
+    mov si, 0x7D90
+    mov di, RAW_DUMP_BUF
+    mov cx, 48
+    rep movsw
+    mov si, VBE_RESULT
+    mov di, RAW_DUMP_BUF + 0x60
+    mov cx, 16
+    rep movsw
 
-; AL = 0..15
-raw_hex_nibble:
-    pusha
-    push ds
-    mov bl, al
-    xor ax, ax
-    mov ds, ax
-    mov al, bl
-    cmp al, 10
-    jb .digit
-    add al, 'A' - 10
-    jmp .put
-.digit:
-    add al, '0'
-.put:
-    mov bx, [raw_pos]
-    cmp bx, 510
-    jae .out
-    mov [raw_buf + bx], al
-    inc bx
-    mov [raw_pos], bx
-.out:
-    pop ds
-    popa
-    ret
-
-; AL = 字节
-raw_hex8:
-    push ax
-    mov bl, al
-    shr al, 4
-    call raw_hex_nibble
-    mov al, bl
-    and al, 0x0F
-    call raw_hex_nibble
-    pop ax
-    ret
-
-; AX = 字
-raw_hex16:
-    push ax
-    mov al, ah
-    call raw_hex8
-    pop ax
-    call raw_hex8
-    ret
-
-; EAX = 双字
-raw_hex32:
-    push eax
-    shr eax, 16
-    call raw_hex16
-    pop eax
-    call raw_hex16
-    ret
-
-; DX = 槽号：清空缓冲并写入 "SLYPM <槽号>: "
-raw_slot_start:
-    push dx
-    call raw_clear
-    mov si, raw_prefix
-    call raw_append
-    pop ax
-    call raw_hex16
-    mov si, raw_sep
-    call raw_append
-    ret
-
-; DX = 槽号：补零到 512B 并写到启动盘 RAW_LOG_LBA + DX
-raw_commit:
-    pusha
-    push ds
-    push es
-    xor ax, ax
-    mov ds, ax
-    mov es, ax
-
-    mov bx, [raw_pos]
-    cmp bx, 512
-    jae .filled
-    mov di, raw_buf
-    add di, bx
-    mov cx, 512
-    sub cx, bx
-    xor ax, ax
-    rep stosb
-
-.filled:
     mov word [raw_dap + 2], 1
-    mov word [raw_dap + 4], raw_buf
+    mov word [raw_dap + 4], RAW_DUMP_BUF
     mov word [raw_dap + 6], 0
     mov ax, RAW_LOG_LBA
-    add ax, dx
     mov [raw_dap + 8], ax
     mov word [raw_dap + 10], 0
     mov word [raw_dap + 12], 0
@@ -2184,15 +2152,16 @@ raw_commit:
     xor ax, ax
     mov ds, ax
     mov es, ax
-    mov ah, 0x43          ; extended write
-    mov al, 0x00          ; no verify
-    mov dl, [0x0500]      ; BIOS 启动盘号（0x500 由 MBR 保存）
+    mov ax, 0x4300
+    mov dl, [0x0500]
     mov si, raw_dap
     int 0x13
     jnc .ok
+    xor ax, ax
+    mov ds, ax
     xor ah, ah
     mov dl, [0x0500]
-    int 0x13              ; reset disk
+    int 0x13
     dec bp
     jnz .retry
 .ok:
@@ -2201,62 +2170,10 @@ raw_commit:
     popa
     ret
 
-; ============================================================
-; PC 蜂鸣器（PIT 通道 2 + 0x61）
-; 入参：AX = 分频值，CX = 持续时间
-; ============================================================
-beep_once:
-    ; 主板无蜂鸣器时直接跳过（默认关闭，避免无谓的启动延迟）
-%ifndef SAYLTER_BEEP_ENABLE
-    ret
-%endif
-    pusha
-    mov bx, ax
-    mov al, 0xB6
-    out 0x43, al
-    mov ax, bx
-    out 0x42, al
-    mov al, ah
-    out 0x42, al
-    in al, 0x61
-    or al, 0x03
-    out 0x61, al
-.wait:
-    mov dx, 0x100
-.inner:
-    dec dx
-    jnz .inner
-    loop .wait
-    in al, 0x61
-    and al, 0xFC
-    out 0x61, al
-    popa
-    ret
-
-; 入参：SI = 次数，AX = 分频值，CX = 每次持续
-beep_times:
-    push si
-    push ax
-    push cx
-.next:
-    push cx
-    call beep_once
-    pop cx
-    push cx
-    mov dx, 0x600
-.gap:
-    dec dx
-    jnz .gap
-    pop cx
-    dec si
-    jnz .next
-    pop cx
-    pop ax
-    pop si
-    ret
+; 格式化日志（字符串 / 十六进制）已经整体移除：
+; 内核起来之后由 debug.c 负责可读日志，pm 只保证"原始快照一定落盘"。
 
 ALIGN 16
-raw_pos:  dw 0
 raw_dap:
     db 0x10
     db 0x00
@@ -2264,5 +2181,104 @@ raw_dap:
     dw 0
     dw 0
     dq 0
-raw_buf:  times 512 db 0
-%endif
+
+%endif  ; SAYLTER_DEBUG_BOOT
+
+; ============================================================
+; 读 EDID（VBE 4F15h / BL=01h），解析首选时序的原生分辨率
+; ------------------------------------------------------------
+; 出参：CF=0 有效，[vbe_native_w] / [vbe_native_h] 已填；
+;       CF=1 无效（BIOS 不支持 DDC、校验和错、首选描述符是
+;       显示器描述符而不是时序）。
+; 只取第一个 Detailed Timing Descriptor（偏移 54）：EDID 规范
+; 保证它就是首选时序，正好等于面板原生像素。
+; ============================================================
+vbe_read_edid:
+    pusha
+    push es
+
+    xor ax, ax
+    mov es, ax
+
+    ; 先清零 128 字节：有些 BIOS 4F15 返回成功但一个字节都不写。
+    mov di, EDID_BUF
+    xor ax, ax
+    mov cx, 64
+    rep stosw
+
+    mov ax, 0x4F15
+    mov bx, 0x0001                ; BL=01h 读 EDID，BH=0 段 0
+    mov cx, 0                     ; 块号 0
+    mov dx, 0                     ; 显示器单元 0
+    mov di, EDID_BUF
+    int 0x10
+    cmp ax, 0x004F
+    jne .bad
+
+    ; 头部 8 字节：00 FF FF FF FF FF FF 00
+    cmp byte [EDID_BUF + 0], 0x00
+    jne .bad
+    mov si, EDID_BUF + 1
+    mov cx, 6
+.magic:
+    cmp byte [si], 0xFF
+    jne .bad
+    inc si
+    dec cx
+    jnz .magic
+    cmp byte [EDID_BUF + 7], 0x00
+    jne .bad
+
+    ; 校验和：128 字节按字节累加，低 8 位必须为 0
+    mov si, EDID_BUF
+    xor bx, bx
+    mov cx, 128
+.sum:
+    mov al, [si]
+    add bl, al
+    inc si
+    dec cx
+    jnz .sum
+    test bl, bl
+    jnz .bad
+
+    ; 首选时序描述符的像素时钟非 0 才代表"这是时序而不是描述符"
+    mov ax, [EDID_BUF + 54]
+    test ax, ax
+    jz .bad
+
+    ; HActive = ((b[58] & 0xF0) << 4) | b[56]
+    movzx eax, byte [EDID_BUF + 58]
+    and al, 0xF0
+    shl ax, 4
+    movzx dx, byte [EDID_BUF + 56]
+    or ax, dx
+    mov [vbe_native_w], ax
+
+    ; VActive = ((b[61] & 0xF0) << 4) | b[59]
+    movzx eax, byte [EDID_BUF + 61]
+    and al, 0xF0
+    shl ax, 4
+    movzx dx, byte [EDID_BUF + 59]
+    or ax, dx
+    mov [vbe_native_h], ax
+
+    ; 合理性下限：低于 320x200 的值一定是解析错位
+    cmp word [vbe_native_w], 320
+    jb .bad
+    cmp word [vbe_native_h], 200
+    jb .bad
+
+    pop es
+    popa
+    clc
+    ret
+.bad:
+    pop es
+    popa
+    stc
+    ret
+
+vbe_native_w:  dw 0
+vbe_native_h:  dw 0
+vbe_edid_only: db 0

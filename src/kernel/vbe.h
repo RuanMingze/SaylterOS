@@ -14,7 +14,18 @@ typedef struct __attribute__((packed)) {
     uint16_t height;
     uint8_t  bpp;
     uint16_t pitch;          /* BytesPerScanLine */
-} vbe_info_t;   /* packed: 必须与 pm.asm 的紧凑写入布局一致 (pitch 在奇地址 0xB) */
+    uint8_t  pad[3];         /* 13..15：对齐到 16，pm.asm 不写这段 */
+    uint16_t vbe_status;     /* 16：最后一次 4F00/4F02/4F01 的 AX 返回码 */
+    uint16_t mode_number;    /* 18：最终采用（或最后一次尝试）的 VBE 模式号 */
+    uint16_t edid_w;         /* 20：EDID 首选时序宽度，0 = 没读到 */
+    uint16_t edid_h;         /* 22：EDID 首选时序高度 */
+    uint8_t  edid_ok;        /* 24：1 = EDID 校验通过 */
+} vbe_info_t;   /* packed: 必须与 pm.asm 的紧凑写入布局逐字节一致 */
+
+/* 引导阶段码（pm.asm 写在 0x7D9C 的一个字节）。
+ * 取值 1..7 见 pm.asm 的 STAGE_* 常量；0 表示没走到那一步。
+ * 内核读到它就能判断"最后一次失败发生在 BIOS 阶段还是内核阶段"。 */
+#define BOOT_STAGE_PTR   ((volatile uint8_t *)0x7D9C)
 
 extern vbe_info_t vbe_current;
 
@@ -129,10 +140,43 @@ void vbe_fb_present(void);
 uint8_t vbe_is_enabled(void);
 
 /* backbuffer 物理信息：GPU 后端需要把这块内存映射进 GGTT 才能搬运。
- * 未启用时全部返回 0。 */
+ * 未启用时全部返回 0。vbe_backbuffer_phys() 恒返回扫描源基址
+ * （GPU resource 挂靠的那一段），与 CPU 当前绘制目标无关。 */
 uint32_t vbe_backbuffer_phys(void);
 uint32_t vbe_backbuffer_stride(void);
 uint32_t vbe_backbuffer_bytes(void);
+
+/* ---- 双缓冲（SGDS FLIP 用） ----
+ * 第二块扫描面的物理起点：紧接当前模式第一块之后、4KB 对齐。
+ * 放不下返回 0（此时调用方必须退回单缓冲，不得假装有第二块）。 */
+uint32_t vbe_second_buffer_phys(void);
+
+/* 切换 CPU 绘制目标（像素写到哪里）。只改绘制目标，不改 GPU 扫描源：
+ * vbe_swap() 在两者不一致时会先把绘制目标整帧同步到扫描源。
+ * 步长不足或落点越界时直接忽略本次切换。 */
+void vbe_set_backbuffer(uint32_t *ptr, uint32_t stride_bytes);
+
+/* 切换绘制目标并声明它对应的 GPU 扫描源 slot（0/1）。
+ * 之后局部刷新会直接上传到该 slot 的 device resource（异步），
+ * 整帧呈现会切扫描输出而不是搬运像素。 */
+void vbe_set_backbuffer_slot(uint32_t *ptr, uint32_t stride_bytes, int slot);
+
+/* 当前绘制目标对应的 GPU 扫描源 slot；-1 表示普通 backbuffer。 */
+int  vbe_backbuffer_slot(void);
+
+/* 把当前扫描源（上一帧）整帧复制到 CPU 绘制目标。整帧帧切缓冲后
+ * 必须调用它，让新块等于上一帧，随后按行 diff 才能只传变化带。 */
+void vbe_copy_front_to_back(void);
+
+/* 当前绘制目标是否就是扫描源。 */
+int  vbe_backbuffer_is_scanout(void);
+
+/* 把 CPU 绘制目标整帧同步到扫描源（绘制目标即扫描源时为空操作）。 */
+void vbe_sync_backbuffer(void);
+
+/* 把扫描源整帧送到 LFB（GPU 优先，失败回退 CPU）。SGDS 的 FLIP 与
+ * vbe_swap 共用这一个出口，保证两条路径像素结果一致。 */
+void vbe_present_scanout(void);
 
 /* 辅助：命中检测 */
 static inline uint8_t point_in_rect(int16_t px, int16_t py,

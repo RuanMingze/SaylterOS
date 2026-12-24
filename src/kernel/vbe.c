@@ -7,6 +7,7 @@
 
 #include "vbe.h"
 #include "gpu.h"
+#include "sgds.h"
 #include <emmintrin.h>
 #include "font_cjk.h"
 #include "unicode.h"
@@ -21,15 +22,26 @@
 vbe_info_t vbe_current;
 
 /* ---- backbuffer ---- */
-/* 分辨率上限 1600x1200x32 = 7.68MB，从 10MB 物理地址开始预留 8MB。
+/* 分辨率上限 1600x1200x32 = 7.68MB，从 10MB 物理地址开始预留 12MB。
  * 内存布局：内核镜像 1MB..3MB，栈顶 0x3FF000，内核堆 4MB..10MB，
- * backbuffer 10MB..18MB，内核 BSS 固定在 18MB（0x1200000）。
- * backbuffer 绝不能和堆/BSS 重叠——逐帧像素写入会把分配块或文件系统
- * 对象清零。 */
+ * 扫描缓冲 10MB..22MB，内核 BSS 固定在 22MB（0x1600000）。
+ * 扫描缓冲绝不能和堆/BSS 重叠——逐帧像素写入会把分配块或文件系统
+ * 对象清零。
+ *
+ * 12MB 而不是 8MB：SGDS 双缓冲要两块 1600x900x4 = 5.76MB 的扫描面
+ * （合计 11.52MB）。第一块固定在 BACKBUFFER_PHYS，GPU 后端的
+ * vertio resource 恒等挂在这一段物理内存上；第二块紧接其后。 */
 #define BACKBUFFER_PHYS       0x00A00000
-#define BACKBUFFER_MAX_BYTES  (8u * 1024u * 1024u)
+#define BACKBUFFER_MAX_BYTES  (12u * 1024u * 1024u)
 static uint32_t *back = NULL;
 static uint32_t back_pitch_bytes = 0;   /* 每行 stride (字节) */
+
+/* 当前绘制目标对应哪个 GPU 扫描源 slot：
+ *   -1 = 不是 GPU 扫描面（普通 backbuffer / CPU 回退）
+ *    0 = 主扫描面（virtio 主 resource 绑定的那块）
+ *    1 = 后台扫描面（双缓冲的另一块）
+ * 只有 virtio 后端且两块都注册成功时才可能是 0/1。 */
+static int back_slot = -1;
 
 /* 平滑字形开关。SlyerType 走逐像素掩码混合，每字符要写 512 次
  * 像素；点阵路径是 16 个 dword/行的查表顺序写，没有混合运算。
@@ -272,6 +284,16 @@ void vbe_init(void) {
     back = NULL;
     back_pitch_bytes = 0;
 
+    /* 诊断字段无论成败都先抄一份。真机黑屏时"为什么没切成图形"
+     * 全靠这几个数：4F00/4F02 的返回码、最后尝试的模式号、
+     * EDID 有没有读到。只有成功时才整体拷贝的话，失败现场就只剩
+     * 一个 magic=0，等于什么都没说。 */
+    vbe_current.vbe_status = src->vbe_status;
+    vbe_current.mode_number = src->mode_number;
+    vbe_current.edid_w = src->edid_w;
+    vbe_current.edid_h = src->edid_h;
+    vbe_current.edid_ok = src->edid_ok;
+
     if (src->magic != VBE_MAGIC_OK) return;
 
     /* 只接受 32bpp 线性帧缓冲：绘制路径按 4 字节像素写，
@@ -299,9 +321,10 @@ uint8_t vbe_is_enabled(void) {
 }
 
 /* ---- backbuffer 物理信息（GPU 后端用） ----
- * backbuffer 固定放在 BACKBUFFER_PHYS，恒等映射下虚拟地址与物理地址
- * 相同；这里只暴露物理基址和步长，避免 GPU 模块反向依赖 vbe.c 的
- * 内部静态变量。 */
+ * 扫描源固定放在 BACKBUFFER_PHYS：virtio 的 resource 在 gpu_start 时
+ * 就挂在这段物理内存上，之后不能再搬家。因此这里恒返回扫描源基址，
+ * 与 CPU 当前绘制目标（vbe_set_backbuffer 可能切到第二块）无关；
+ * 两者不同时由 vbe_swap() 负责先同步到扫描源再上屏。 */
 uint32_t vbe_backbuffer_phys(void) {
     if (!vbe_is_enabled()) return 0;
     return BACKBUFFER_PHYS;
@@ -317,30 +340,246 @@ uint32_t vbe_backbuffer_bytes(void) {
     return back_pitch_bytes * (uint32_t)vbe_current.height;
 }
 
-/* ---- 核心：把 backbuffer 全量 blit 到 LFB ----
- * backbuffer 的 stride 与 LFB 的 pitch 完全一致，整帧是一段连续内存，
- * 因此可以一次连续搬完成，不再按行逐像素拷贝。 */
-void vbe_swap(void) {
+/* ---- 双缓冲第二块（后台块） ----
+ * 紧接当前模式扫描面之后、4KB 对齐。放不下（模式太大或预留区不够）
+ * 返回 0，调用方据此退回单缓冲，不得假装有第二块。 */
+uint32_t vbe_second_buffer_phys(void) {
+    uint32_t frame;
+    uint32_t base;
+
+    if (!vbe_is_enabled()) return 0;
+    frame = (uint32_t)vbe_current.pitch * (uint32_t)vbe_current.height;
+    if (frame == 0) return 0;
+    base = BACKBUFFER_PHYS + ((frame + 0xFFFu) & ~0xFFFu);
+    if (base < BACKBUFFER_PHYS) return 0;
+    if (base > BACKBUFFER_PHYS + BACKBUFFER_MAX_BYTES) return 0;
+    if (frame > (BACKBUFFER_PHYS + BACKBUFFER_MAX_BYTES) - base) return 0;
+    return base;
+}
+
+/* ---- 切换 CPU 绘制目标 ----
+ * 只改"画到哪"，不改"GPU 从哪读"（后者恒为 BACKBUFFER_PHYS）。
+ * 任何越界、步长不足、未启用都直接忽略：调用方已经算过落点，
+ * 这里再挡一次是因为像素写越界会安静地毁掉 BSS。 */
+void vbe_set_backbuffer(uint32_t *ptr, uint32_t stride_bytes) {
+    uint32_t need;
+    uint32_t p;
+
+    if (!vbe_is_enabled() || !ptr) return;
+    if (stride_bytes < (uint32_t)vbe_current.width * 4u) return;
+
+    need = stride_bytes * (uint32_t)vbe_current.height;
+    if (need == 0) return;
+    p = (uint32_t)(uintptr_t)ptr;
+    if (p < BACKBUFFER_PHYS) return;
+    if (p > BACKBUFFER_PHYS + BACKBUFFER_MAX_BYTES) return;
+    if (need > (BACKBUFFER_PHYS + BACKBUFFER_MAX_BYTES) - p) return;
+
+    back = ptr;
+    back_pitch_bytes = stride_bytes;
+    back_slot = -1;
+}
+
+/* 切换绘制目标到某个 GPU 扫描源 slot。
+ * slot 校验交给 GPU 后端（它会拒绝未注册的 slot），这里只保证
+ * 指针/步长合法；失败时保持原状，不让半切状态进入绘制路径。 */
+void vbe_set_backbuffer_slot(uint32_t *ptr, uint32_t stride_bytes, int slot) {
+    vbe_set_backbuffer(ptr, stride_bytes);
+    if ((uint32_t *)(uintptr_t)ptr == back && slot >= 0 && slot <= 1) {
+        back_slot = slot;
+    }
+}
+
+int vbe_backbuffer_slot(void) {
+    return back_slot;
+}
+
+/* 当前 CPU 绘制目标是否就是扫描源（GUI 据此判断是否需要额外同步） */
+int vbe_backbuffer_is_scanout(void) {
+    if (!vbe_is_enabled()) return 0;
+    return (uint32_t)(uintptr_t)back == BACKBUFFER_PHYS ? 1 : 0;
+}
+
+/* ---- 同步：把 CPU 绘制目标整帧搬到扫描源 ----
+ * 绘制目标与扫描源一致时是空操作。GPU 后端只认扫描源那一段
+ * （virtio resource 在 gpu_start 时就挂上去了），不先同步就会把
+ * 上一帧的旧像素搬上屏，表现为画面卡住。 */
+void vbe_sync_backbuffer(void) {
+    uint32_t *scan;
+    uint32_t stride;
+    uint32_t height;
+
     if (!vbe_is_enabled()) return;
+    if (vbe_backbuffer_is_scanout()) return;
+
+    scan = (uint32_t *)(uintptr_t)BACKBUFFER_PHYS;
+    stride = back_pitch_bytes / 4u;
+    height = vbe_current.height;
+
+    for (uint32_t y = 0; y < height; y++) {
+        fast_copy_dwords(scan + y * stride, back + y * stride, stride);
+    }
+}
+
+/* ---- 上屏：把扫描源整帧送到 LFB ----
+ * 只做"扫描源 → 屏幕"，不同步、不改绘制目标。SGDS 的 FLIP 与
+ * vbe_swap 都复用它，保证两条路径的像素结果完全一致。 */
+/* 当前扫描源（上一帧）的物理基址；没有第二块时返回 0。 */
+static const uint8_t *vbe_front_base(void) {
+    int front;
+
+    if (!vbe_is_enabled()) return 0;
+    front = gpu_scanout_slot_index();
+    if (front == 0) {
+        return (const uint8_t *)(uintptr_t)vbe_backbuffer_phys();
+    }
+    return (const uint8_t *)(uintptr_t)vbe_second_buffer_phys();
+}
+
+/* 把当前扫描源整帧复制到 CPU 绘制目标。
+ * 整帧帧切缓冲时用：新块必须先等于上一帧，随后按行 diff 才能只传
+ * 真正变化的行带，而不是整屏 5.6MB。 */
+void vbe_copy_front_to_back(void) {
+    const uint8_t *src;
+    uint32_t stride;
+    uint32_t height;
+
+    if (!vbe_is_enabled() || back == 0) return;
+    if (back_slot < 0) return;
+    if (back_slot == gpu_scanout_slot_index()) return;
+
+    src = vbe_front_base();
+    if (!src) return;
+
+    stride = back_pitch_bytes;
+    height = vbe_current.height;
+    if (stride == 0 || height == 0) return;
+    fast_copy_dwords(back, (const uint32_t *)src, (stride / 4u) * height);
+}
+
+/* 逐行比较绘制目标与扫描源，只上传不同的行带。
+ * 返回上传的行带数量；负值表示需要调用方回退到整屏上传。
+ *
+ * 桌面一帧的变化通常只有几个窗口区域，按行合并成连续带之后真正上传
+ * 的字节数往往不到整屏的十分之一；比较本身是纯内存读，比宿主往返
+ * 便宜一个数量级。 */
+static int vbe_upload_diff_rows(int slot) {
+    const uint8_t *cur = (const uint8_t *)back;
+    const uint8_t *ref = vbe_front_base();
+    uint32_t stride = back_pitch_bytes;
+    uint32_t width4 = (uint32_t)vbe_current.width * 4u;
+    uint32_t height = vbe_current.height;
+    int run = -1;
+    int last_diff = -1;
+    int bands = 0;
+
+    if (!cur || !ref || stride == 0 || width4 == 0 || height == 0) return -1;
+
+    gpu_batch_begin();
+    for (uint32_t y = 0; y < height; y++) {
+        const uint64_t *a = (const uint64_t *)(const void *)(cur + (uint64_t)y * stride);
+        const uint64_t *b = (const uint64_t *)(const void *)(ref + (uint64_t)y * stride);
+        uint32_t qwords = width4 / 8u;
+        int same = 1;
+
+        for (uint32_t i = 0; i < qwords; i++) {
+            if (a[i] != b[i]) {
+                same = 0;
+                break;
+            }
+        }
+        if (same && (width4 & 7u) != 0u) {
+            uint32_t off = qwords * 8u;
+            for (uint32_t i = off; i < width4; i++) {
+                if (cur[(uint64_t)y * stride + i] != ref[(uint64_t)y * stride + i]) {
+                    same = 0;
+                    break;
+                }
+            }
+        }
+
+        if (!same) {
+            if (run < 0) run = (int)y;
+            last_diff = (int)y;
+        } else if (run >= 0 && ((int)y - last_diff) > 12) {
+            /* 间隙不超过 12 行就并入同一条带：带数直接决定批处理里
+             * 的传输命令条数，带太多会把批次挤爆、退化成多次同步等待。 */
+            if (gpu_scanout_upload_slot(slot, 0, (uint16_t)run,
+                                        vbe_current.width,
+                                        (uint16_t)(last_diff + 1 - run), 1) != 0) {
+                gpu_batch_end();
+                return -1;
+            }
+            bands++;
+            run = -1;
+        }
+    }
+    if (run >= 0) {
+        if (gpu_scanout_upload_slot(slot, 0, (uint16_t)run, vbe_current.width,
+                                    (uint16_t)(last_diff + 1 - run), 1) != 0) {
+            gpu_batch_end();
+            return -1;
+        }
+        bands++;
+    }
+    /* 异步提交：宿主往返与下一帧的 CPU 工作重叠。 */
+    gpu_batch_end_async();
+    return bands;
+}
+
+void vbe_present_scanout(void) {
+    volatile uint32_t *fb32;
+    uint32_t height;
+    uint32_t lfb_stride;
+    uint32_t back_stride;
+    const uint32_t *src;
+
+    if (!vbe_is_enabled()) return;
+
+    /* 双缓冲 slot 模式：
+     *   局部帧 —— 绘制目标就是扫描源，脏矩形早已上传，这里无事可做；
+     *   整帧帧 —— 先按行 diff 只上传变化的行带，再切扫描输出。
+     * 两种情况都不做整屏搬运，"每帧 5.6MB 上传"这一项彻底消失。 */
+    if (back_slot >= 0 && gpu_scanout_slots() == 2) {
+        if (back_slot != gpu_scanout_slot_index()) {
+            if (vbe_upload_diff_rows(back_slot) >= 0) {
+                (void)gpu_scanout_switch_slot(back_slot, 1);
+            }
+        }
+        return;
+    }
 
     /* 整屏搬运优先交给 GPU；任何失败（未启用/超时）都落回下面的
      * CPU 拷贝路径，行为与没有 GPU 时完全一致。 */
     if (gpu_copy_all() == 0) return;
 
-    volatile uint32_t *fb32 = (volatile uint32_t *)(uintptr_t)vbe_current.framebuffer;
-    uint32_t height = vbe_current.height;
-    uint32_t lfb_stride = vbe_current.pitch / 4;
-    uint32_t back_stride = back_pitch_bytes / 4;
+    fb32 = (volatile uint32_t *)(uintptr_t)vbe_current.framebuffer;
+    height = vbe_current.height;
+    lfb_stride = vbe_current.pitch / 4;
+    back_stride = back_pitch_bytes / 4;
+    src = (const uint32_t *)(uintptr_t)BACKBUFFER_PHYS;
 
     if (lfb_stride == back_stride) {
-        fast_copy_dwords(fb32, back, back_stride * height);
+        fast_copy_dwords(fb32, src, back_stride * height);
         return;
     }
 
     for (uint32_t y = 0; y < height; y++) {
-        fast_copy_dwords(fb32 + y * lfb_stride, back + y * back_stride,
+        fast_copy_dwords(fb32 + y * lfb_stride, src + y * back_stride,
                          vbe_current.width);
     }
+}
+
+/* ---- 核心：把 backbuffer 全量 blit 到 LFB ----
+ * SGDS 提交路径就绪时优先交给 sgds_present()：它负责统计与
+ * "扫描面 → 屏幕"的统一出口；未就绪时走这条等价的老路径。 */
+void vbe_swap(void) {
+    if (!vbe_is_enabled()) return;
+
+    if (sgds_present()) return;
+
+    vbe_sync_backbuffer();
+    vbe_present_scanout();
 }
 
 /* ---- 脏矩形：只 blit 一个矩形区域 ---- */
@@ -359,6 +598,27 @@ void vbe_swap_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     if ((uint32_t)y + h > vbe_current.height) h = (uint16_t)(vbe_current.height - y);
     if (w == 0 || h == 0) return;
 
+    /* 双缓冲 slot 模式：矩形直接上传到"绘制目标所在 slot"的 device
+     * resource，异步提交后立刻返回。宿主往返与下一帧的 CPU 工作重叠，
+     * 这是"有 GPU 但仍然不跟手"的主要解法。
+     * 前提是绘制目标就是当前扫描源（局部帧不切缓冲），否则内容会传到
+     * 一块没在显示的 resource 上。 */
+    if (back_slot >= 0 && gpu_scanout_slots() == 2 &&
+        back_slot == gpu_scanout_slot_index()) {
+        if (gpu_scanout_upload_slot(back_slot, x, y, w, h, 1) == 0) return;
+    }
+
+    /* 绘制目标不是扫描源时，先把这一块同步过去：GPU 只认扫描源那一段，
+     * 不同步就会把旧像素刷到屏幕上（光标/局部刷新尤其明显）。 */
+    uint32_t *scan_src = (uint32_t *)(uintptr_t)BACKBUFFER_PHYS;
+    if (!vbe_backbuffer_is_scanout()) {
+        uint32_t sstride = back_pitch_bytes / 4u;
+        for (uint16_t row = 0; row < h; row++) {
+            fast_copy_dwords(scan_src + (uint32_t)(y + row) * sstride + x,
+                             back + (uint32_t)(y + row) * sstride + x, w);
+        }
+    }
+
     /* 大面积脏矩形交给 GPU 的 XY_SRC_COPY_BLT；失败自动回退。
      * virtio 扫描输出激活时 CPU 写 LFB 不再显示，所以小矩形也必须
      * 走 GPU——此时 GPU 是不可替代的呈现通路，不是可选的加速。 */
@@ -375,14 +635,14 @@ void vbe_swap_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
      * 一次连续搬完成，省掉每行一次循环与函数调用开销。
      * 这是壁纸/最大化窗口/任务栏整列最常见的形态。 */
     if (x == 0 && lfb_stride == back_stride && w >= vbe_current.width) {
-        fast_copy_dwords(fb32 + (uint32_t)y * lfb_stride, back + (uint32_t)y * back_stride,
+        fast_copy_dwords(fb32 + (uint32_t)y * lfb_stride, scan_src + (uint32_t)y * back_stride,
                          back_stride * (uint32_t)h);
         return;
     }
 
     for (uint16_t row = 0; row < h; row++) {
         fast_copy_dwords(fb32 + (uint32_t)(y + row) * lfb_stride + x,
-                         back + (uint32_t)(y + row) * back_stride + x, w);
+                         scan_src + (uint32_t)(y + row) * back_stride + x, w);
     }
 }
 

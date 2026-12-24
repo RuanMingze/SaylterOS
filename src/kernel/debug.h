@@ -44,9 +44,10 @@ void debug_serial_byte(char c);
 /* 屏幕进度条：直接写 VBE LFB（不经过 tty 后端），用于真机黑屏时
  * 判断内核初始化走到哪一步。step 越大，点亮的小方块越多。 */
 void debug_progress(int step);
-/* 启动盘裸写日志：dbg 阶段把控制台/串口字节直接写到启动盘预留扇区，
- * 不经过文件系统。begin 在早期控制台入口调用；end(clear=1) 在 next
- * 进入正常启动前清空本次写入的区域。 */
+/* 启动盘裸写日志：**只在调试构建（-Debug）与疯狂构建（-Crazy）里
+ * 存在**。普通构建不写引导盘——用户的 U 盘不是我们的日志收集器，
+ * 每次启动都写一块扇区既没必要也不礼貌。
+ * begin 在早期控制台入口调用；end(clear=1) 进入正常启动前清空。 */
 void debug_rawlog_begin(void);
 void debug_rawlog_end(int clear);
 /* SlyzFS 挂载成功后调用，开始把缓冲写入当前启动盘。 */

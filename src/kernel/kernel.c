@@ -13,12 +13,19 @@
 #include "ui.h"
 #include "gpu.h"
 #include "sgds.h"
+#include "vmguest.h"
+#include "vmci.h"
+#include "clipboard.h"
 #include "blk.h"
 #include "smp.h"
 #include "debug.h"
 #include "boot_screen.h"
+#include "boot_state.h"
 #include "clock.h"
 #include "sched.h"
+
+/* 串口原语定义在 shell.c；启动失败提示必须在图形画面之外也留证据。 */
+extern void kserial_puts(const char *s);
 
 /* linker.ld 定义的 BSS 边界 */
 extern char _bss_start[];
@@ -127,6 +134,62 @@ void boot_screen_stage(const char *label, int percent) {
     debug_crazy_tick();
 }
 
+/* 把 0..255 的十进制写进缓冲区（无前导零），返回写入长度。
+ * 内核没有 snprintf，启动提示只有这一处需要拼数字，手写更省事。 */
+static int kernel_fmt_u8(char *out, unsigned int v) {
+    int n = 0;
+    if (v >= 100) {
+        out[n++] = (char)('0' + (v / 100) % 10);
+        out[n++] = (char)('0' + (v / 10) % 10);
+        out[n++] = (char)('0' + (v % 10));
+    } else if (v >= 10) {
+        out[n++] = (char)('0' + (v / 10) % 10);
+        out[n++] = (char)('0' + (v % 10));
+    } else {
+        out[n++] = (char)('0' + (v % 10));
+    }
+    return n;
+}
+
+/* 启动失败提示：需求要求"进入恢复环境之前，早期加载条必须明确提示
+ * 当前累计几次、这次是第几次、下一步会发生什么"。
+ * 在 VBE 启动画面上画一帧完整文案并停留，同时写串口：真机没串口时
+ * 看屏幕，无人值守时看串口，两条证据链都留。
+ * 状态块由 pm.asm 在进入内核之前就写好，本函数只负责展示，不改变
+ * 任何计数（hint_shown 由引导器在判定"本次进恢复环境"时置位）。 */
+static void kernel_boot_notice(void) {
+    struct BootStateInfo st;
+    boot_state_info(&st);
+    if (!st.valid || st.fail_count == 0) return;
+
+    char line[72];
+    int n = 0;
+    const char *head = "Boot failure ";
+    while (*head) line[n++] = *head++;
+    n += kernel_fmt_u8(line + n, (unsigned int)st.fail_count);
+    line[n++] = '/';
+    line[n++] = '3';
+
+    const char *tail = st.recovery_requested
+        ? " - entering recovery environment"
+        : " - recovery environment next boot";
+    for (const char *p = tail; *p; p++) line[n++] = *p;
+    line[n] = '\0';
+
+    if (vbe_is_enabled()) {
+        boot_screen_stage(line, 55);
+        kernel_delay(8000000);
+    } else {
+        /* 80x25 文本回退：既然没有图形画面，就直接打到终端上，
+         * 不能让提示只存在于串口里。 */
+        printk("[BOOT] %s\n", line);
+    }
+
+    kserial_puts("[BOOT] ");
+    kserial_puts(line);
+    kserial_puts("\r\n");
+}
+
 /* 启动画面 + 在动画期间完成 ACPI/AML 初始化。 */
 static void kernel_splash_run(void) {
     if (!vbe_is_enabled()) return;
@@ -220,11 +283,21 @@ void kernel_main(void) {
         printk("[KERNEL] VBE %ux%u %ubpp @ phys 0x%x\n",
                vbe_current.width, vbe_current.height, vbe_current.bpp,
                vbe_current.framebuffer);
+        printk("[KERNEL] VBE mode=0x%x status=0x%x edid=%d native=%ux%u\n",
+               vbe_current.mode_number, vbe_current.vbe_status,
+               (int)vbe_current.edid_ok,
+               vbe_current.edid_w, vbe_current.edid_h);
         printk("[KERNEL] Terminal %ux%u chars (16x32 ROM font, %u KB framebuffer)\n",
                tty_get_cols(), tty_get_rows(),
                (unsigned int)(((uint32_t)vbe_current.pitch * vbe_current.height) / 1024u));
     } else {
-        printk("[KERNEL] VBE unavailable - 80x25 text mode fallback\n");
+        /* 失败路径也要说清楚"卡在 BIOS 的哪一步"：4F00 返回码、
+         * 候选模式号、EDID 是否读到，全部来自 pm.asm 写在 0x7DF0 的字段。
+         * 没有这行，真机黑屏时只能靠猜。 */
+        printk("[KERNEL] VBE unavailable - 80x25 text mode fallback "
+               "(status=0x%x mode=0x%x edid=%d)\n",
+               vbe_current.vbe_status, vbe_current.mode_number,
+               (int)vbe_current.edid_ok);
     }
 
     /* --- ACPI 与 AML 解释器已在启动画面播放期间初始化完成 --- */
@@ -248,6 +321,25 @@ void kernel_main(void) {
     /* SGDS 的启动公告必须排在 gpu_start() 之后：在它之前后端还没自测，
      * 状态机只会读出 disabled，那是假象。这行只走串口。 */
     sgds_core_init();
+
+    /* --- VMware 客户机集成：backdoor 探测 + vmmouse + 宿主时间同步 ---
+     * 必须排在 vbe_init 之后：vmmouse 的绝对坐标要按当前模式缩放；
+     * 排在这里也让鼠标在第一次进入 GUI/TTY 前就已在绝对模式下。
+     * 剪贴板要先于它初始化：vmdnd 的握手完成时可能立刻收到宿主的
+     * 剪贴板推送，没有缓冲就会丢第一条。 */
+    clipboard_init();
+    vmguest_init();
+
+    /* --- VMCI 设备：vsock 的物理地基 ---
+     * 宿主投递拖拽/剪贴板事件走 vsock（guest 侧监听 975/976），
+     * 而 vsock 建立在 VMCI 之上。设备不存在时如实报告，不影响其它能力。 */
+    if (vmci_init()) {
+        printk("[VMCI] device ready: context 0x%x caps 0x%x\n",
+               (unsigned)vmci_context_id(), (unsigned)vmci_caps());
+    } else {
+        printk("[VMCI] unavailable: %s\n", vmci_last_error());
+    }
+
     boot_screen_stage("Initializing graphics", 40);
 
     /* --- 块设备后端：USB xHCI MSC 优先，失败回退 ATA PIO ---
@@ -256,7 +348,22 @@ void kernel_main(void) {
     blk_init();
     debug_storage_ready();
     printk("[KERNEL] block device: %s\n", blk_backend());
+    /* 后端选择的直接证据：哪个控制器上真有设备（位图），以及选中的
+     * 那块盘上有没有本系统的模块签名。第二项为 0 就意味着 SlyzFS
+     * 一定会挂载失败——这不是文件系统的错，是选错了盘。
+     * 只打印，不写盘：裸日志仅在 -Debug / -Crazy 构建里开启。 */
+    printk("[KERNEL] block probe mask=0x%x bootsig=%d boot_stage=%u\n",
+           (unsigned)blk_probe_mask(), blk_boot_sig_ok(),
+           (unsigned)*BOOT_STAGE_PTR);
     boot_screen_stage("Detecting storage", 55);
+
+    /* ---- 启动状态块（裸扇区 LBA17） ----
+     * 必须排在 blk_init 之后：读状态块要用块设备，而这一步不需要
+     * 文件系统。加载成功后立刻推进到"存储就绪"阶段并显示失败提示，
+     * 提示如果不是 0/3 就说明前几次启动在登录之前断掉了。 */
+    boot_state_load();
+    boot_state_set_stage(BOOT_STAGE_STORAGE);
+    kernel_boot_notice();
 
     shell_main();
 

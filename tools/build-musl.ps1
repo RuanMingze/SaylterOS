@@ -158,6 +158,20 @@ function Set-MuslCFlags {
         throw 'config.mak 中没有 CFLAGS_C99FSE，configure 版本不匹配'
     }
     $text = ($out -join "`n") + "`n"
+
+    # 内容一致就不写盘。这一步以前是无条件 Set-Content，于是每次构建
+    # 都会刷新 config.mak 的时间戳；musl 的 Makefile 把 config.mak 当作
+    # 依赖，结果整个库被重编一遍——构建日志里那句"已按 port 覆盖头重写"
+    # 每次出现，背后就是几十秒的无效计算。
+    $old = ''
+    if (Test-Path -LiteralPath $cfgPath) {
+        $old = (Get-Content -Raw -LiteralPath $cfgPath) -replace "`r`n", "`n"
+    }
+    if ($null -ne $old -and $old -eq $text) {
+        Write-Ok 'config.mak 已是目标内容（跳过写入）'
+        return
+    }
+
     Set-Content -Path $cfgPath -Value $text -NoNewline -Encoding ascii
     Write-Ok 'config.mak 的 CFLAGS_C99FSE 已按 port 覆盖头重写'
 }

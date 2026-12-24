@@ -49,8 +49,17 @@ uint32_t blk_total_sectors(void);
 /* 累计成功读/写扇区数 */
 void blk_stats(uint32_t *reads, uint32_t *writes);
 
-/* "USB(xHCI/MSC)" 或 "ATA PIO" */
+/* "USB3(xHCI/MSC)" / "USB2(EHCI/MSC)" / "SATA(AHCI)" / "NVMe(PCIe)" / "ATA PIO" */
 const char *blk_backend(void);
+
+/* 选中的后端上是否验证到本系统的引导盘签名（LBA6144 的 .slys 头）。
+ * 返回 0 说明"盘在、但不是本系统的盘"：文件系统模块必然加载失败，
+ * 这个值就是给启动日志与 bootinfo 用的直接证据。 */
+int blk_boot_sig_ok(void);
+
+/* 各后端的探测结果位图：bit0=ATA、bit1=xHCI、bit2=EHCI、bit3=AHCI、
+ * bit4=NVMe。真机排查"为什么没选中 U 盘"时，这张表比任何错误码都直接。 */
+uint8_t blk_probe_mask(void);
 
 #ifdef __cplusplus
 }

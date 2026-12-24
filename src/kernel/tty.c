@@ -1279,108 +1279,361 @@ uint8_t tty_get_color(void) {
 }
 
 /* ============================================================
- * 简易 vsprintf（支持 %s / %d / %u / %x / %c）
+ * 生产级 vsprintf
  * ------------------------------------------------------------
- * 必须支持 `%02x` 这类宽度/补零修饰符：
- *   - 之前遇到 `%02x` 时只输出 "02x" 且不消费可变参数，
- *     导致后续所有参数整体错位（systeminfo 里 xHCI 的 bar/ports/
- *     slots 打印成垃圾值就是这个原因）；
- *   - 这里解析可选的 '0' 标志与十进制宽度，并对数字补零/补空格。
- * 输出长度限制在 510 字节内，保证 printk 的 512 字节栈缓冲不溢出。
+ * 标志   - + 空格 # 0
+ * 宽度   十进制数字 / *（负数等价于 '-' 加绝对值）
+ * 精度   .数字 / .*
+ * 长度   hh h l ll z t j L
+ * 转换   d i u o x X b c s p %
+ * 未知转换原样输出且不消费参数，避免把后续参数整体带偏——之前
+ * systeminfo 里 xHCI 端口字段全部错位一格就是 `%-2u` 落到 default
+ * 却不消费参数导致的。
+ * 浮点不在支持范围内：内核以 -mno-sse 编译，printk 不经过 FPU，
+ * 与 Linux printk 的边界一致。
+ * 输出上限 510 字节，保证 printk 的 512 字节栈缓冲不溢出。
  * ============================================================ */
+static int tty_fmt_num(char *buf, int len, uint64_t uv, int neg, int base,
+                       int upper, int width, int prec, int f_minus,
+                       int f_zero, int f_plus, int f_space, int f_hash) {
+    char tmp[72];
+    int digits = 0;
+
+    if (prec == 0 && uv == 0) {
+        digits = 0;
+    } else if (uv == 0) {
+        tmp[digits++] = '0';
+    } else {
+        while (uv) {
+            unsigned d = (unsigned)(uv % (uint64_t)base);
+            tmp[digits++] = (char)(d < 10u ? ('0' + d)
+                                           : ((upper ? 'A' : 'a') + (d - 10u)));
+            uv /= (uint64_t)base;
+        }
+    }
+
+    int zeros = 0;
+    if (prec > digits) {
+        zeros = prec - digits;
+    }
+
+    char sign = 0;
+    if (neg) {
+        sign = '-';
+    } else if (f_plus) {
+        sign = '+';
+    } else if (f_space) {
+        sign = ' ';
+    }
+
+    const char *pfx = "";
+    int pfxn = 0;
+    if (f_hash && base == 16 && zeros == 0 && digits > 0 &&
+        !(digits == 1 && tmp[0] == '0')) {
+        pfx = upper ? "0X" : "0x";
+        pfxn = 2;
+    } else if (f_hash && base == 8 && zeros == 0 &&
+               (digits == 0 || tmp[digits - 1] != '0')) {
+        pfx = "0";
+        pfxn = 1;
+    }
+
+    int body = (sign ? 1 : 0) + pfxn + zeros + digits;
+    int pad = 0;
+    if (width > body) {
+        pad = width - body;
+    }
+    if (f_zero && !f_minus && prec < 0) {
+        zeros += pad;
+        pad = 0;
+    }
+
+#define TTY_NPUT(ch) do { if (len < 510) buf[len++] = (char)(ch); } while (0)
+
+    if (!f_minus) {
+        for (int i = 0; i < pad; i++) TTY_NPUT(' ');
+    }
+    if (sign) TTY_NPUT(sign);
+    for (int i = 0; i < pfxn; i++) TTY_NPUT(pfx[i]);
+    for (int i = 0; i < zeros; i++) TTY_NPUT('0');
+    while (digits > 0) TTY_NPUT(tmp[--digits]);
+    if (f_minus) {
+        for (int i = 0; i < pad; i++) TTY_NPUT(' ');
+    }
+
+#undef TTY_NPUT
+
+    return len;
+}
+
+static int tty_fmt_str(char *buf, int len, const char *s, int width,
+                       int prec, int f_minus) {
+    if (!s) {
+        s = "(null)";
+    }
+
+    int n = 0;
+    while (s[n] && (prec < 0 || n < prec) && n < 510) {
+        n++;
+    }
+
+    int pad = 0;
+    if (width > n) {
+        pad = width - n;
+    }
+
+#define TTY_SPUT(ch) do { if (len < 510) buf[len++] = (char)(ch); } while (0)
+
+    if (!f_minus) {
+        for (int i = 0; i < pad; i++) TTY_SPUT(' ');
+    }
+    for (int i = 0; i < n; i++) TTY_SPUT(s[i]);
+    if (f_minus) {
+        for (int i = 0; i < pad; i++) TTY_SPUT(' ');
+    }
+
+#undef TTY_SPUT
+
+    return len;
+}
+
 static int tty_vsprintf(char *buf, const char *fmt, va_list args) {
     int len = 0;
 
 #define TTY_PUT(ch) do { if (len < 510) buf[len++] = (char)(ch); } while (0)
 
     while (*fmt) {
-        if (*fmt == '%' && fmt[1]) {
+        if (*fmt != '%') {
+            TTY_PUT(*fmt);
             fmt++;
+            continue;
+        }
 
-            int zero_pad = 0;
-            int width = 0;
+        fmt++;
+        if (*fmt == '%') {
+            TTY_PUT('%');
+            fmt++;
+            continue;
+        }
 
-            if (*fmt == '0') {
-                zero_pad = 1;
-                fmt++;
+        int f_minus = 0;
+        int f_plus = 0;
+        int f_space = 0;
+        int f_hash = 0;
+        int f_zero = 0;
+
+        for (;; fmt++) {
+            if (*fmt == '-') f_minus = 1;
+            else if (*fmt == '+') f_plus = 1;
+            else if (*fmt == ' ') f_space = 1;
+            else if (*fmt == '#') f_hash = 1;
+            else if (*fmt == '0') f_zero = 1;
+            else break;
+        }
+
+        int width = 0;
+        if (*fmt == '*') {
+            width = va_arg(args, int);
+            if (width < 0) {
+                f_minus = 1;
+                width = -width;
             }
+            fmt++;
+        } else {
             while (*fmt >= '0' && *fmt <= '9') {
                 width = width * 10 + (*fmt - '0');
-                if (width > 64) width = 64;
+                if (width > 510) width = 510;
                 fmt++;
             }
+        }
 
-            switch (*fmt) {
-                case '%': {
-                    TTY_PUT('%');
-                    break;
-                }
-                case 's': {
-                    const char *s = va_arg(args, const char *);
-                    int n = 0;
-                    if (!s) s = "(null)";
-                    while (s[n] && n < 510) n++;
-                    for (int i = 0; i < n; i++) TTY_PUT(s[i]);
-                    while (n < width) { TTY_PUT(' '); n++; }
-                    break;
-                }
-                case 'd': {
-                    int32_t v = va_arg(args, int32_t);
-                    char tmp[16];
-                    int i = 0;
-                    uint32_t uv;
-                    int neg = 0;
-                    if (v < 0) { neg = 1; uv = (uint32_t)(-(v + 1)) + 1u; }
-                    else { uv = (uint32_t)v; }
-                    if (uv == 0) tmp[i++] = '0';
-                    while (uv) { tmp[i++] = (char)('0' + (uv % 10u)); uv /= 10u; }
-                    int total = i + neg;
-                    if (neg) TTY_PUT('-');
-                    while (total < width) { TTY_PUT(zero_pad ? '0' : ' '); total++; }
-                    while (i--) TTY_PUT(tmp[i]);
-                    break;
-                }
-                case 'u': {
-                    uint32_t v = va_arg(args, uint32_t);
-                    char tmp[16];
-                    int i = 0;
-                    if (v == 0) tmp[i++] = '0';
-                    while (v) { tmp[i++] = (char)('0' + (v % 10u)); v /= 10u; }
-                    while (i < width) { TTY_PUT(zero_pad ? '0' : ' '); width--; }
-                    while (i--) TTY_PUT(tmp[i]);
-                    break;
-                }
-                case 'x': {
-                    uint32_t v = va_arg(args, uint32_t);
-                    char tmp[16];
-                    int i = 0;
-                    if (v == 0) tmp[i++] = '0';
-                    while (v) { tmp[i++] = "0123456789ABCDEF"[v & 0xFu]; v >>= 4; }
-                    while (i < width) { TTY_PUT(zero_pad ? '0' : ' '); width--; }
-                    while (i--) TTY_PUT(tmp[i]);
-                    break;
-                }
-                case 'c': {
-                    int c = va_arg(args, int);
-                    TTY_PUT(c);
-                    break;
-                }
-                default: {
-                    /* 未知格式：原样保留，避免吞掉字符或参数。 */
-                    TTY_PUT('%');
-                    TTY_PUT(*fmt);
-                    break;
+        int prec = -1;
+        if (*fmt == '.') {
+            fmt++;
+            prec = 0;
+            if (*fmt == '*') {
+                prec = va_arg(args, int);
+                if (prec < 0) prec = -1;
+                fmt++;
+            } else {
+                while (*fmt >= '0' && *fmt <= '9') {
+                    prec = prec * 10 + (*fmt - '0');
+                    if (prec > 510) prec = 510;
+                    fmt++;
                 }
             }
-        } else {
-            TTY_PUT(*fmt);
         }
-        fmt++;
+
+        int lmod = 0;
+        if (*fmt == 'h') {
+            fmt++;
+            if (*fmt == 'h') {
+                fmt++;
+                lmod = 4;
+            } else {
+                lmod = 3;
+            }
+        } else if (*fmt == 'l') {
+            fmt++;
+            if (*fmt == 'l') {
+                fmt++;
+                lmod = 2;
+            } else {
+                lmod = 1;
+            }
+        } else if (*fmt == 'z' || *fmt == 't' || *fmt == 'j') {
+            lmod = 5;
+            fmt++;
+        } else if (*fmt == 'L') {
+            lmod = 6;
+            fmt++;
+        }
+
+        char conv = *fmt;
+        if (conv) {
+            fmt++;
+        }
+
+        switch (conv) {
+            case 'd':
+            case 'i': {
+                uint64_t uv = 0;
+                int neg = 0;
+
+                if (lmod == 1 || lmod == 5) {
+                    long v = va_arg(args, long);
+                    if (v < 0) {
+                        neg = 1;
+                        uv = (uint64_t)(-(v + 1)) + 1u;
+                    } else {
+                        uv = (uint64_t)v;
+                    }
+                } else if (lmod == 2 || lmod == 6) {
+                    long long v = va_arg(args, long long);
+                    if (v < 0) {
+                        neg = 1;
+                        uv = (uint64_t)(-(v + 1)) + 1u;
+                    } else {
+                        uv = (uint64_t)v;
+                    }
+                } else {
+                    int v = va_arg(args, int);
+                    if (lmod == 3) {
+                        v = (short)v;
+                    } else if (lmod == 4) {
+                        v = (signed char)v;
+                    }
+                    if (v < 0) {
+                        neg = 1;
+                        uv = (uint64_t)(-(int64_t)(v + 1)) + 1u;
+                    } else {
+                        uv = (uint64_t)(uint32_t)v;
+                    }
+                }
+
+                len = tty_fmt_num(buf, len, uv, neg, 10, 0, width, prec,
+                                  f_minus, f_zero, f_plus, f_space, 0);
+                break;
+            }
+            case 'u':
+            case 'o':
+            case 'x':
+            case 'X':
+            case 'b': {
+                uint64_t uv;
+
+                if (lmod == 1 || lmod == 5) {
+                    uv = va_arg(args, unsigned long);
+                } else if (lmod == 2 || lmod == 6) {
+                    uv = va_arg(args, unsigned long long);
+                } else {
+                    uv = (uint32_t)va_arg(args, unsigned int);
+                    if (lmod == 3) {
+                        uv &= 0xFFFFu;
+                    } else if (lmod == 4) {
+                        uv &= 0xFFu;
+                    }
+                }
+
+                int base = 10;
+                int upper = 0;
+                if (conv == 'o') {
+                    base = 8;
+                } else if (conv == 'x') {
+                    base = 16;
+                } else if (conv == 'X') {
+                    base = 16;
+                    upper = 1;
+                } else if (conv == 'b') {
+                    base = 2;
+                }
+
+                len = tty_fmt_num(buf, len, uv, 0, base, upper, width, prec,
+                                  f_minus, f_zero, 0, 0, f_hash);
+                break;
+            }
+            case 'p': {
+                uintptr_t pv = (uintptr_t)va_arg(args, void *);
+                char tmp[24];
+                int n = 0;
+
+                if (pv == 0) {
+                    tmp[n++] = '0';
+                } else {
+                    while (pv) {
+                        tmp[n++] = "0123456789abcdef"[pv & 0xFu];
+                        pv >>= 4;
+                    }
+                }
+
+                int total = 2 + n;
+                int pad = (width > total) ? (width - total) : 0;
+
+                if (!f_minus) {
+                    for (int i = 0; i < pad; i++) TTY_PUT(' ');
+                }
+                TTY_PUT('0');
+                TTY_PUT('x');
+                while (n > 0) TTY_PUT(tmp[--n]);
+                if (f_minus) {
+                    for (int i = 0; i < pad; i++) TTY_PUT(' ');
+                }
+                break;
+            }
+            case 'c': {
+                int c = va_arg(args, int);
+                int pad = (width > 1) ? (width - 1) : 0;
+
+                if (!f_minus) {
+                    for (int i = 0; i < pad; i++) TTY_PUT(' ');
+                }
+                TTY_PUT(c);
+                if (f_minus) {
+                    for (int i = 0; i < pad; i++) TTY_PUT(' ');
+                }
+                break;
+            }
+            case 's': {
+                const char *s = va_arg(args, const char *);
+                len = tty_fmt_str(buf, len, s, width, prec, f_minus);
+                break;
+            }
+            case 0: {
+                TTY_PUT('%');
+                break;
+            }
+            default: {
+                TTY_PUT('%');
+                TTY_PUT(conv);
+                break;
+            }
+        }
     }
-    buf[len] = '\0';
-    return len;
 
 #undef TTY_PUT
+
+    buf[len] = '\0';
+    return len;
 }
 
 /* ------------------------------------------------------------
