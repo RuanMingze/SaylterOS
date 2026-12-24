@@ -122,12 +122,14 @@
     <h2>恢复步骤</h2>
     <div class="card">
       <ol class="steps">
-        <li><strong>先记录 STOP 码和 Reason</strong><br>屏幕第 7、9 行分别是 <code>*** STOP: 0x........</code> 和 <code>Reason: ...</code>，拍照或抄下来。</li>
-        <li><strong>查看串口日志</strong><br>始终会输出一行 <code>[BSOD] stop=0x........ reason=...</code>，比屏幕更容易复制。</li>
+        <li><strong>先记录 STOP 码和 Reason</strong><br>屏幕第 7、9 行分别是 <code>*** STOP: 0x........</code> 和 <code>Reason: ...</code>。拍照或抄下来 —— 这两行就是定位所需的全部信息。</li>
         <li><strong>重启机器</strong><br>实机按电源键或复位；QEMU 关闭窗口即可，也可以在 monitor 里执行 <code>system_reset</code>。</li>
         <li><strong>对照错误码处理</strong><br>按下表定位原因；如果是配置类问题，只在下次启动前处理。</li>
         <li><strong>反复蓝屏时回看最近改动</strong><br>优先检查新加的模块是否让 <code>.data</code> 越过加载上界、是否引入了 SSE 指令、是否在中断里切栈。</li>
       </ol>
+      <p style="margin:16px 0 0;color:var(--muted);font-size:14px">
+        不需要串口，也不需要翻任何日志文件：STOP 码与 Reason 已经完整打在屏幕上，抄数字就够。
+      </p>
     </div>
   </section>
 
@@ -149,7 +151,7 @@ Hardware state protection:
 Heap: 0 / 1048576 bytes used, tasks alive: 1
 
 Press the power button or reset the machine to restart.
-If this persists, check the serial log for the crash reason.</pre>
+Write down the STOP code and Reason above before restarting.</pre>
   </section>
 
   <section>
@@ -227,6 +229,91 @@ If this persists, check the serial log for the crash reason.</pre>
   </section>
 
   <section>
+    <h2>内核实际使用的 STOP 码</h2>
+    <p class="lede" style="margin-bottom:12px">
+      上表是早期定的设计占位，编号与实现已经分家。下面这张才是当前内核真正会打出来的码，
+      对照 <code>src/kernel/bsod.c</code> 的调用点维护。
+    </p>
+    <table>
+      <thead>
+        <tr>
+          <th>STOP 码</th>
+          <th>Reason 文本</th>
+          <th>触发点</th>
+          <th>怎么处理</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="code-cell">0x00000000</td>
+          <td><code>kernel task terminated by user request</code></td>
+          <td>root 执行 <code>kill 0</code> 并确认。蓝屏流程的自检入口。</td>
+          <td>重启即可，不涉及数据损坏。</td>
+        </tr>
+        <tr>
+          <td class="code-cell">0x0000000D</td>
+          <td><code>kernel exception</code></td>
+          <td>内核态 <code>#GP</code> 等异常，没有对应处理器能收场。</td>
+          <td>多半是段选择子/描述符问题：查最近改动的 GDT 项、<code>iret</code> 的 CS，或用 QEMU <code>-d int</code> 看异常现场。</td>
+        </tr>
+        <tr>
+          <td class="code-cell">0x0000000E</td>
+          <td><code>kernel page fault</code></td>
+          <td>内核态访问未映射页；<code>vm.c</code> 在无法补救时也会主动走这里。</td>
+          <td>核对页表与 <code>CR3</code>；重点看新模块是否越过了镜像加载上界，或 VBE 帧缓冲/内核段是否漏映射。</td>
+        </tr>
+        <tr>
+          <td class="code-cell">0x0000000F</td>
+          <td><code>user fault without current process</code></td>
+          <td>用户态异常发生时找不到当前进程上下文，无法按"只杀自己"处理。</td>
+          <td>属于调度状态错乱：检查进程销毁路径是否在上下文仍在使用时回收了它。</td>
+        </tr>
+        <tr>
+          <td class="code-cell">0x00000010</td>
+          <td><code>scheduler lost kernel context</code></td>
+          <td>切回内核时发现没有可恢复的内核上下文。</td>
+          <td>典型是抢占路径里重复切栈或提前清了 <code>kernel_rsp</code>；比对 <code>process_run_batch_resume</code> 的进入/退出配对。</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="note">
+      故障注入（SylFault）故意沿用 Windows 风格的码位，便于和常见蓝屏对照，
+      它不代表内核真的遇到了那些 Windows 结构：<code>0xE2</code> 手动触发、
+      <code>0x1E</code> 除零、<code>0x50</code> 空指针、<code>0x7F</code> 非法指令、
+      <code>0xC2</code> 双重释放、<code>0xF7</code> 栈溢出、<code>0xE4</code> 堆耗尽、
+      <code>0x0A</code> IRQL 违规、<code>0x139</code> 安全校验失败、
+      <code>0x109</code> 关键结构损坏、<code>0xD1</code> 驱动 IRQL 违规。
+    </div>
+  </section>
+
+  <section>
+    <h2>逐项自检：确认每一类崩溃都能正常冻结</h2>
+    <p class="lede" style="margin-bottom:12px">
+      改了中断、分页或调度之后，别只测一种崩溃。<code>fault.trigger(kind)</code> 会把指定类型
+      真的打进内核，用来验证"蓝屏能显示、能冻结、串口有摘要"这条链路对每一类故障都成立。
+      图形会话里也可以用桌面上的 SylFault 应用，按钮顺序与下表一致。
+    </p>
+    <table>
+      <thead>
+        <tr><th>kind</th><th>故障</th><th>预期 STOP</th><th>自检要点</th></tr>
+      </thead>
+      <tbody>
+        <tr><td class="code-cell">0</td><td>手动触发</td><td>0xE2</td><td>基线：屏幕切蓝底白字、<code>cli; hlt</code> 冻结、串口一行 <code>[BSOD]</code>。</td></tr>
+        <tr><td class="code-cell">1</td><td>除零</td><td>0x1E</td><td>确认 CPU 异常路径不会在冻结前又触发一次异常。</td></tr>
+        <tr><td class="code-cell">2</td><td>空指针</td><td>0x50</td><td>确认 <code>#PF</code> 的 CR2 能被打印出来，便于定位地址。</td></tr>
+        <tr><td class="code-cell">3</td><td>非法指令</td><td>0x7F</td><td>确认 <code>#UD</code> 走的是同一条蓝屏路径，而不是静默复位。</td></tr>
+        <tr><td class="code-cell">4</td><td>双重释放</td><td>0xC2</td><td>确认堆检测在破坏链表之前就拦下，冻结后内存仍是可读状态。</td></tr>
+        <tr><td class="code-cell">5</td><td>栈溢出</td><td>0xF7</td><td>确认没有把守卫页写成正常数据，否则后续崩溃点会被掩盖。</td></tr>
+        <tr><td class="code-cell">6</td><td>堆耗尽</td><td>0xE4</td><td>确认回收后仍不足才进蓝屏；能回收的情况只应杀任务。</td></tr>
+        <tr><td class="code-cell">7</td><td>IRQL 违规</td><td>0x0A</td><td>确认在中断禁用上下文里碰可分页访问会被抓到。</td></tr>
+        <tr><td class="code-cell">8</td><td>安全校验失败</td><td>0x139</td><td>确认校验失败是停机而不是继续执行未校验过的数据。</td></tr>
+        <tr><td class="code-cell">9</td><td>关键结构损坏</td><td>0x109</td><td>确认只读关键段真的不可写，写入会立刻被抓。</td></tr>
+        <tr><td class="code-cell">10</td><td>驱动 IRQL 违规</td><td>0xD1</td><td>确认 ring3 驱动进程越权访问不会拖垮内核，而是打自己的故障。</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
     <h2>为什么蓝屏必须冻结系统</h2>
     <div class="grid">
       <div class="panel">
@@ -242,8 +329,8 @@ If this persists, check the serial log for the crash reason.</pre>
         <p>不再执行任何指令，寄存器与内存保持崩溃瞬间的状态，便于配合串口日志或 GDB 复盘。</p>
       </div>
       <div class="panel">
-        <h3>只留一条串口摘要</h3>
-        <p>不逐字符刷屏，避免 9600 波特率下输出拖慢冻结过程；完整诊断由屏幕承担。</p>
+        <h3>屏幕给完整诊断</h3>
+        <p>STOP 码、Reason、堆用量、存活任务数全部打在屏幕上，用户抄下来就能定位。串口那一路只留一行摘要，给自动化脚本用，不是给人看的。</p>
       </div>
     </div>
   </section>

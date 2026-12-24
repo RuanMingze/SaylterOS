@@ -614,3 +614,51 @@ cmpd → SYS_FB_PRESENT(32) → vbe_swap_rect → gpu_copy_rect 或 CPU 拷贝
 | --- | --- | --- |
 | 2026-12-19 | 建立本规格：判据、对象模型、ABI 号段 48–63、命令流、状态机、验收 | 用户确认：1.0 只做 2D 呈现，3D/计算留接口；1.0 即冻结内核/用户态 ABI |
 | 2026-12-19 | **更名**：SGDM（Saylter GPU Display Manager）→ SGDS（Saylter Graphics Display Subsystem），`sgdm_` → `sgds_`，`libsgdm` → `libsgds`，`SYS_SGDM_*` → `SYS_SGDS_*`，文件 `docs/sgdm.md` → `docs/sgds.md` | 用户决定：`SGDM` 与 GDM 家族只差一个字母，存在被 "Super GNOME Display Manager" 认领的风险；`SGDS` 同时避开 GDM 家族与联合国 SDGs 的歧义 |
+| 2026-12-20 | 提交路径落地（48..62 全部可用）、双资源翻页、异步提交与行 diff 上传；`sgds_cmd_event` 补 pad 到 16 字节以满足 8 字节对齐 | 用户要求"这次必须改进性能"，见 §18 |
+
+---
+
+## 18. 1.0 实现状态（2026-12-20）
+
+### 18.1 已实现（可实测）
+
+| 能力 | 落点 | 实测证据 |
+| --- | --- | --- |
+| 句柄表（DEV/CTX/ALLOC/QUEUE） | [sgds_core.c](file:///d:/Desktop/Ruanftrix/SaylterOS/src/kernel/sgds_core.c) | `sgds test` 句柄 PASS |
+| VidMm（系统内存作显存、identity 映射） | 同上 | `ALLOC_LOCAL` 如实返回 `ENOSPC`；SCANOUT 强制页对齐 |
+| 提交环 + 围栏完成环 + 异步 worker | 同上 | `submit` 立即返回围栏值，`fence_wait` 真等待 |
+| 命令流执行器（FILL/COPY/WAIT/SIGNAL/EVENT） | 同上 | 越界/对齐/未知 opcode 整条流拒绝 |
+| SCANOUT_BIND / FLIP / present | 同上 + [vbe.c](file:///d:/Desktop/Ruanftrix/SaylterOS/src/kernel/vbe.c) | `sgds test` double flip seq 1→2 |
+| 内核/用户态门面 49..60 | [process.c](file:///d:/Desktop/Ruanftrix/SaylterOS/src/kernel/process.c) | 无 `CAP_GPU` 返回 `EPERM`，BIND 另需 `CAP_ADMIN` |
+| 桌面双缓冲翻页 | [gui_dwm.c](file:///d:/Desktop/Ruanftrix/SaylterOS/src/kernel/gui_dwm.c) | GUI 启动日志 `slots 2`，画面无花屏 |
+
+### 18.2 性能改造：为什么不是"再加一层搬运"
+
+为了解决【virtio 扫描输出固定挂在单块 guest 物理内存（resource 1）、任何呈现都必须让设备从那一块取像素】这个硬件/后端约束，我们采用【双 resource + `SET_SCANOUT` 切指针 + 异步提交 + 按行 diff 上传】；当前实现可以完成【两块扫描面交替翻页、局部帧零搬运、整帧帧只传变化行带】，这个方案适合【当前 1600x900 单屏、脏矩形驱动的桌面合成规模】；它的边界是【每块扫描面各自占用一份物理内存（12MB 预留区刚好装两块）、只有 virtio 后端支持切换（Intel/CPU 回退为单缓冲）】。
+
+三条具体措施与收益：
+
+1. **翻页不再搬像素**。第二块扫描面在 `virtio_gpu_start` 里注册成 resource 2 并 attach 自己的物理区，FLIP = `SET_SCANOUT`，零 CPU 拷贝。
+2. **局部帧零搬运**。局部帧永远画在"当前正在显示的那块"上，脏矩形直接上传到该块的 resource；`vbe_present_scanout` 在局部帧不做任何事。实测**局部帧呈现从约 4ms 降到 29µs**（原来每条脏矩形同步等宿主往返）。
+3. **整帧帧只传变化行带**。整帧帧才切到另一块，切块后先把上一帧整帧复制过去（`vbe_copy_front_to_back`），呈现时逐行比较、按 12 行容差合并成行带上传（`vbe_upload_diff_rows`）。比较是纯内存读，比整屏 5.6MB 宿主传输便宜一个数量级。
+
+异步提交的守门规则：同一时刻只允许一批在途，任何新提交（含同步命令 `vgpu_cmd`）之前由 `vgpu_submit_guard` 补等待。因此"等待"从渲染关键路径挪到了下一次提交之前——设备通常已经完成，等待≈0。`virtio_gpu_shutdown` 必须清 `g_pending`/`g_batch_count`，否则禁用后所有提交会永远卡在"等上一批回收"。
+
+### 18.3 当前边界（如实记录）
+
+| 边界 | 现状 | 后续路线 |
+| --- | --- | --- |
+| 整帧帧 CPU 渲染约 13ms | 软件全绘 + MICA 背景模糊（每 5 秒约 24ms）是剩余瓶颈，与传输无关 | 先做渲染缓存（壁纸/MICA 结果复用）、再按块复用上一帧像素；不需要改 SGDS 接口 |
+| 行 diff 只按整行粒度 | 窄条变化也会上传整行宽度 | 改成 64×64 tile diff，接口不变 |
+| 只有 virtio 支持双资源 | Intel/CPU 回退到单缓冲，FLIP 走 CPU 同步路径 | Intel 侧可映射第二块 GGTT 并改 LFB 的 scanout 基址，需在 gpu.h 增同类入口 |
+| 命令流为 CPU 执行器 | 无 GPU 时也能提交，语义一致 | 2.0 把 FILL/COPY 下发给设备 2D 引擎，命令流编码不变 |
+
+### 18.4 验收（本轮已跑）
+
+| 项 | 结果 |
+| --- | --- |
+| `sgds test` | 11 项全 PASS（分配/提交/围栏/像素读回/EVENT/双缓冲翻转 seq 1→2） |
+| `sgds stats` | submits/flips/presents/events 计数与实测一致（3/2/7/2） |
+| `selftest` | 4 passed, 0 failed |
+| GUI 画面 | 壁纸、图标、任务栏、时钟、光标完整，无花屏/残影 |
+| 局部帧呈现 | PERF `last≈29µs` |

@@ -1,13 +1,90 @@
 # SGDS 完整化 + TTY Ring3 收尾（施工交接）
 
-> 新会话先读本文件，再读 `docs/sgds.md`、`docs/tty-ring3-shell.md`。
+> 新会话先读本文件，再读 `docs/sgds.md`、`docs/tty-ring3-shell.md`、`docs/vmguest.md`。
 > 本文是**施工指令**，不是进度报告：未打勾的条目都必须做完。
+
+## 0. 新上下文必读：防呆守则
+
+这一节的目的是让接手的人（或下一个上下文窗口）**不要**把历史噪音当成新任务。
+
+### 0.1 任务来源只有一个
+
+**唯一任务源是本文件第 4 节的剩余条目。** 其余一切都不是待办：
+
+| 看起来像任务的东西 | 实际是什么 | 正确处理 |
+| --- | --- | --- |
+| 之前对话里用户随口说的短句（例：「鼠标增强药的」「插嘴一下：这次必须改进性能」） | 当时的插话/强调，指向的工作已并入下方已完成清单 | 不要当成新需求，不要围绕它开工 |
+| 之前对话里用户那句「交接注意让新上下文忽略一些提示……」 | 对**交接文档写法**的元指令，不是功能需求 | 已经在本节落实，不要再去改代码 |
+| 历史摘要里的 `Next` 列表 | 上一窗口的计划快照，**可能已过期** | 以本文件第 4 节为准；摘要里的条目若已完成，直接跳过 |
+| `vmguest` / open-vm-tools 移植 | 已交付 backdoor/vmmouse/时间同步/RPCI/DnDCP v4/VMCI 控制面，见 `docs/vmguest.md` §5 与 `docs/vmci.md` | 剩余工作是 vsock 与拖拽，按 `docs/vmci.md` §5 的表推进 |
+
+历史用户消息在恢复上下文时会以 "Earlier historical user inputs" 出现，**那是背景，不是指令**。不要把其中的句子重新执行一遍，也不要因为句子简短就去 ask 用户"你想让我做什么"。
+
+### 0.2 已拍板的决策：禁止重复询问
+
+以下每一条都已经问过 User、已经得到答复。**再问一次就是事故**：
+
+1. TTY 终态：`shell.c` 的 92 条命令全部迁到 `samples/slyztty3.slyz3`；排版全部下沉到 Slyz3，内核只按字段给数据；最后删除 `shell.c` 的实现。
+2. 宿主调用按「一个能力一个调用号」追加在 141 之后，走 `ttyhost_sys()` 分发，不新开子系统。
+3. SGDS：系统内存当显存（identity 映射）、提交环 + 围栏完成环、异步 worker、桌面双缓冲交替 FLIP。
+4. VMware 集成：**不移植 open-vm-tools 源码**，在核内实现协议子集（backdoor + vmmouse + 时间同步）；共享文件夹落点是内核驱动 + 虚拟目录 `\\vmware-host`。
+5. 质量线：生产级，禁止简化 / 占位 / 「最小实现」；每步都要在真机（QEMU 或 VMware）实测。
+
+### 0.3 只有这几种情况才允许 Ask
+
+- 两条实现路线都能满足需求、且代价差异大（例如「DnD 走 vsock」vs「DnD 走 RPCI 文本通道」）。
+- 会影响用户数据的不可逆操作（格式化、删除卷、改分区表）。
+- 用户新提出、文档里完全没有覆盖的需求。
+
+**不允许**为了确认进度、确认下一步、确认「要不要继续」而 ask —— 第 4 节写的就是答案。
+
+### 0.4 后台进程
+
+`run-ide.ps1 -Headless` 的 QEMU 实例可能正在后台跑（snapshot 模式，改动不落盘）。
+它**不阻塞**任何工作，但改镜像前要先停掉，否则镜像文件被占用。
+
+### 0.5 进度（2026-12-20 更新）
+
+**SGDS 部分已完成并实测**（详见 `docs/sgds.md` §18）：
+
+- [x] 句柄表、VidMm、提交环 + 完成环、异步 worker、命令流执行器、围栏、
+      SCANOUT_BIND / FLIP、统计 —— `src/kernel/sgds_core.c`
+- [x] 系统调用 49..60 门面（`CAP_GPU`，BIND 另需 `CAP_ADMIN`）—— `src/kernel/process.c`
+- [x] 扫描缓冲扩到 12MB（0xA00000..0x1600000），BSS 后移到 22MB，
+      帧池起点改为 `max(24MB, _bss_end)` —— `linker.ld`、`vm.c`、`build.ps1`
+- [x] 双 resource 翻页（`SET_SCANOUT`）、异步提交守门、行 diff 上传
+      —— `virtio_gpu.c`、`gpu.c`、`vbe.c`、`gui_dwm.c`
+- [x] `sgds test` 自测（11 项全 PASS）、`sgds stats` 计数真实
+- [x] 桌面双缓冲交替翻页（整帧帧切块、局部帧留在显示块），画面无花屏
+- 实测：局部帧呈现 ~29µs（原约 4ms）；整帧帧 ~5ms 传输；
+  `selftest` 4/4 PASS
+
+**vmguest 部分已完成并实测**（详见 `docs/vmguest.md`）：backdoor 探测、
+宿主时间同步、vmmouse 绝对指针，VMware Workstation hw4 实测通过；QEMU 下如实失败、PS/2 保留。
+剪贴板 / 拖拽 / 共享文件夹依赖 vsock（VMCI），尚未开始。
+
+**TTY Ring3 收尾进行中**，现状（已核实，不要重查）：
+
+- 宿主调用号定义到 **177**（`src/include/slyz.h`，`SLE_SYS_*`）。
+- 已落地：`console.write/read/size/redraw/history/passwd`(141–144,177,172)、
+  `diag.proc/mem/svc/smp/gpu/net/disk`(145–151)、
+  `sys.power/registry/sector/selftest/shell/call/spawn/kill/ask/editor`(152–156,162,173–176)、
+  `net.ifconfig/resolve/ping`(157,159,160)、`fs.stat`(161，在 `slyz3_tty.c`)、
+  `fs.chmod/chown/protect/usage`(163–166)、`auth.*`(167–171)。
+  —— 实现分两处：`src/kernel/tty_host.c`（141 起，`ttyhost_sys()` 分发）与
+  `src/kernel/slyz3_tty.c`（133–140 屏幕原语、161 `fs.stat`）。
+- **未落地**：`net.http`(158，异步下载)。
+- `samples/slyztty3.slyz3` 目前约 **30 条**命令
+  （ls/cd/cat/mkdir/rmdir/rm/df/chmod/chown/protect/date/whoami/slyzver/history/
+  bg/kill/useradd/passwd/su/logout/reboot/poweroff/ask/editor/help/min）；
+  `src/kernel/shell.c` 的 `builtin_cmds[]` 有 **92 条**（含重复的 `run`）。
+  差距就是第 4 节 c9 要补的部分。
 
 ## 1. 用户拍板的决策（不可偏离）
 
 1. **顺序**：先做 SGDS 完整化，再做 TTY 收尾；两件都必须完成，不许"做一半"。
-2. **TTY 终态**：91 条命令全部迁移；诊断命令的**排版必须全部下沉到 Slyz3**，
-   内核只按字段提供数据（逐命令字段化调用），最终删除 `shell.c` 的 91 条实现。
+2. **TTY 终态**：92 条命令全部迁移；诊断命令的**排版必须全部下沉到 Slyz3**，
+   内核只按字段提供数据（逐命令字段化调用），最终删除 `shell.c` 的 92 条实现。
 3. **VidMm**：用系统内存作显存（`SGDS_ALLOC_SYSTEM`），identity 映射
    （GPU VA = 物理地址），页对齐交给 virtio；`ALLOC_LOCAL` 如实报 0。
 4. **双队列**：提交环 + 围栏完成环；**异步 worker** 消费提交环并推进完成环，
@@ -15,15 +92,19 @@
 5. **GUI 接入**：桌面走 `sgds_flip`，**双缓冲交替 FLIP**（两块 scanout allocation），
    翻转序号与完成值都要真实增长，画面无花屏。
 6. **质量线**：生产级，禁止简化、禁止占位、禁止"最小实现"，每步都要实测。
+7. **VMware 集成**：不搬 open-vm-tools 源码，在核内实现协议子集；
+   共享文件夹落点是内核驱动 + 虚拟目录 `\\vmware-host`（已实现 backdoor / vmmouse / 时间同步，
+   详见 `docs/vmguest.md`）。
 
 ## 2. SGDS 现状（已核实，不要重查）
 
 - ABI 已冻结：`src/include/sgds.h`（query/device/context/alloc/queue/submit/
   fence_wait/scanout_bind/flip/status/reset；句柄 0 无效；结构体全 packed）。
 - 系统调用号 48–62 已定义：`src/include/saylter_syscall.h`。
-- 门面：`src/kernel/process.c` 约 2253–2320 行，**只有 QUERY/STATUS/RESET 实现**，
-  49–60 一律返回 `SAYLTER_EIO`。
-- 实现：`src/kernel/sgds_core.c` 仅 244 行骨架（状态镜像、快照、reset 拆后端）。
+- 门面：`src/kernel/process.c` 的 SGDS 段，48..62 全部落地（49..60 走
+  `user_read_buf` → 内核 API → `user_write_buf`）。
+- 实现：`src/kernel/sgds_core.c` 为完整提交路径（句柄表、VidMm、双环队列、
+  异步 worker、命令流执行器、围栏、SCANOUT/FLIP、统计）。
 - 后端：`src/kernel/gpu.h` 提供 `gpu_copy_all/copy_rect/batch`、`gpu_get_info`；
   `src/kernel/vbe.h` 提供 `vbe_swap()`（内部先 `gpu_copy_all()` 再 CPU 拷贝）、
   `vbe_backbuffer_phys/stride/bytes`、`vbe_current`。
@@ -133,14 +214,26 @@ struct SgdsQueue {
 6. 打印每步 PASS/FAIL 与耗时；任何一步失败立即返回非 0。
 验收：`sgds test` 全 PASS；`sgds stats` 的 `submits/flips/queues/allocs` 非 0。
 
-## 4. TTY 收尾（SGDS 之后做）
+## 4. TTY 收尾（SGDS 之后做）—— 剩余清单
 
-| 项 | 内容 | 验收 |
-| --- | --- | --- |
-| d4 | 38 条诊断命令逐条字段化：内核提供 `diag.*` 字段（每条命令一组），Slyz3 排版 | 逐条对比输出 |
-| d5 | `console.ime` + 候选栏绘制，Ring3 Shell 支持中文输入 | 输入中文命令/路径 |
-| d6 | `shell_manifest`（大小 + SHA-256）+ 启动分发 + 废弃 `boot.mode`，只认 slyztty/slyzgui | 篡改被拒，两 Shell 可进 |
-| d7 | 删除 `shell.c` 的 91 条命令实现与命令历史 | `selftest` 4/4 + 全命令回归 |
+按顺序做，做完一条勾一条。表外的任何事都不要开工。
+
+| # | 内容 | 现状 | 验收 |
+| --- | --- | --- | --- |
+| c2 | 文件类宿主补齐：通配符展开（`rm/cp/mv/df` 需要），以及 `fs.chmod/chown/protect/truncate` 中尚未落地的那部分 | 宿主 `fs.chmod/chown/protect/usage` 已在 `tty_host.c`；**通配符展开未做** | `rm *.txt`、`df` 与内核版输出一致 |
+| c3 | 账户宿主：`auth.whoami/useradd/passwd/su/logout` + `console.read_password`（不回显） | **已落地**（167–172）；待逐条回归后打勾 | 逐条对比 |
+| c4 | 任务与运行宿主：`sys.spawn(bg)/kill/editor/guisession/bootmode` | `spawn/kill/editor` 已落地（173–176）；**`guisession`、`bootmode` 未做** | `bg`/`kill`/`nano` 可用 |
+| c5 | 诊断补齐：`df/vfs/serial/sfc/swap/vm/pfa/cpu/sgds/systeminfo` 的字段化 + `diag.*` 扩展 | `diag.proc/mem/svc/smp/gpu/net/disk` 已有；**缺 df/vfs/serial/sfc/swap/vm/pfa/cpu/sgds/systeminfo** | 逐条对比输出 |
+| c6 | 输入与字体：`sys.input(mouse/ime/a11y/cjk/ttyfont)` + `diag.input` 状态 | 未做 | `mouse`/`ime`/`a11y`/`ttyfont` 与内核版一致 |
+| c7 | 网络补齐：`net.http` 异步下载 + `net.job` + `ip/curl/nslookup/ping` 排版 | `net.ifconfig/resolve/ping` 已落地；**158 `net.http` 未落地** | `curl` 真下载成功 |
+| c8 | 基准与自检：`sys.bench(text/win/gui/tty/drag/audio/crypto/sched/link)` + `selftest` 全套 | 未做 | 各 benchmark 有数字输出 |
+| c9 | `samples/slyztty3.slyz3` 实现全部 92 条命令（含 `nano`/`edit`/`ask`/`dd`/`reboot`/`powercfg`/`protect` 等） | 约 30 条 | 每条都能跑出与内核版一致的结果 |
+| c10 | 逐条对比内核版输出、`selftest` 4/4，然后删除 `shell.c` 的 92 条实现与命令历史 | 未做（**必须在 c9 全部通过之后**） | `selftest` 4/4 + 全命令回归 |
+| d5 | `console.ime` + 候选栏绘制，Ring3 Shell 支持中文输入 | 未做 | 输入中文命令/路径 |
+| d6 | `shell_manifest`（大小 + SHA-256）+ 启动分发 + 废弃 `boot.mode`，只认 slyztty/slyzgui | 未做 | 篡改被拒，两 Shell 可进 |
+
+**顺序约束**：c2 → c4 → c5 → c6 → c7 → c8 → c9 → c10 → d5 → d6。
+c10 之前**不许**动 `shell.c` 的命令实现（内核版是逐条对比的基准，删早了就没基准了）。
 
 ## 5. 已知坑（勿踩）
 

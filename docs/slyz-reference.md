@@ -203,7 +203,7 @@ MPEG-1 Layer III 解码器，MP3 的采样率会线性重采样到 48 kHz。
 `audio.play` 只接受 MPEG-1 Layer III（32/44.1/48 kHz），损坏帧
 会被跳过；没有声卡时接口仍然可用，只是没有声音。
 
-媒体播放器 `samples/media.slyzcode` 不出现在应用启动器里，只有
+媒体播放器 `samples/media3.slyz3` 不出现在应用启动器里，只有
 双击 `.mp3` 时才会被 `media.request()` 的待播放路径拉起。关闭
 播放器窗口会同时停止音频。
 
@@ -254,14 +254,15 @@ offset 48  const_pool
 
 ## 示例
 
-- `samples/hello.slyzcode`：语言特性自检
-- `samples/textstats.slyzcode`：字符串与数组
-- `samples/calc.slyzcode`：桌面计算器（窗口 + 鼠标 + 键盘）
-- `samples/settings.slyzcode`：设置页（cfg 读写、壁纸与头像选择）
-- `samples/media.slyzcode`：媒体播放器（audio/media 接口）
-- `samples/taskmgr.slyzcode`：任务管理器（os.info/os.proc）
-- `samples/files.slyzcode`：文件管理器（fs.entries/fs.remove）
-- `samples/gui-window.slyzcode`：最小窗口骨架
+- `samples/hello3.slyz3`：语言特性自检
+- `samples/textstats3.slyz3`：字符串与数组
+- `samples/calc3.slyz3`：桌面计算器（窗口 + 鼠标 + 键盘）
+- `samples/settings3.slyz3`：设置页（cfg 读写、壁纸与头像选择）
+- `samples/media3.slyz3`：媒体播放器（audio/media 接口）
+- `samples/taskmgr3.slyz3`：任务管理器（os.info/os.proc）
+- `samples/files3.slyz3`：文件管理器（fs.entries/fs.remove）
+- `samples/guiwin3.slyz3`：最小窗口骨架
+- `samples/sylfault_tty.slyzcode`：v2 仅存的示例（TTY 故障自检，v2 编译器 `slyzc` 仍在用它做回归）
 
 ## 旧格式说明
 
