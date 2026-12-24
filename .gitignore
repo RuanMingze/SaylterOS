@@ -24,6 +24,14 @@ build/
 *.pid
 *.ppm
 
+# ---- 调试截图 ----
+# 忽略规则必须先查引用，再决定加不加：
+#   - 字体二进制一律入库：专业版直接依赖 assets/fonts/*.sfont 与 fonts/ 下的
+#     TTF，忽略任何一项都会让 Pro 版功能残缺。
+#   - services/sns/worker-configuration.d.ts 被 tsconfig.json 的 include 引用，
+#     忽略会让 pnpm typecheck 在未跑 cf-typegen 时直接失败，因此同样入库。
+.screenshots/
+
 # ---- Python 工具缓存 ----
 __pycache__/
 *.pyc
@@ -34,8 +42,10 @@ slyz-vscode-extension/node_modules/
 
 # ---- 编辑器 / 工具临时目录 ----
 .vscode/
+.idea/
 .workbuddy/
 .trae/
+.trae-html-share-packages/
 
 # ---- 操作系统垃圾文件 ----
 Thumbs.db
