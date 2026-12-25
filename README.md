@@ -1,22 +1,36 @@
 # SaylterOS
 
-SaylterOS 是一个从零实现的 x86_64 裸金属操作系统：没有宿主系统、不依赖标准库，引导链、内核、文件系统、图形桌面、网络栈与运行时全部自研。
+**C 写腻了？这个操作系统自带一门语言。**
 
-当前版本：**v0.3 RC**。主线为 **SaylterOS-Home**（`0.3-RC-home`），嵌入式形态 **SaylterOS-Mini**（`0.3-RC-mini`）位于独立分支。
+从零实现的 x86_64 操作系统：内置自研语言 **Slyz3**、文件系统 **SlyzFS**、三层信任链与独立恢复环境。**在真机上跑，不只是模拟器。**
 
-> 第一次接触、只想把系统跑起来？请看面向普通用户的 [Wiki 使用手册](wiki/Home.md)。本文档是给开发者的技术说明。
+<p align="center">
+  <img src="docs/images/boot-tty.png" width="340" alt="开机默认：文本界面 TTY">
+  <img src="docs/images/gui-desktop.png" width="480" alt="执行 bootmode gui 后的图形桌面">
+</p>
 
-> ⚠️ **下载前必读：Mini 不是精简版日用系统**
+> **开机默认是文本界面（TTY），需要登录 —— 这不是没装好。**
 >
-> `SaylterOS-Mini` 面向**嵌入式 / 触控一体机 / 取用机**场景，不是给普通用户日常办公准备的轻量桌面。
+> 左图是装完重启后的真实第一屏，右图是在 TTY 里执行 `bootmode gui` 后重启进入的桌面。
+> 图形界面完整可用，默认进入文本模式，两种模式随时可切换。
 >
-> - **没有**任务栏、开始菜单、壁纸与可拖动的窗口桌面；
-> - **没有**编辑器、浏览器、设置、任务管理器、计算器、媒体播放器；
-> - 所有窗口强制全屏、无标题栏，只保留三个应用：**SlyzFRun / Terminal / Files**；
-> - 开机免登录，默认直接进入 SlyzFRun（从厂商服务器下载并运行 `.slyz`）。
->
-> 如果你想要的是"能日常使用的 SaylterOS"，请下载 **Home** 的 `saylter-installer.iso` 或 `saylter-ide.img`，不要下载 Mini 镜像。
-> Mini 的定位是"设备固件式系统"：功能少是设计目标，不是还没做完。
+> 想开机直接进桌面：登录后执行 `bootmode gui`，再 `reboot`。想改回来：`bootmode tty`。
+
+## 它有什么不一样
+
+- **应用不用 C 写** —— 内置 Slyz3 语言，`slyz3c` 编译成原生 ELF；桌面五件套正在迁移
+- **坏了自己能救** —— 独立恢复卷 `R:`，系统盘损坏也能引导进去
+- **三层信任链** —— 引导区验签内核 → 内核验驱动 → 内核验应用
+- **真机验证** —— i5-2400 与 Haswell 笔记本上实测，不只跑 QEMU
+- **全部自研** —— 引导链、内核、文件系统、图形桌面、网络栈，没有现成内核可借
+
+```powershell
+git clone https://github.com/<your-name>/SaylterOS.git
+cd SaylterOS
+.\build.ps1
+```
+
+产物在 `build/`，写盘用 `tools/mkusb.ps1`。完整依赖与步骤见下方 [快速开始](#快速开始)，第一次接触请看 [Wiki 使用手册](wiki/Home.md)。
 
 ---
 
@@ -29,6 +43,12 @@ SaylterOS 是一个从零实现的 x86_64 裸金属操作系统：没有宿主�
 | SaylterOS-Dev | — | 程序员专用（内置开发工具） | 规划中 |
 | SaylterOS-Pro | `0.3-RC-pro` | 服务器 / 高级用户（WebDAV、远程控制、RAID 规划中） | `pro` 分支，可用 |
 | SaylterOS-Server | — | 无桌面服务器 | 规划中 |
+
+> ⚠️ **Mini 不是精简版日用系统**
+>
+> `SaylterOS-Mini` 面向嵌入式 / 触控一体机 / 取用机：所有窗口强制全屏、无标题栏，只保留 SlyzFRun / Terminal / Files 三个应用，开机免登录。**功能少是设计目标，不是还没做完。**
+>
+> 想要能日常使用的系统，请下载 Home 的 `saylter-installer.iso` 或 `saylter-ide.img`，不要下载 Mini 镜像。
 
 版本口径与阶段规则见 [docs/version-policy.md](docs/version-policy.md)。
 
